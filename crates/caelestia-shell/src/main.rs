@@ -45,8 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
-    QS_ALLINPUT, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    PBT_POWERSETTINGCHANGE, QS_ALLINPUT, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -81,8 +81,8 @@ use crate::services::glazewm::{spawn_glazewm_service, GlazeController};
 use crate::services::media::{spawn_media_service, MediaController};
 use crate::services::notifications::{spawn_notification_service, NotificationController};
 use crate::services::system::{
-    adjust_monitor_brightness, capture_window_preview, open_windows_settings,
-    perform_session_action, prime_cpu_tracker, read_battery_state, read_lock_keys,
+    adjust_monitor_brightness, brightness_level, BrightnessNotifications, capture_window_preview,
+    open_windows_settings, perform_session_action, prime_cpu_tracker, read_battery_state, read_lock_keys,
     sample_sys_gauges, set_detected_gpu_name, set_power_profile,
     spawn_network_and_bluetooth_services, spawn_weather_service,
 };
@@ -106,6 +106,7 @@ enum UiMsg {
     PanelClick { mon_idx: usize, x: f32, y: f32, right: bool, double_click: bool },
     DisplayChanged,
     WallpaperChanged,
+    BrightnessChanged { hwnd: HWND, level: u8 },
     PowerChanged,
     Hotkey(i32),
 }
@@ -181,6 +182,12 @@ unsafe extern "system" fn shell_wnd_proc(
             }
         }
         WM_POWERBROADCAST => {
+            if wparam.0 == PBT_POWERSETTINGCHANGE as usize
+                && let Some(level) = unsafe { brightness_level(lparam.0 as *const _) }
+            {
+                push_ui(UiMsg::BrightnessChanged { hwnd, level });
+                return LRESULT(1);
+            }
             push_ui(UiMsg::PowerChanged);
         }
         WM_HOTKEY => {
@@ -270,6 +277,7 @@ struct MonitorHost {
     top_trigger_hwnd: HWND,
     panel_input_hwnd: HWND,
     appbar: Option<FrameAppBars>,
+    brightness_notifications: Option<BrightnessNotifications>,
     tree: MonitorVisualTree,
     // Layout & animation state
     bar_w_px: f32,
@@ -477,6 +485,7 @@ impl MonitorHost {
             top_trigger_hwnd,
             panel_input_hwnd,
             appbar,
+            brightness_notifications: None,
             tree,
             bar_w_px,
             border_t_px,
@@ -758,6 +767,7 @@ impl MonitorHost {
     }
 
     fn destroy(self) {
+        drop(self.brightness_notifications);
         drop(self.appbar);
         drop(self.tree);
         unsafe {
@@ -924,7 +934,7 @@ impl ShellApp {
                     continue;
                 }
             }
-            let host = MonitorHost::create(
+            let mut host = MonitorHost::create(
                 idx,
                 desc,
                 self.hinst,
@@ -933,6 +943,10 @@ impl ShellApp {
                 &self.palette,
                 self.register_appbars,
             )?;
+            // Subscribe only on the first enabled host, where the shell shows the popup.
+            if self.hosts.is_empty() {
+                host.brightness_notifications = BrightnessNotifications::register(host.visual_hwnd);
+            }
             if idx == 0 {
                 hotkeys::register_all(host.visual_hwnd, &self.config.hotkeys);
             }
@@ -1382,6 +1396,15 @@ impl ShellApp {
                         pal_tx.send(ShellEvent::PaletteUpdated { palette: pal, wall_luminance: lum });
                     })
                     .ok();
+            }
+            UiMsg::BrightnessChanged { hwnd, level } => {
+                let event = self.hosts.first_mut()
+                    .filter(|host| host.visual_hwnd == hwnd)
+                    .and_then(|host| host.brightness_notifications.as_mut())
+                    .and_then(|notifications| notifications.update(level));
+                if let Some(event) = event {
+                    self.handle_shell_event(event);
+                }
             }
             UiMsg::PowerChanged => {
                 self.handle_shell_event(ShellEvent::BatteryUpdated(read_battery_state()));

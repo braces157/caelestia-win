@@ -184,6 +184,7 @@ fn render_shell() -> Result<()> {
         changed.swap(0, 4);
         assert!(tray_bar_changed(&tray, &changed));
 
+        const BRIGHTNESS_OSD: i32 = 100;
         for (view, (w, h)) in [
             (0, dash),
             (1, dash),
@@ -208,6 +209,7 @@ fn render_shell() -> Result<()> {
             (15, (324, 206)),
             (16, (204, 316)),
             (17, (68, 210)),
+            (BRIGHTNESS_OSD, (68, 210)),
             (18, (380, 350)),
             (19, (360, 116)),
             (20, dash),
@@ -368,12 +370,16 @@ fn render_shell() -> Result<()> {
                     )?;
                     assert_eq!(hits.len(), 5);
                 }
-                17 | 22 => draw_osd_panel(
+                17 | 22 | BRIGHTNESS_OSD => draw_osd_panel(
                     &dc,
                     off,
                     &fonts,
                     &snap,
-                    if view == 17 { OsdKind::Volume } else { OsdKind::CapsLock },
+                    match view {
+                        17 => OsdKind::Volume,
+                        BRIGHTNESS_OSD => OsdKind::Brightness,
+                        _ => OsdKind::CapsLock,
+                    },
                     width,
                     height,
                     1.,
