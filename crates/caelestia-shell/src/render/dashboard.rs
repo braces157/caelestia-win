@@ -1,5 +1,5 @@
 //! All tabs share a fixed viewport. Only the pages and underline animate.
-use caelestia_core::anim::{AnimCurve, TimedAnim};
+use caelestia_core::{anim::{AnimCurve, TimedAnim}, geometry::RectF};
 
 const WIDTH: f32 = 870.;
 const HEIGHT: f32 = 510.;
@@ -42,16 +42,26 @@ impl Dashboard {
         view
     }
 
-    pub fn underline(&self) -> caelestia_core::geometry::RectF {
+    /// Align the page clip and compositor split to the same physical pixel.
+    pub fn body_top(&self) -> f32 {
+        (58. * self.scale).round() + 1.
+    }
+
+    /// Tab content bounds also drive the hit regions and moving indicator.
+    pub fn tab_bounds(&self, index: usize) -> RectF {
+        let widths = [88., 60., 102., 74.];
+        let after = widths[index + 1..].iter().sum::<f32>() + (3 - index) as f32 * 36.;
+        let x = self.size.0 - (30. + after + widths[index]) * self.scale;
+        RectF::new(x, 0., widths[index] * self.scale, self.body_top() - 1.)
+    }
+
+    pub fn underline(&self) -> RectF {
         let pos = self.frame().indicator.clamp(0., 3.);
-        let widths = [82., 48., 96., 68.];
-        let a = widths[pos.floor() as usize];
-        let b = widths[pos.ceil() as usize];
-        let width = self.scale * (a + (b - a) * pos.fract());
-        let pad = 14. * self.scale;
-        let tab_width = (self.size.0 - 2. * pad) * 0.25;
-        let x = pad + (pos + 0.5) * tab_width - width * 0.5;
-        caelestia_core::geometry::RectF::new(x, 63. * self.scale, width, 3. * self.scale)
+        let a = self.tab_bounds(pos.floor() as usize);
+        let b = self.tab_bounds(pos.ceil() as usize);
+        let mix = |x: f32, y: f32| x + (y - x) * pos.fract();
+        let h = 2. * self.scale;
+        RectF::new(mix(a.x, b.x), a.h - h, mix(a.w, b.w), h)
     }
 
     pub fn tab(&self) -> u8 {

@@ -71,7 +71,7 @@ impl Slide {
         ) -> Result<()>,
     ) -> Result<()> {
         let (w, h) = dashboard.size();
-        let split = (72. * dashboard.scale).round();
+        let split = dashboard.body_top();
         let selected = dashboard.tab() as usize;
         let frame = dashboard.frame();
         let c = &gfx.compositor;

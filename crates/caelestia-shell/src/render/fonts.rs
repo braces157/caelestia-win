@@ -1,5 +1,5 @@
 //! DirectWrite `IDWriteFactory5` in-memory font loader.
-//! Embeds Material Symbols Rounded, Rubik, Google Sans Flex, and JetBrainsMono
+//! Embeds Material Symbols, Rubik, Google Sans Flex, and JetBrainsMono
 //! directly in memory with zero disk I/O at runtime.
 
 use std::borrow::Cow;
@@ -18,19 +18,20 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::core::{Interface, PCWSTR, Result, w};
 
 static FONT_MATERIAL_SYMBOLS: &[u8] = include_bytes!("../../../../assets/fonts/MaterialSymbolsRounded.ttf");
+static FONT_OUTLINED: &[u8] = include_bytes!("../../../../assets/fonts/MaterialSymbolsOutlined.ttf");
 static FONT_RUBIK: &[u8] = include_bytes!("../../../../assets/fonts/Rubik.ttf");
 static FONT_GOOGLE_SANS: &[u8] = include_bytes!("../../../../assets/fonts/GoogleSansFlex.ttf");
 static FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf");
 
-// DirectWrite retains this owner instead of copying the font data. All four
+// DirectWrite retains this owner instead of copying the font data. All five
 // slices live in the executable for the lifetime of the process.
 #[windows::core::implement()]
 struct EmbeddedFonts;
 
 pub const FAMILY_ICONS: PCWSTR = w!("Material Symbols Rounded");
+pub const FAMILY_OUTLINED: PCWSTR = w!("Material Symbols Outlined");
 pub const FAMILY_RUBIK: PCWSTR = w!("Rubik");
 pub const FAMILY_SANS: PCWSTR = w!("Google Sans Flex");
-pub const FAMILY_MONO: PCWSTR = w!("JetBrainsMono NF");
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct FormatKey {
@@ -68,7 +69,7 @@ impl FontEngine {
 
         let builder: IDWriteFontSetBuilder1 = unsafe { factory.CreateFontSetBuilder()? };
         let owner: windows::core::IUnknown = EmbeddedFonts.into();
-        for font_bytes in [FONT_MATERIAL_SYMBOLS, FONT_RUBIK, FONT_GOOGLE_SANS, FONT_JETBRAINS_MONO] {
+        for font_bytes in [FONT_MATERIAL_SYMBOLS, FONT_OUTLINED, FONT_RUBIK, FONT_GOOGLE_SANS, FONT_JETBRAINS_MONO] {
             let font_file = unsafe {
                 loader.CreateInMemoryFontFileReference(
                     &factory,
@@ -132,7 +133,7 @@ impl FontEngine {
             fmt.SetParagraphAlignment(v_align)?;
             fmt.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
         }
-        if family.0 != FAMILY_ICONS.0 && !wrap {
+        if family.0 != FAMILY_ICONS.0 && family.0 != FAMILY_OUTLINED.0 && !wrap {
             unsafe {
                 let sign = self.factory.CreateEllipsisTrimmingSign(&fmt)?;
                 fmt.SetTrimming(
@@ -187,7 +188,7 @@ impl FontEngine {
 fn directwrite_reads_embedded_fonts_in_place() -> Result<()> {
     let fonts = FontEngine::new()?;
     let collection: IDWriteFontCollection1 = fonts.collection.cast()?;
-    let mut expected = [FONT_MATERIAL_SYMBOLS, FONT_RUBIK, FONT_GOOGLE_SANS, FONT_JETBRAINS_MONO]
+    let mut expected = [FONT_MATERIAL_SYMBOLS, FONT_OUTLINED, FONT_RUBIK, FONT_GOOGLE_SANS, FONT_JETBRAINS_MONO]
         .map(|bytes| bytes.as_ptr());
     // Read through the actual collection after the local owner has gone out of scope.
     unsafe {

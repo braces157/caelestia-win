@@ -9,10 +9,12 @@ The original code in this repository is distributed under the [MIT license](LICE
 | Component | Attribution | Terms |
 | --- | --- | --- |
 | [Material Color Utilities](https://github.com/material-foundation/material-color-utilities) | Copyright 2022 Google LLC. The HCT reference math was adapted to Rust in `crates/caelestia-core/src/color.rs`. | [Apache 2.0](licenses/Apache-2.0.txt) |
-| [Material Symbols Rounded](https://github.com/google/material-design-icons) | Copyright 2026 Google LLC | [Apache 2.0](licenses/Apache-2.0.txt) |
+| [Material Symbols Rounded and Outlined](https://github.com/google/material-design-icons) | Copyright 2026 Google LLC | [Apache 2.0](licenses/Apache-2.0.txt) |
 | [Google Sans Flex](https://github.com/googlefonts/googlesans-flex) | Copyright 2015 Google LLC and The Google Sans Flex Authors | [SIL OFL 1.1](licenses/GoogleSansFlex-OFL.txt) |
 | [Rubik](https://github.com/googlefonts/rubik) | Copyright 2015 The Rubik Project Authors | [SIL OFL 1.1](licenses/Rubik-OFL.txt) |
 | [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) NF | Copyright 2020 The JetBrains Mono Project Authors. Patched by [Nerd Fonts](https://github.com/ryanoasis/nerd-fonts/tree/v3.4.0). | [SIL OFL 1.1](licenses/JetBrainsMono-OFL.txt) and [Nerd Fonts notices](licenses/NerdFonts.md) |
+
+The Outlined font is a dashboard icon subset from Google Fonts.
 
 ## Integrations
 

@@ -1,10 +1,5 @@
-//! Palette-tinted mountain scene, shared by the compact tile and the forecast.
+//! Compact weather tile and full five-day forecast.
 use super::*;
-use windows::Win32::Graphics::Direct2D::{
-    Common::D2D1_GRADIENT_STOP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    ID2D1RenderTarget,
-};
-
 fn blend(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Rgba::from_rgb(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b))
@@ -27,7 +22,7 @@ fn ridge(ui: &Panel, points: &[(f32, f32)], color: Rgba) -> Result<()> {
     Ok(())
 }
 
-fn landscape(ui: &Panel, weather: &WeatherState, compact: bool) -> Result<()> {
+fn landscape(ui: &Panel, weather: &WeatherState) -> Result<()> {
     let w = ui.width();
     let h = ui.height();
     let p = ui.p;
@@ -127,36 +122,22 @@ fn landscape(ui: &Panel, weather: &WeatherState, compact: bool) -> Result<()> {
         forest.extend([(x, base), (x + 0.007, base - height), (x + 0.016, base)]);
     }
     ridge(ui, &forest, ink)?;
-    let pad = if compact { 16. } else { 24. };
+    let pad = 16.;
     let white = Rgba::from_rgb(255, 250, 255);
     ui.icon(r(pad - 2., pad, 18., 20.), "location_on", 16., white)?;
+    ui.text(r(pad + 21., pad, w * 0.55, 20.), &weather.city, 12.5, white, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
     ui.text(
-        r(pad + 21., pad, w * 0.55, 20.),
-        &weather.city,
-        if compact { 12.5 } else { 15. },
-        white,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
-    )?;
-    ui.text(
-        r(pad - 2., if compact { 36. } else { 52. }, w * 0.56, if compact { 36. } else { 70. }),
+        r(pad - 2., 36., w * 0.56, 36.),
         &format!("{:.0}°C", weather.temp_c),
-        if compact { 30. } else { 54. },
+        30.,
         white,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     )?;
-    ui.text(
-        r(pad, if compact { 69. } else { 125. }, w * 0.58, 22.),
-        &weather.description,
-        if compact { 12. } else { 15. },
-        white,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    )
+    ui.text(r(pad, 69., w * 0.58, 22.), &weather.description, 12., white, DWRITE_TEXT_ALIGNMENT_LEADING, false)
 }
 
-fn scene(ui: &Panel, snap: &RenderSnapshot<'_>, compact: bool) -> Result<()> {
+fn scene(ui: &Panel, snap: &RenderSnapshot<'_>) -> Result<()> {
     let mask = unsafe { ui.dc.GetFactory()?.CreateRoundedRectangleGeometry(&rrect(ui.bounds, 20. * ui.scale))? };
     let mut params = D2D1_LAYER_PARAMETERS1 {
         contentBounds: rect_d2d(ui.bounds),
@@ -168,7 +149,7 @@ fn scene(ui: &Panel, snap: &RenderSnapshot<'_>, compact: bool) -> Result<()> {
         layerOptions: D2D1_LAYER_OPTIONS1_NONE,
     };
     unsafe { ui.dc.PushLayer(&params, None) };
-    let result = landscape(ui, snap.weather, compact);
+    let result = landscape(ui, snap.weather);
     unsafe {
         ui.dc.PopLayer();
         std::mem::ManuallyDrop::drop(&mut params.geometricMask);
@@ -185,7 +166,7 @@ pub(in crate::render::draw) fn draw_weather_tile(
 ) -> Result<()> {
     let ui = Panel::new(dc, fonts, snap.palette, bounds, scale);
     if snap.weather.loaded {
-        return scene(&ui, snap, true);
+        return scene(&ui, snap);
     }
     let (w, h) = (ui.width(), ui.height());
     ui.fill(r(0., 0., w, h), 20., ui.p.surface_container)?;
@@ -200,94 +181,225 @@ pub(in crate::render::draw) fn draw_weather_tile(
     ui.text(r(0., h / 2. + 8., w, 21.), status, 14., ui.p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, false)
 }
 
+fn current(ui: &Panel, data: &WeatherState, cache: &DashboardCache) -> Result<()> {
+    let (w, h) = (ui.width(), ui.height());
+    let dc = ui.dc;
+    if cache.mountains.get().is_none() {
+        let bytes = include_bytes!("../../../../../../assets/mountains.jpg");
+        if let Some((width, height, pixels)) = crate::services::media::decode_texture(bytes, 853, 637) {
+            let bitmap = upload_bitmap(dc, width, height, &pixels)?;
+            cache.mountains.get_or_init(|| bitmap);
+        }
+    }
+    if let Some(bitmap) = cache.mountains.get() {
+        // Crop around the sun so it stays round as the dashboard changes aspect ratio.
+        let image = unsafe { bitmap.GetSize() };
+        let factor = (image.width / w).min(image.height / h);
+        let source = r((image.width - w * factor) * 0.75, (image.height - h * factor) * 0.4, w * factor, h * factor);
+        unsafe {
+            dc.DrawBitmap(
+                bitmap,
+                Some(&rect_d2d(ui.bounds)),
+                1.,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                Some(&rect_d2d(source)),
+                None,
+            );
+        }
+        let shade = if data.night {
+            0.38
+        } else if data.wmo_code >= 3 {
+            0.22
+        } else {
+            0.
+        };
+        if shade > 0. {
+            ui.fill(r(0., 0., w, h), 0., Rgba::from_rgb(13, 24, 57).with_alpha(shade))?;
+        }
+    } else {
+        ui.fill(r(0., 0., w, h), 0., Rgba::from_rgb(44, 37, 65))?;
+    }
+
+    let white = Rgba::from_rgb(249, 245, 255);
+    let pad = w * 0.075;
+    let location_y = h * 0.16;
+    ui.symbol(r(pad, location_y - 12., 16., 24.), "location_on", 17., white)?;
+    ui.text(
+        r(pad + 22., location_y - 13., w - 2. * pad - 22., 26.),
+        &data.city,
+        16.,
+        white,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    )?;
+
+    let temp = (data.temp_c.round() as i32).to_string();
+    let base = (h * 0.41).min(w * 0.32);
+    let size = base * ((w * 0.5) / (ui.text_width(&temp, base)? + base * 0.42)).min(1.);
+    let digits = ui.text_width(&temp, size)?;
+    let y = h * 0.47;
+    let x = pad - size * 0.04;
+    ui.text(r(x, y - size * 0.7, digits + 3., size * 1.4), &temp, size, white, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+    ui.text(
+        r(x + digits + 3., y - size * 0.47, size * 0.56, size * 0.52),
+        "°C",
+        size * 0.37,
+        white,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    )?;
+    let icon = match (data.night, data.wmo_code) {
+        (true, 0) => "nightlight",
+        (true, 1 | 2) => "partly_cloudy_night",
+        _ => wmo_icon(data.wmo_code),
+    };
+    let y = h * 0.79 - 15.;
+    ui.symbol(r(pad, y, 24., 30.), icon, 23., blend(ui.p.tertiary, white, 0.28))?;
+    ui.text(
+        r(pad + 32., y, w - 2. * pad - 32., 30.),
+        &data.description,
+        19.,
+        white,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    )
+}
+
 pub(in crate::render::draw) fn draw_weather(
     dc: &ID2D1DeviceContext,
     fonts: &FontEngine,
     snap: &RenderSnapshot<'_>,
     bounds: RectF,
     scale: f32,
+    cache: &DashboardCache,
 ) -> Result<()> {
-    if !snap.weather.loaded {
-        return draw_weather_tile(dc, fonts, snap, bounds, scale);
-    }
     let p = snap.palette;
     let data = snap.weather;
     let ui = Panel::new(dc, fonts, p, bounds, scale);
     let (w, h) = (ui.width(), ui.height());
-    let left = (w * 0.40).min(350.);
-    let hero = Panel::new(dc, fonts, p, ui.px(r(0., 0., left, h - 126.)), scale);
-    scene(&hero, snap, false)?;
-    let y = h - 114.;
-    ui.fill(r(0., y, left, 114.), 20., p.surface_container)?;
+    if !data.loaded {
+        return draw_weather_tile(dc, fonts, snap, ui.px(r(14., 14., w - 28., h - 28.)), scale);
+    }
+    let left = (w * 0.446 * scale).round() / scale;
+    let hero_h = (h * 0.65 * scale).round() / scale;
+    let hero = Panel::new(dc, fonts, p, ui.px(r(0., 0., left, hero_h)), scale);
+    current(&hero, data, cache)?;
+    let divider = p.outline.with_alpha(0.25);
+    ui.fill(r(left, 0., 1. / scale, h), 0., divider)?;
+    ui.line(0., hero_h, left)?;
     let metrics = [
-        ("thermostat", "Feels like", format!("{:.0}°C", data.feels_like_c)),
+        ("thermostat", "Feels like", format!("{}°C", data.feels_like_c.round() as i32)),
         ("water_drop", "Humidity", format!("{}%", data.humidity_pct)),
         ("air", "Wind", format!("{:.0} km/h", data.wind_kph)),
     ];
+    let span = (left - 18.) / 3.;
+    let cy = (h + hero_h) * 0.5;
     for (i, (icon, label, value)) in metrics.into_iter().enumerate() {
-        let span = left / 3.;
-        let x = span * i as f32;
+        let x = 9. + span * i as f32;
         if i > 0 {
-            ui.fill(r(x, y + 26., 1. / scale, 62.), 0., p.outline.with_alpha(0.33))?;
+            ui.fill(r(x, cy - 39., 1. / scale, 78.), 0., divider)?;
         }
-        ui.icon(r(x, y + 14., span, 24.), icon, 20., p.primary)?;
-        ui.text(r(x, y + 42., span, 29.), &value, 20., p.on_surface, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
-        ui.text(r(x, y + 74., span, 21.), label, 13., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+        ui.symbol(r(x, cy - 43., span, 24.), icon, 19., p.primary)?;
+        let size = (22. * (span - 10.) / ui.text_width(&value, 22.)?).min(22.);
+        ui.text(r(x, cy - 10., span, 31.), &value, size, p.on_surface, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+        ui.text(r(x, cy + 23., span, 21.), label, 12., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
     }
-    let x = left + 12.;
-    ui.fill(r(x, 0., w - x, h), 20., p.surface_container)?;
-    let x = x + 23.;
-    ui.text(r(x, 15., w - x - 30., 30.), "5-day forecast", 18., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+
+    let pad = w * 0.035;
+    let x = left + pad;
+    let right = w - pad;
+    let width = right - x;
+    ui.text(r(x, 25., width - 35., 30.), "5-day forecast", 18., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+    ui.text(r(right - 35., 25., 35., 30.), "°C", 14., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
     if data.forecast.is_empty() {
-        return ui.sub(r(x, 60., w - x - 28., 28.), "Forecast unavailable");
+        return ui.sub(r(x, 65., width, 28.), "Forecast unavailable");
     }
-    let low = data.forecast.iter().map(|d| d.temp_min_c).fold(f32::INFINITY, f32::min);
-    let high = data.forecast.iter().map(|d| d.temp_max_c).fold(f32::NEG_INFINITY, f32::max);
-    let range = (high - low).max(1.);
-    let row = (h - 66.) / 5.;
-    for (i, d) in data.forecast.iter().take(5).enumerate() {
-        let y = 55. + i as f32 * row;
-        ui.line(x, y, w - x - 23.)?;
+
+    let days = &data.forecast[..data.forecast.len().min(5)];
+    let low = days.iter().map(|d| d.temp_min_c).fold(f32::INFINITY, f32::min);
+    let high = days.iter().map(|d| d.temp_max_c).fold(f32::NEG_INFINITY, f32::max);
+    let row_top = h * 0.22;
+    let row = h / 7.;
+    let icon_x = x + width * 0.245;
+    let rain_x = x + width * 0.333;
+    let low_x = x + width * 0.52;
+    let start = low_x + 34.;
+    let span = right - 40. - start;
+    for (label, at, col_w, align) in [
+        ("Day", x, 60., DWRITE_TEXT_ALIGNMENT_LEADING),
+        ("Precip.", rain_x, 60., DWRITE_TEXT_ALIGNMENT_LEADING),
+        ("Low", low_x - 20., 40., DWRITE_TEXT_ALIGNMENT_CENTER),
+        ("High", right - 40., 40., DWRITE_TEXT_ALIGNMENT_TRAILING),
+    ] {
+        ui.text(r(at, row_top - 28., col_w, 21.), label, 11.5, p.on_surface_variant, align, false)?;
+    }
+    for (i, day) in days.iter().enumerate() {
+        let y = row_top + i as f32 * row;
+        ui.line(x, y, width)?;
+        let today = i == 0;
         ui.text(
-            r(x, y, 96., row),
-            &d.day_label,
+            r(x, y, icon_x - x - 14., row),
+            &day.day_label,
             14.,
-            if i == 0 { p.primary } else { p.on_surface },
+            if today { p.primary } else { p.on_surface },
             DWRITE_TEXT_ALIGNMENT_LEADING,
-            true,
+            today,
         )?;
-        ui.icon(r(x + 95., y, 36., row), wmo_icon(d.wmo_code), 23., p.primary)?;
-        ui.icon(r(x + 139., y, 15., row), "water_drop", 12., p.on_surface_variant)?;
+        ui.symbol(r(icon_x - 13., y, 26., row), wmo_icon(day.wmo_code), 20., p.primary)?;
+        ui.symbol(r(rain_x - 6., y, 12., row), "water_drop", 12., p.on_surface_variant)?;
         ui.text(
-            r(x + 157., y, 40., row),
-            &format!("{}%", d.rain_prob_pct),
+            r(rain_x + 9., y, 37., row),
+            &format!("{}%", day.rain_prob_pct),
             13.,
-            p.on_surface_variant,
+            p.on_surface,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         )?;
         ui.text(
-            r(x + 188., y, 46., row),
-            &format!("{:.0}°", d.temp_min_c),
+            r(low_x - 20., y, 40., row),
+            &format!("{}°", day.temp_min_c.round() as i32),
             14.,
             p.on_surface_variant,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
             false,
         )?;
-        let sx = x + 250.;
-        let span = w - sx - 78.;
-        let f = ((d.temp_min_c - low) / range).clamp(0., 0.94);
-        let t = ((d.temp_max_c - low) / range).clamp(f + 0.06, 1.);
-        ui.fill(r(sx, y + row * 0.5 - 3., span, 6.), 3., p.surface_container_highest)?;
-        ui.fill(r(sx + span * f, y + row * 0.5 - 3., span * (t - f), 6.), 3., blend(p.primary, p.tertiary, 0.45))?;
         ui.text(
-            r(w - 69., y, 46., row),
-            &format!("{:.0}°", d.temp_max_c),
-            15.,
+            r(right - 39., y, 39., row),
+            &format!("{}°", day.temp_max_c.round() as i32),
+            14.,
             p.on_surface,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
             true,
         )?;
+
+        let (offset, length) = temperature_range(low, high, day.temp_min_c, day.temp_max_c, span);
+        let track = r(start, y + row * 0.5 - 2.25, span, 4.5);
+        ui.fill(track, 2.25, p.surface_container_highest)?;
+        let bar = ui.px(r(track.x + offset, track.y, length, track.h));
+        let colors = gradient(dc, Vector2::new(bar.x, bar.y), Vector2::new(bar.right(), bar.y), p.primary, p.tertiary)?;
+        unsafe { dc.FillRoundedRectangle(&rrect(bar, bar.h * 0.5), &colors) };
     }
     Ok(())
+}
+
+// Use the same scale across rows and keep a single-temperature day visible as a dot.
+fn temperature_range(low: f32, high: f32, min: f32, max: f32, span: f32) -> (f32, f32) {
+    let dot = 4.5;
+    if high <= low {
+        return ((span - dot) * 0.5, dot);
+    }
+    let scale = span / (high - low);
+    let length = ((max - min) * scale).clamp(dot, span);
+    let offset = (((min + max) * 0.5 - low) * scale - length * 0.5).clamp(0., span - length);
+    (offset, length)
+}
+
+#[test]
+fn ranges_share_a_scale_and_flat_days_stay_visible() {
+    assert_eq!(temperature_range(-5., 5., -5., 5., 100.), (0., 100.));
+    assert_eq!(temperature_range(-5., 5., -3., 2., 100.), (20., 50.));
+    for (low, high, value) in [(3., 3., 3.), (-5., 5., -5.), (-5., 5., 5.)] {
+        let (offset, length) = temperature_range(low, high, value, value, 100.);
+        assert!(length > 0. && offset >= 0. && offset + length <= 100.);
+    }
 }

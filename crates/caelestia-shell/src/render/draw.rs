@@ -42,7 +42,7 @@ use caelestia_core::state::{
     WindowPreview,
 };
 
-use crate::render::fonts::{FontEngine, FAMILY_ICONS, FAMILY_MONO, FAMILY_RUBIK, FAMILY_SANS};
+use crate::render::fonts::{FontEngine, FAMILY_ICONS, FAMILY_RUBIK, FAMILY_SANS};
 use crate::services::system::wmo_icon;
 
 #[derive(Clone, Debug)]
@@ -158,6 +158,7 @@ fn draw_text(
 pub struct DashboardCache {
     album: OnceCell<ID2D1Bitmap1>,
     portrait: OnceCell<ID2D1Bitmap1>,
+    mountains: OnceCell<ID2D1Bitmap1>,
     round_stroke: OnceCell<ID2D1StrokeStyle>,
 }
 
@@ -909,55 +910,15 @@ pub fn draw_dashboard_panel(
         dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
     }
 
-    // --- Top Tab Bar (exact upstream `Tabs.qml`: icon above label + sliding primary bar + 1dp divider) ---
-    let tabs_meta = [
-        ("dashboard", "Dashboard"),
-        ("queue_music", "Media"),
-        ("speed", "Performance"),
-        ("cloud", "Weather"),
-    ];
     let inner_w = w - pad * 2.0;
-    let tab_bar_y = dp(8.0);
-    let tab_h = dp(52.0);
-    let tab_w = inner_w / tabs_meta.len() as f32;
-    for (ti, (glyph, label)) in tabs_meta.iter().enumerate() {
-        let tr = RectF::new(pad + ti as f32 * tab_w, tab_bar_y, tab_w, tab_h);
-        if tr.right() + 2. <= update_left as f32 {
-            out_hits.push(PanelHitRegion { rect: tr, action: PanelClickAction::DashTab(ti as u8) });
-            continue;
-        }
-        let label_width = dp(144.).min(tab_w);
-        let label_x = tr.x + (tr.w - label_width) * 0.5;
-        let is_cur = active_tab as usize == ti;
-        let is_hov = hovered_panel_idx == Some(out_hits.len());
-        if is_hov && !is_cur {
-            let hb = brush(dc, pal.on_surface.with_alpha(0.06))?;
-            unsafe { dc.FillRoundedRectangle(&rrect(RectF::new(tr.x + dp(10.0), tr.y, tr.w - dp(20.0), tr.h), dp(12.0)), &hb) };
-        }
-        let col_t = if is_cur { pal.primary } else if is_hov { pal.on_surface } else { pal.on_surface_variant };
-        draw_text(
-            dc, fonts, glyph, FAMILY_ICONS, dp(22.0),
-            FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            RectF::new(label_x, tr.y + dp(1.0), label_width, dp(26.0)), col_t, false,
-        )?;
-        draw_text(
-            dc, fonts, label, FAMILY_SANS, dp(14.0),
-            if is_cur { FontEngine::weight_semibold() } else { FontEngine::weight_medium() },
-            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            RectF::new(label_x, tr.y + dp(27.0), label_width, dp(22.0)), col_t, false,
-        )?;
-        out_hits.push(PanelHitRegion { rect: tr, action: PanelClickAction::DashTab(ti as u8) });
-    }
-    // Exact Material 3 Primary Tab Indicator (`Tabs.qml`): top-rounded half-pill sitting FLUSH on the 1px divider!
-    let sep_y = tab_bar_y + tab_h + dp(6.0);
-    let sep_br = brush(dc, pal.outline_variant.with_alpha(0.55))?;
-    unsafe { dc.FillRectangle(&rect_d2d(RectF::new(pad, sep_y, inner_w, dp(1.0))), &sep_br) };
+    let split = dashboard.body_top();
+    panels::dashboard_header(dc, fonts, snap, dashboard, cache, hovered_panel_idx, out_hits, update_left)?;
     if !dashboard.page_snapshot {
         let underline = dashboard.underline();
         fill_top_rounded_rect(dc, underline, underline.h, pal.primary)?;
     }
 
-    let body_y = sep_y + dp(14.0);
+    let body_y = split + pad;
     let inner_h = (h - body_y - pad).max(dp(160.0));
 
     // Keep the header stationary and move consecutive pages together. A new
@@ -1085,63 +1046,13 @@ pub fn draw_dashboard_panel(
                 return Ok(());
             }
             2 => {
-                let batt_w = if snap.battery.present { dp(112.) } else { 0. };
-                let main_w = if batt_w > 0. { inner_w - batt_w - gap } else { inner_w };
-                let gauges = snap.gauges;
-                let metrics = [
-                    ("Memory", "memory_alt", smooth_ram, pal.tertiary,
-                        format!("{:.1} / {:.0} GiB", gauges.ram_used_gb, gauges.ram_total_gb)),
-                    ("Processor", "memory", smooth_cpu, pal.primary, "CPU usage".into()),
-                    ("Storage", "hard_drive", smooth_disk, pal.secondary,
-                        format!("{:.0} / {:.0} GiB", gauges.disk_used_gb, gauges.disk_total_gb)),
-                ];
-                let slot = main_w / 3.;
-                let lower_y = body_y + inner_h - dp(88.);
-                let cy = body_y + (lower_y - body_y - gap) * 0.5;
-                for (i, (label,glyph,pct,accent,detail)) in metrics.into_iter().enumerate() {
-                    let cx = pad + slot * (i as f32 + 0.5);
-                    let radius = (slot * 0.44).min(cy - body_y - dp(6.)) * if i == 1 { 1. } else { 0.90 };
-                    let size = if i == 1 { 33. } else { 27. };
-                    draw_m3_segmented_arc(
-                        dc, cache.round_stroke(dc)?, cx, cy, radius, dp(8.), 120., 300.,
-                        pct / 100., accent, pal.surface_container_highest,
-                    )?;
-                    let caption = |y, h| RectF::new(cx-radius,cy+dp(y),radius*2.,dp(h));
-                    draw_text(dc,fonts,label,FAMILY_SANS,dp(14.),FontEngine::weight_medium(),
-                        DWRITE_TEXT_ALIGNMENT_CENTER,DWRITE_PARAGRAPH_ALIGNMENT_CENTER,caption(-47.,21.),accent,false)?;
-                    draw_text(dc,fonts,&format!("{pct:.0}%"),FAMILY_RUBIK,dp(size),FontEngine::weight_medium(),
-                        DWRITE_TEXT_ALIGNMENT_CENTER,DWRITE_PARAGRAPH_ALIGNMENT_CENTER,caption(-27.,52.),pal.on_surface,false)?;
-                    draw_text(dc,fonts,&detail,FAMILY_SANS,dp(11.5),FontEngine::weight_normal(),
-                        DWRITE_TEXT_ALIGNMENT_CENTER,DWRITE_PARAGRAPH_ALIGNMENT_CENTER,caption(20.,21.),pal.on_surface_variant,false)?;
-                    draw_text(dc,fonts,glyph,FAMILY_ICONS,dp(20.),FontEngine::weight_normal(),
-                        DWRITE_TEXT_ALIGNMENT_CENTER,DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        RectF::new(cx-dp(20.),cy+radius-dp(19.),dp(40.),dp(30.)),accent,false)?;
-                }
-
-                let lower_w = (main_w - gap) * 0.5;
-                let hardware = RectF::new(pad,lower_y,lower_w,body_y+inner_h-lower_y);
-                fill_m3_card(dc,hardware,dp(22.),card_bg,card_rim,scale)?;
-                for (i,(icon,name)) in [("memory",&gauges.cpu_name),("desktop_windows",&gauges.gpu_name)].into_iter().enumerate() {
-                    let y = hardware.y + dp(10. + i as f32 * 37.);
-                    let badge = RectF::new(hardware.x+dp(14.),y,dp(30.),dp(30.));
-                    let bg = brush(dc,pal.secondary_container)?;
-                    unsafe { dc.FillRoundedRectangle(&rrect(badge,dp(21.)),&bg) };
-                    draw_text(dc,fonts,icon,FAMILY_ICONS,dp(17.),FontEngine::weight_normal(),
-                        DWRITE_TEXT_ALIGNMENT_CENTER,DWRITE_PARAGRAPH_ALIGNMENT_CENTER,badge,pal.on_secondary_container,false)?;
-                    draw_text(dc,fonts,name,FAMILY_SANS,dp(12.5),FontEngine::weight_medium(),
-                        DWRITE_TEXT_ALIGNMENT_LEADING,DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        RectF::new(badge.right()+dp(10.),y,lower_w-dp(68.),dp(30.)),pal.on_surface,false)?;
-                }
-                let net = RectF::new(hardware.right()+gap,lower_y,lower_w,hardware.h);
-                draw_network_card(dc,fonts,pal,card_bg,card_rim,gauges,net,scale)?;
-                if snap.battery.present {
-                    let tank = RectF::new(pad + main_w + gap, body_y, batt_w, inner_h);
-                    draw_battery_tank(dc, fonts, pal, snap.battery, tank, scale)?;
-                }
-                return Ok(());
+                return panels::draw_performance(
+                    dc, fonts, snap, RectF::new(0., split, w, h - split), scale, cache.round_stroke(dc)?,
+                    [smooth_ram, smooth_cpu, smooth_disk],
+                );
             }
             3 => {
-                return panels::draw_weather(dc, fonts, snap, RectF::new(pad, body_y, inner_w, inner_h), scale);
+                return panels::draw_weather(dc, fonts, snap, RectF::new(0., split, w, h - split), scale, cache);
             }
             _ => {}
         }
@@ -1309,7 +1220,7 @@ pub fn draw_dashboard_panel(
         let interactive = page == active_tab && !dashboard.active();
         let hits = if interactive { &mut *out_hits } else { &mut inactive_hits };
         let result = unsafe {
-            dc.PushAxisAlignedClip(&rect_d2d(RectF::new(0., body_y, w, inner_h + dp(1.))), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            dc.PushAxisAlignedClip(&rect_d2d(RectF::new(0., split, w, h - split)), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             dc.SetTransform(&Matrix3x2::translation(offset.x as f32 + dx, offset.y as f32));
             let result = draw_page(page, if interactive { hovered_panel_idx } else { None }, hits);
             dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
@@ -1329,86 +1240,6 @@ fn fill_m3_card(dc: &ID2D1DeviceContext, r: RectF, rad: f32, bg: Rgba, rim: Rgba
     let rim_br = brush(dc, rim)?;
     unsafe { dc.DrawRoundedRectangle(&rr, &rim_br, (1.0 * scale).max(1.0), None) };
     Ok(())
-}
-
-/// Exact upstream `BatteryTank.qml`: rising liquid fill with dual-clipped inverted contrast text!
-fn draw_battery_tank(
-    dc: &ID2D1DeviceContext,
-    fonts: &FontEngine,
-    pal: &M3DarkPalette,
-    batt: &BatteryState,
-    r: RectF,
-    scale: f32,
-) -> Result<()> {
-    let dp = |v: f32| v * scale;
-    let rad = dp(20.0);
-    let bg_br = brush(dc, pal.secondary_container)?;
-    unsafe { dc.FillRoundedRectangle(&rrect(r, rad), &bg_br) };
-
-    let pct_f = (batt.percent as f32 / 100.0).clamp(0.0, 1.0);
-    let fill_h = (r.h * pct_f).max(dp(8.0));
-    let fill_rect = RectF::new(r.x, r.bottom() - fill_h, r.w, fill_h);
-    let status_txt = if batt.percent >= 99 {
-        "Full"
-    } else if batt.charging {
-        "Charging"
-    } else if batt.plugged_in {
-        "Plugged in"
-    } else {
-        "Battery"
-    };
-    let pct_txt = format!("{}%", batt.percent);
-
-    let draw_contents = |icon_c: Rgba, text_c: Rgba, sub_c: Rgba| -> Result<()> {
-        let p = dp(12.0);
-        draw_text(
-            dc, fonts, battery_icon(batt), FAMILY_ICONS, dp(22.0),
-            FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            RectF::new(r.x + p, r.y + p, r.w - p * 2.0, dp(26.0)), icon_c, false,
-        )?;
-        draw_text(
-            dc, fonts, "Battery", FAMILY_SANS, dp(12.5),
-            FontEngine::weight_medium(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            RectF::new(r.x + p, r.y + p + dp(26.0), r.w - p * 2.0, dp(18.0)), text_c, false,
-        )?;
-        draw_text(
-            dc, fonts, status_txt, FAMILY_SANS, dp(10.5),
-            FontEngine::weight_medium(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            RectF::new(r.x + p, r.bottom() - dp(54.0), r.w - p * 2.0, dp(16.0)), sub_c, false,
-        )?;
-        draw_text(
-            dc, fonts, &pct_txt, FAMILY_RUBIK, dp(26.0),
-            FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            RectF::new(r.x + dp(6.0), r.bottom() - dp(38.0), r.w - dp(12.0), dp(30.0)), text_c, false,
-        )?;
-        Ok(())
-    };
-
-    // Unfilled layer text
-    draw_contents(pal.primary, pal.on_surface, pal.on_surface_variant)?;
-
-    // Liquid fill + inverted contrast text clipped cleanly to the rounded tank + liquid rect!
-    let factory = unsafe { dc.GetFactory()? };
-    let liq_br = brush(dc, pal.secondary)?;
-    let tank_geom = unsafe { factory.CreateRoundedRectangleGeometry(&rrect(r, rad))? };
-    let mut params = D2D1_LAYER_PARAMETERS1 {
-        contentBounds: rect_d2d(fill_rect),
-        geometricMask: std::mem::ManuallyDrop::new(Some(tank_geom.into())),
-        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        maskTransform: Matrix3x2::identity(),
-        opacity: 1.0,
-        opacityBrush: std::mem::ManuallyDrop::new(None),
-        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-    };
-    unsafe { dc.PushLayer(&params, None) };
-    unsafe { dc.FillRoundedRectangle(&rrect(fill_rect, dp(6.0)), &liq_br) };
-    let res = draw_contents(pal.primary_container, pal.on_secondary, pal.on_secondary.with_alpha(0.8));
-    unsafe {
-        dc.PopLayer();
-        // The binding uses ManuallyDrop for COM fields in this C struct.
-        std::mem::ManuallyDrop::drop(&mut params.geometricMask);
-    }
-    res
 }
 
 /// Draws a crisp Material 3 Primary Tab Indicator: rounded top-left & top-right corners,
@@ -1511,139 +1342,6 @@ fn draw_rounded_bgra_bitmap(
         std::mem::ManuallyDrop::drop(&mut params.geometricMask);
     }
     res
-}
-
-/// Exact upstream `performance/NetworkCard.qml`: header + live dual-series area Sparkline + Down/Up rows!
-fn draw_network_card(
-    dc: &ID2D1DeviceContext,
-    fonts: &FontEngine,
-    pal: &M3DarkPalette,
-    card_bg: Rgba,
-    card_rim: Rgba,
-    gauges: &SysGaugesState,
-    r: RectF,
-    scale: f32,
-) -> Result<()> {
-    let dp = |v: f32| v * scale;
-    fill_m3_card(dc, r, dp(22.0), card_bg, card_rim, scale)?;
-
-    let p = dp(12.0);
-    draw_text(
-        dc, fonts, "swap_vert", FAMILY_ICONS, dp(16.0),
-        FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        RectF::new(r.x + p, r.y + dp(10.0), dp(18.0), dp(20.0)), pal.primary, false,
-    )?;
-    draw_text(
-        dc, fonts, "Network", FAMILY_SANS, dp(13.5),
-        FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        RectF::new(r.x + p + dp(20.0), r.y + dp(10.0), r.w - p * 2.0 - dp(20.0), dp(20.0)), pal.on_surface, false,
-    )?;
-
-    // Sparkline plot area
-    let plot_r = RectF::new(r.x + dp(156.), r.y + p, r.w - dp(156.) - p, r.h - 2. * p);
-    let plot_bg = brush(dc, pal.surface_container_lowest.with_alpha(0.55))?;
-    unsafe { dc.FillRoundedRectangle(&rrect(plot_r, dp(10.0)), &plot_bg) };
-
-    if gauges.net_down_hist.len() >= 2 {
-        let max_v = gauges
-            .net_down_hist
-            .iter()
-            .chain(gauges.net_up_hist.iter())
-            .copied()
-            .fold(1024.0f32, f32::max);
-        let _ = draw_sparkline_series(dc, plot_r, &gauges.net_up_hist, max_v, pal.secondary, 0.16, dp(1.6));
-        let _ = draw_sparkline_series(dc, plot_r, &gauges.net_down_hist, max_v, pal.tertiary, 0.22, dp(1.8));
-    } else {
-        draw_text(
-            dc, fonts, "Collecting data…", FAMILY_SANS, dp(10.0),
-            FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            plot_r, pal.outline, false,
-        )?;
-    }
-
-    for (i, (glyph, speed, color)) in [
-        ("download", gauges.net_down_bps, pal.tertiary),
-        ("upload", gauges.net_up_bps, pal.secondary),
-    ].into_iter().enumerate() {
-        let y = r.y + dp(33. + i as f32 * 22.);
-        draw_text(dc, fonts, glyph, FAMILY_ICONS, dp(15.), FontEngine::weight_normal(),
-            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            RectF::new(r.x+p, y, dp(18.), dp(20.)), color, false)?;
-        draw_text(dc, fonts, &format_net_speed(speed), FAMILY_MONO, dp(11.5), FontEngine::weight_medium(),
-            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            RectF::new(r.x+p+dp(22.), y, dp(116.), dp(20.)), color, false)?;
-    }
-    Ok(())
-}
-
-fn draw_sparkline_series(
-    dc: &ID2D1DeviceContext,
-    r: RectF,
-    values: &[f32],
-    max_v: f32,
-    color: Rgba,
-    fill_alpha: f32,
-    stroke_w: f32,
-) -> Result<()> {
-    if values.len() < 2 {
-        return Ok(());
-    }
-    let factory = unsafe { dc.GetFactory()? };
-    let pad_x = 4.0f32;
-    let pad_y = 4.0f32;
-    let pw = (r.w - pad_x * 2.0).max(4.0);
-    let ph = (r.h - pad_y * 2.0).max(4.0);
-    let n = values.len();
-    let pts: Vec<Vector2> = values
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let x = r.x + pad_x + (i as f32 / (n - 1) as f32) * pw;
-            let norm = (v / max_v.max(1.0)).clamp(0.0, 1.0);
-            let y = r.y + pad_y + ph * (1.0 - norm);
-            Vector2::new(x, y)
-        })
-        .collect();
-
-    // Soft translucent area fill under line
-    let fill_path = unsafe { factory.CreatePathGeometry()? };
-    let fsink = unsafe { fill_path.Open()? };
-    unsafe {
-        fsink.BeginFigure(Vector2::new(pts[0].X, r.bottom() - 2.0), D2D1_FIGURE_BEGIN_FILLED);
-        for &pt in &pts {
-            fsink.AddLine(pt);
-        }
-        fsink.AddLine(Vector2::new(pts[n - 1].X, r.bottom() - 2.0));
-        fsink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        fsink.Close()?;
-    }
-    let fbr = brush(dc, color.with_alpha(fill_alpha))?;
-    unsafe { dc.FillGeometry(&fill_path, &fbr, None) };
-
-    // Crisp stroke line
-    let line_path = unsafe { factory.CreatePathGeometry()? };
-    let lsink = unsafe { line_path.Open()? };
-    unsafe {
-        lsink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
-        for &pt in &pts[1..] {
-            lsink.AddLine(pt);
-        }
-        lsink.EndFigure(D2D1_FIGURE_END_OPEN);
-        lsink.Close()?;
-    }
-    let sbr = brush(dc, color)?;
-    unsafe { dc.DrawGeometry(&line_path, &sbr, stroke_w, None) };
-    Ok(())
-}
-
-fn format_net_speed(bps: f32) -> String {
-    if bps >= 1024.0 * 1024.0 {
-        format!("{:.1} MB/s", bps / (1024.0 * 1024.0))
-    } else if bps >= 1024.0 {
-        format!("{:.0} KB/s", bps / 1024.0)
-    } else {
-        format!("{:.0} B/s", bps.max(0.0))
-    }
 }
 
 // Submit the original vertices in batches instead of calling COM for every edge.
@@ -1894,6 +1592,11 @@ fn draw_circular_bgra_bitmap(
     res
 }
 
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+];
+
 fn draw_calendar_card(
     dc: &ID2D1DeviceContext,
     fonts: &FontEngine,
@@ -1928,8 +1631,7 @@ fn draw_calendar_card(
     let total_m = (st.wYear as i32) * 12 + (st.wMonth as i32 - 1) + month_offset;
     let disp_year = total_m.div_euclid(12);
     let disp_month = (total_m.rem_euclid(12) + 1) as u32;
-    let months = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-    let header = format!("{} {}", months.get(disp_month as usize).unwrap_or(&""), disp_year);
+    let header = format!("{} {}", MONTHS[disp_month as usize - 1], disp_year);
 
     if hovered_panel_idx == Some(first) {
         let hb = brush(dc, pal.primary.with_alpha(0.14))?;

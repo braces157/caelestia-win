@@ -3,7 +3,27 @@
 use super::*;
 use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_TRAILING};
 
+use windows::Win32::Graphics::Direct2D::{
+    Common::D2D1_GRADIENT_STOP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+};
+
+fn gradient(dc: &ID2D1DeviceContext, a: Vector2, b: Vector2, from: Rgba, to: Rgba) -> Result<ID2D1LinearGradientBrush> {
+    let stops = [
+        D2D1_GRADIENT_STOP { position: 0., color: col(from) },
+        D2D1_GRADIENT_STOP { position: 1., color: col(to) },
+    ];
+    unsafe {
+        let stops = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+        dc.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: a, endPoint: b }, None, &stops,
+        )
+    }
+}
+
+mod performance;
 mod weather;
+pub(super) use performance::draw_performance;
 pub(super) use weather::{draw_weather, draw_weather_tile};
 
 const TRAY_COLUMNS: usize = 6;
@@ -114,11 +134,28 @@ impl<'a> Panel<'a> {
             false,
         )
     }
+    fn text_width(&self, text: &str, size: f32) -> Result<f32> {
+        let fmt = self.fonts.create_format(
+            FAMILY_SANS, size * self.scale, FontEngine::weight_normal(),
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
+        )?;
+        let layout = self.fonts.layout(&fmt, text, self.bounds.w, self.bounds.h)?;
+        let mut metrics = Default::default();
+        unsafe { layout.GetMetrics(&mut metrics)? };
+        Ok(metrics.width / self.scale)
+    }
     fn title(&self, b: RectF, txt: &str) -> Result<()> {
         self.text(b, txt, 15., self.p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)
     }
     fn sub(&self, b: RectF, txt: &str) -> Result<()> {
         self.text(b, txt, 12.5, self.p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, false)
+    }
+    fn symbol(&self, b: RectF, glyph: &str, size: f32, color: Rgba) -> Result<()> {
+        draw_text(
+            self.dc, self.fonts, glyph, crate::render::fonts::FAMILY_OUTLINED, size * self.scale,
+            FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            self.px(b), color, false,
+        )
     }
     fn icon(&self, b: RectF, glyph: &str, size: f32, color: Rgba) -> Result<()> {
         draw_text(
@@ -570,6 +607,66 @@ pub fn draw_notifications_panel(
         }
     }
     Ok(())
+}
+
+pub(super) fn dashboard_header(
+    dc: &ID2D1DeviceContext,
+    fonts: &FontEngine,
+    snap: &RenderSnapshot<'_>,
+    dashboard: &Dashboard,
+    cache: &DashboardCache,
+    hovered: Option<usize>,
+    hits: &mut Vec<PanelHitRegion>,
+    update_left: i32,
+) -> Result<()> {
+    let p = snap.palette;
+    let scale = dashboard.scale;
+    let (w, _) = dashboard.size();
+    let h = dashboard.body_top() - 1.;
+    let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
+    let cy = ui.height() * 0.5;
+    let first = dashboard.tab_bounds(0).x;
+    if first > update_left as f32 {
+        let available = first / scale - 92.;
+        let avatar = r(29., cy - 16., 32., 32.);
+        // The overview already has a full profile card.
+        if dashboard.tab() == 0 {
+            let now = unsafe { GetLocalTime() };
+            let day = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][now.wDayOfWeek as usize];
+            let month = MONTHS[now.wMonth as usize - 1];
+            ui.icon(avatar, "calendar_today", 24., p.primary)?;
+            ui.title(r(70., cy - 18., available, 20.), day)?;
+            ui.sub(r(70., cy + 1., available, 18.), &format!("{month} {}, {}", now.wDay, now.wYear))?;
+        } else {
+            if let Some(bitmap) = cache.portrait(dc) {
+                draw_circular_bgra_bitmap(dc, bitmap, 45. * scale, h * 0.5, 16. * scale)?;
+            } else {
+                ui.fill(avatar, 16., p.primary_container)?;
+                ui.icon(avatar, "nightlight", 19., p.primary)?;
+            }
+            ui.title(r(70., cy - 18., available, 20.), &snap.config.appearance.profile_name)?;
+            let platform = if snap.glaze.connected { "Windows 11 · GlazeWM" } else { "Windows 11" };
+            ui.text(r(70., cy + 1., available, 18.), platform, 11., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        }
+    }
+    let tabs = [("grid_view", "Dashboard"), ("music_note", "Media"), ("vital_signs", "Performance"), ("cloud", "Weather")];
+    for (i, (icon, label)) in tabs.into_iter().enumerate() {
+        let tab = dashboard.tab_bounds(i);
+        let hit = r(tab.x - 14. * scale, 0., tab.w + 28. * scale, h);
+        hits.push(PanelHitRegion { rect: hit, action: PanelClickAction::DashTab(i as u8) });
+        if hit.right() < update_left as f32 { continue; }
+        let selected = i == dashboard.tab() as usize;
+        let hot = hovered == Some(i);
+        let color = if selected { p.primary } else if hot { p.on_surface } else { p.on_surface_variant };
+        let x = tab.x / scale;
+        let width = tab.w / scale;
+        if hot && !selected {
+            ui.fill(r(x - 10., cy - 17., width + 20., 34.), 10., p.on_surface.with_alpha(0.06))?;
+        }
+        ui.symbol(r(x, cy - 11., 16., 22.), icon, 15., color)?;
+        ui.text(r(x + 21., cy - 12., width - 20., 24.), label, 13., color, DWRITE_TEXT_ALIGNMENT_LEADING, selected)?;
+    }
+    ui.line(0., ui.height(), ui.width())
 }
 
 pub(super) fn profile(
