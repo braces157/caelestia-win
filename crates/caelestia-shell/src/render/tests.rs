@@ -39,12 +39,12 @@ fn render_shell() -> Result<()> {
         weather: &WeatherState {
             loaded: true,
             temp_c: 24.0,
-            description: "Clear".into(),
+            description: "Clear sky".into(),
             city: "Bangkok".into(),
             feels_like_c: 26.,
             humidity_pct: 82,
             wind_kph: 8.,
-            forecast: ["Today", "Sun", "Mon", "Tue", "Wed"]
+            forecast: ["Today", "Tomorrow", "Mon", "Tue", "Wed"]
                 .into_iter()
                 .enumerate()
                 .map(|(i, day)| ForecastDay {
@@ -52,7 +52,7 @@ fn render_shell() -> Result<()> {
                     wmo_code: [0, 1, 3, 61, 2][i],
                     temp_max_c: 29. + i as f32,
                     temp_min_c: 22. + i as f32,
-                    rain_prob_pct: 18,
+                    rain_prob_pct: [0, 59, 84, 100, 33][i],
                 })
                 .collect(),
             ..Default::default()
@@ -134,6 +134,24 @@ fn render_shell() -> Result<()> {
             feels_like_c: 30.,
             ..snap.weather.clone()
         };
+        let traffic = SysGaugesState {
+            cpu_name: "Intel(R) Core(TM) Ultra 5 225H".into(),
+            gpu_name: "Intel Arc 130T GPU (16GB)".into(),
+            net_down_bps: 6_080_000.,
+            net_up_bps: 113_664.,
+            net_down_hist: vec![0., 0., 0., 0., 0., 0., 0., 0., 3_800_000., 0., 0., 0., 15_600_000., 6_080_000.],
+            net_up_hist: vec![0., 0., 0., 0., 0., 0., 0., 0., 170_000., 0., 0., 0., 360_000., 113_664.],
+            ..snap.gauges.clone()
+        };
+        let unavailable = WeatherState { unavailable: true, ..Default::default() };
+        let cold = WeatherState {
+            temp_c: -14.5, feels_like_c: -22., wind_kph: 109., humidity_pct: 100,
+            city: "Saint-Jean-sur-Richelieu".into(), description: "Snow showers".into(), wmo_code: 85,
+            forecast: snap.weather.forecast.iter().map(|day| ForecastDay {
+                temp_min_c: -19., temp_max_c: -12., wmo_code: 85, ..day.clone()
+            }).collect(),
+            ..snap.weather.clone()
+        };
         let connected =
             NetworkState { connected: true, ssid: "Studio Wi-Fi".into(), signal_pct: 87, ..Default::default() };
         let long_network = NetworkState {
@@ -202,6 +220,9 @@ fn render_shell() -> Result<()> {
             (26, (539, 231)),
             (27, dash),
             (28, (380, 158)),
+            (35, dash),
+            (36, dash),
+            (37, dash),
         ] {
             if matches!(view, 29..=31) {
                 snap.media = &paused;
@@ -235,15 +256,30 @@ fn render_shell() -> Result<()> {
             if view == 10 {
                 snap.palette = &light;
             }
+            if matches!(view, 34 | 36) {
+                snap.gauges = &traffic;
+                snap.battery = if view == 34 {
+                    &BatteryState { present: true, percent: 79, plugged_in: true, charging: false }
+                } else {
+                    &BatteryState { present: true, percent: 100, plugged_in: true, charging: false }
+                };
+            }
+            if view == 35 {
+                snap.palette = &light;
+                snap.weather = &cold;
+            }
+            if view == 37 {
+                snap.weather = &unavailable;
+            }
             let mut dashboard = match view {
                 7 | 24 | 31..=34 => Dashboard::new(2880., 1800., 1.75, 2618.),
-                8 => Dashboard::new(1080., 1920., 1.25, 900.),
+                8 | 35 | 36 => Dashboard::new(1080., 1920., 1.25, 900.),
                 _ => Dashboard::new(1920., 1080., 1., 1770.),
             };
             let tab = match view {
                 1 | 6 | 11 | 30 | 32 => 1,
-                2 | 8 | 33 | 34 => 2,
-                3 | 20 | 24 | 27 => 3,
+                2 | 8 | 33 | 34 | 36 => 2,
+                3 | 20 | 24 | 27 | 35 | 37 => 3,
                 _ => 0,
             };
             dashboard.select(tab);
@@ -392,7 +428,7 @@ fn render_shell() -> Result<()> {
                         0,
                         0.5,
                         0.4,
-                        18.,
+                        if view == 36 { 100. } else { 18. },
                         31.,
                         49.,
                         None,
@@ -405,6 +441,13 @@ fn render_shell() -> Result<()> {
                             .all(|(i, h)| matches!(h.action,PanelClickAction::DashTab(n) if n==i as u8))
                     );
                     assert!(hits.len() >= 4);
+                    assert!(hits[..4].windows(2).all(|pair| pair[0].rect.right() <= pair[1].rect.x));
+                    if !dashboard.active() {
+                        let target = hits[tab as usize].rect;
+                        let line = dashboard.underline();
+                        assert!(target.x <= line.x && target.right() >= line.right());
+                        assert!((target.bottom() - line.bottom()).abs() < 0.01);
+                    }
                     if tab <= 1 && !dashboard.active() {
                         let controls: Vec<_> = hits
                             .iter()

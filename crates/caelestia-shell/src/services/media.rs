@@ -247,14 +247,17 @@ fn decode_thumbnail(thumb: &windows::Storage::Streams::IRandomAccessStreamRefere
 
 /// Decode embedded profile images and media thumbnails at the same texture size.
 pub(crate) fn decode_square(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    const SZ: u32 = 256;
+    decode_texture(bytes, 256, 256)
+}
+
+pub(crate) fn decode_texture(bytes: &[u8], width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let mem = SHCreateMemStream(Some(bytes))?;
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let dec = wic.CreateDecoderFromStream(&mem, std::ptr::null(), WICDecodeMetadataCacheOnLoad).ok()?;
         let frame = dec.GetFrame(0).ok()?;
         let scaler = wic.CreateBitmapScaler().ok()?;
-        scaler.Initialize(&frame, SZ, SZ, WICBitmapInterpolationModeFant).ok()?;
+        scaler.Initialize(&frame, width, height, WICBitmapInterpolationModeFant).ok()?;
         let conv = wic.CreateFormatConverter().ok()?;
         conv.Initialize(
             &scaler,
@@ -265,8 +268,9 @@ pub(crate) fn decode_square(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-        let mut bgra = vec![0u8; (SZ * SZ * 4) as usize];
-        conv.CopyPixels(std::ptr::null(), SZ * 4, &mut bgra).ok()?;
-        Some((SZ, SZ, bgra))
+        let stride = width.checked_mul(4)?;
+        let mut bgra = vec![0u8; stride.checked_mul(height)? as usize];
+        conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+        Some((width, height, bgra))
     }
 }
