@@ -60,7 +60,7 @@ use caelestia_core::glazewm::GlazeState;
 use caelestia_core::state::{
     AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, NetworkState,
     NotificationItem, OsdKind, PopoutKind, ShellEvent, SysGaugesState, TrayIconInfo, WeatherState,
-    WindowPreview,
+    WindowIcon, WindowPreview,
 };
 
 use crate::event_bus::EventBus;
@@ -84,7 +84,7 @@ use crate::services::system::{
     adjust_monitor_brightness, brightness_level, BrightnessNotifications, capture_window_preview,
     open_windows_settings, perform_session_action, prime_cpu_tracker, read_battery_state, read_lock_keys,
     sample_sys_gauges, set_detected_gpu_name, set_power_profile,
-    spawn_network_and_bluetooth_services, spawn_weather_service,
+    spawn_network_and_bluetooth_services, spawn_weather_service, spawn_window_icons,
 };
 use crate::services::tray::{dispatch_tray_click, spawn_tray_service, stop_tray_service};
 use crate::services::wallpaper::resolve_palette;
@@ -542,6 +542,16 @@ impl MonitorHost {
         })
     }
 
+    fn companion_wait_ms(&self) -> u32 {
+        if self.dash_open && self.dash_anim.value >= 0.98 && !self.is_fullscreen
+            && self.dashboard.tab() == 1 && !self.dashboard.active()
+        {
+            self.dashboard_cache.companion_wait_ms()
+        } else {
+            u32::MAX
+        }
+    }
+
     fn is_animating(&self, media_playing: bool) -> bool {
         self.bar_feedback.iter().any(|a| a.active)
             || self.hover_fade.active
@@ -802,6 +812,8 @@ struct ShellApp {
     gauges: SysGaugesState,
     notifications: Vec<NotificationItem>,
     tray_icons: Vec<TrayIconInfo>,
+    window_icons: Vec<WindowIcon>,
+    icon_request: std::sync::mpsc::Sender<(String, u64)>,
     active_preview: Option<WindowPreview>,
     brightness_pct: f32,
     // Controllers
@@ -897,6 +909,8 @@ impl ShellApp {
             gauges: sample_sys_gauges(),
             notifications: Vec::new(),
             tray_icons: Vec::new(),
+            window_icons: Vec::new(),
+            icon_request: spawn_window_icons(sender.clone()),
             active_preview: None,
             brightness_pct: 0.75,
             glaze_ctl,
@@ -1147,6 +1161,13 @@ impl ShellApp {
             }
             ShellEvent::GlazeUpdated(st) => {
                 let focus_changed = self.glaze.focused_window != st.focused_window;
+                if let Some(window) = &st.focused_window {
+                    let same_window = self.glaze.focused_window.as_ref()
+                        .is_some_and(|old| old.handle == window.handle && old.id == window.id);
+                    if !same_window && window.handle != 0 && !self.window_icons.iter().any(|i| i.matches(window)) {
+                        let _ = self.icon_request.send((window.id.clone(), window.handle));
+                    }
+                }
                 for h in &mut self.hosts {
                     let monitor = st.monitors.get(&h.desc.device_name);
                     if self.config.interaction.hide_on_fullscreen {
@@ -1299,6 +1320,19 @@ impl ShellApp {
                         h.popout_h_anim.set_target(height, 0.25, AnimCurve::Standard);
                         h.clip_dirty = true;
                     }
+                }
+            }
+            ShellEvent::WindowIconReady(icon) => {
+                // Ignore late results after a focus switch. Windows can recycle HWNDs.
+                let Some(window) = self.glaze.focused_window.as_ref().filter(|w| icon.matches(w)) else {
+                    return;
+                };
+                self.window_icons.retain(|i| !i.matches(window));
+                self.window_icons.insert(0, icon);
+                self.window_icons.truncate(8); // At most 2 MiB of 256px icons.
+                for h in &mut self.hosts {
+                    h.bar_dirty = true;
+                    h.panel_dirty |= h.popout_kind == PopoutKind::ActiveWindow;
                 }
             }
             ShellEvent::WindowPreviewReady(prev) => {
@@ -1836,6 +1870,9 @@ impl ShellApp {
             gauges: &self.gauges,
             notifications: &self.notifications,
             tray_icons: &self.tray_icons,
+            active_icon: self.glaze.focused_window.as_ref()
+                .and_then(|w| self.window_icons.iter().find(|i| i.matches(w)))
+                .map(|i| &i.bgra),
             active_preview: self.active_preview.as_ref(),
             brightness_pct: self.brightness_pct,
         };
@@ -1900,6 +1937,8 @@ impl ShellApp {
                     if !h.panel_dirty {
                         update_left = h.dashboard.overview_update_left(gauges_changed);
                     }
+                    h.panel_dirty = true;
+                } else if h.companion_wait_ms() == 0 {
                     h.panel_dirty = true;
                 }
             }
@@ -2051,7 +2090,7 @@ impl ShellApp {
                 wait = wait.min(rem.max(1));
             }
             if h.dash_open {
-                wait = wait.min(120);
+                wait = wait.min(120).min(h.companion_wait_ms());
             } else if h.popout_anim.to > 0.5 && h.popout_kind != PopoutKind::None {
                 wait = wait.min(120);
             }

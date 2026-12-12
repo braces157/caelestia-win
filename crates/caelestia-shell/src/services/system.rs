@@ -65,7 +65,7 @@ use crate::event_bus::EventSender;
 use caelestia_core::config::WeatherConfig;
 use caelestia_core::state::{
     BatteryState, BluetoothState, ForecastDay, LockKeysState, NetworkState, ShellEvent,
-    SysGaugesState, WeatherState, WindowPreview,
+    SharedBitmap, SysGaugesState, WeatherState, WindowIcon, WindowPreview,
 };
 
 // ============================================================================
@@ -682,6 +682,29 @@ pub fn sample_sys_gauges() -> SysGaugesState {
     }
 }
 
+/// Keep executable I/O and WM_GETICON timeouts off the UI and GlazeWM threads.
+pub fn spawn_window_icons(sender: EventSender) -> std::sync::mpsc::Sender<(String, u64)> {
+    let (tx, requests) = std::sync::mpsc::channel::<(String, u64)>();
+    std::thread::Builder::new()
+        .name("window-icons".into())
+        .spawn(move || {
+            while let Ok(request) = requests.recv() {
+                let (window_id, handle) = requests.try_iter().last().unwrap_or(request);
+                let hwnd = HWND(handle as *mut c_void);
+                if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() {
+                    continue;
+                }
+                if let Some(image) = application_icon(hwnd).or_else(|| window_icon(hwnd)) {
+                    sender.send(ShellEvent::WindowIconReady(WindowIcon {
+                        window_id, hwnd: handle, bgra: SharedBitmap::new(image),
+                    }));
+                }
+            }
+        })
+        .ok();
+    tx
+}
+
 // Browser window icons can be small, profile-badged variants. Prefer a large
 // resource from the running app, keeping the window icon for inaccessible apps.
 fn application_icon(hwnd: HWND) -> Option<(u32, u32, Vec<u8>)> {
@@ -716,7 +739,7 @@ pub(crate) fn executable_icon(path: &[u16; 260]) -> Option<(u32, u32, Vec<u8>)> 
     }
 }
 
-/// Capture the scaled window and its icon off-thread when the popout opens.
+/// Capture the scaled window off-thread only when the popout opens.
 pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<WindowPreview> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
     if hwnd_raw == 0 {
@@ -802,8 +825,7 @@ pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<W
         if non_zero < 16 {
             return None;
         }
-        let icon_bgra = application_icon(hwnd).or_else(|| window_icon(hwnd));
-        Some(WindowPreview { hwnd: hwnd_raw, width: dw, height: dh, bgra, icon_bgra })
+        Some(WindowPreview { hwnd: hwnd_raw, width: dw, height: dh, bgra })
     }
 }
 

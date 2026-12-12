@@ -290,9 +290,7 @@ pub fn draw_popout_panel(
             let app = focused.map_or("Desktop", |f| f.process_name.trim_end_matches(".exe"));
             let title = focused.map_or("", |f| f.title.trim());
             let icon = r(20., 16., 38., 38.);
-            if let Some((iw, ih, bytes)) = preview.and_then(|a| a.icon_bgra.as_ref()) {
-                draw_bgra_bitmap(dc, *iw, *ih, bytes, ui.px(icon))?;
-            } else {
+            if !draw_active_icon(dc, snap, ui.px(icon)) {
                 ui.fill(icon, 13., p.primary.with_alpha(0.14))?;
                 ui.icon(icon, app_category_icon(app), 21., p.primary)?;
             }

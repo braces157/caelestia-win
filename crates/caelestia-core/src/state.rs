@@ -100,8 +100,20 @@ pub struct WeatherState {
 }
 
 #[derive(Clone, Debug)]
+pub struct WindowIcon {
+    pub window_id: String,
+    pub hwnd: u64,
+    pub bgra: SharedBitmap,
+}
+
+impl WindowIcon {
+    pub fn matches(&self, window: &crate::glazewm::GlazeWindow) -> bool {
+        self.hwnd == window.handle && self.window_id == window.id
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct WindowPreview {
-    pub icon_bgra: Option<(u32, u32, Vec<u8>)>,
     pub hwnd: u64,
     pub width: u32,
     pub height: u32,
@@ -185,6 +197,7 @@ pub enum ShellEvent {
     SysGaugesUpdated(SysGaugesState),
     NotificationsUpdated { items: Vec<NotificationItem>, newest_toast: Option<NotificationItem> },
     TrayUpdated(Vec<TrayIconInfo>),
+    WindowIconReady(WindowIcon),
     WindowPreviewReady(WindowPreview),
     FullscreenChanged { monitor_device: String, is_fullscreen: bool },
     HotkeyTriggered(String),

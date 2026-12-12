@@ -10,7 +10,8 @@ use std::ffi::c_void;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_TEXT_ALIGNMENT, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_FAR, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory5,
     IDWriteFontCollection, IDWriteFontCollection1, IDWriteFontSetBuilder1, IDWriteInMemoryFontFileLoader,
     IDWriteTextFormat, IDWriteTextLayout,
@@ -133,7 +134,8 @@ impl FontEngine {
             fmt.SetParagraphAlignment(v_align)?;
             fmt.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
         }
-        if family.0 != FAMILY_ICONS.0 && family.0 != FAMILY_OUTLINED.0 && !wrap {
+        // A bottom-aligned, wrapped track title would otherwise lose its first lines.
+        if family.0 != FAMILY_ICONS.0 && family.0 != FAMILY_OUTLINED.0 && (!wrap || v_align == DWRITE_PARAGRAPH_ALIGNMENT_FAR) {
             unsafe {
                 let sign = self.factory.CreateEllipsisTrimmingSign(&fmt)?;
                 fmt.SetTrimming(

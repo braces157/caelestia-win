@@ -187,7 +187,7 @@ fn parse_window(w: &serde_json::Value) -> GlazeWindow {
 /// Maps a Windows process name to an upstream Caelestia Material Symbols Rounded icon ligature.
 pub fn app_category_icon(process_name: &str) -> &'static str {
     let p = process_name.to_lowercase();
-    if p.contains("code") || p.contains("zed") || p.contains("cursor") || p.contains("t3") || p.contains("devenv") || p.contains("idea") {
+    if p.contains("code") || p.contains("zed") || p.contains("cursor") || p.contains("t3") || p.contains("devenv") || p.contains("idea") || p.contains("antigravity") {
         "code"
     } else if p.contains("terminal") || p.contains("wezterm") || p.contains("alacritty") || p.contains("kitty") || p.contains("pwsh") || p.contains("cmd") || p.contains("tabby") {
         "terminal"
@@ -195,6 +195,8 @@ pub fn app_category_icon(process_name: &str) -> &'static str {
         "web"
     } else if p.contains("spotify") || p.contains("music") || p.contains("vlc") || p.contains("potplayer") || p.contains("mpv") {
         "music_note"
+    } else if p.contains("chatgpt") || p.contains("claude") {
+        "chat"
     } else if p.contains("discord") || p.contains("telegram") || p.contains("slack") || p.contains("teams") || p.contains("wechat") {
         "forum"
     } else if p.contains("explorer") || p.contains("files") || p.contains("everything") {
