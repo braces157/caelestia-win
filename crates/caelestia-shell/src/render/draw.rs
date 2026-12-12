@@ -39,7 +39,7 @@ use caelestia_core::glazewm::{app_category_icon, GlazeMonitorState, GlazeState};
 use caelestia_core::state::{
     AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, NetworkState,
     NotificationItem, OsdKind, PopoutKind, SysGaugesState, TrayIconInfo, WeatherState,
-    WindowPreview,
+    SharedBitmap, WindowPreview,
 };
 
 use crate::render::fonts::{FontEngine, FAMILY_ICONS, FAMILY_RUBIK, FAMILY_SANS};
@@ -106,6 +106,7 @@ pub struct RenderSnapshot<'a> {
     pub gauges: &'a SysGaugesState,
     pub notifications: &'a [NotificationItem],
     pub tray_icons: &'a [TrayIconInfo],
+    pub active_icon: Option<&'a SharedBitmap>,
     pub active_preview: Option<&'a WindowPreview>,
     pub brightness_pct: f32,
 }
@@ -157,8 +158,10 @@ fn draw_text(
 #[derive(Default)]
 pub struct DashboardCache {
     album: OnceCell<ID2D1Bitmap1>,
+    companion: OnceCell<std::cell::RefCell<media_scene::Companion>>,
     portrait: OnceCell<ID2D1Bitmap1>,
     mountains: OnceCell<ID2D1Bitmap1>,
+    harbor: OnceCell<ID2D1Bitmap1>,
     round_stroke: OnceCell<ID2D1StrokeStyle>,
 }
 
@@ -208,6 +211,13 @@ impl DashboardCache {
         }
         self.album.get()
     }
+}
+
+fn draw_active_icon(dc: &ID2D1DeviceContext, snap: &RenderSnapshot<'_>, dst: RectF) -> bool {
+    snap.active_icon.is_some_and(|icon| {
+        let (w, h, pixels) = icon.as_ref();
+        draw_bgra_bitmap(dc, *w, *h, pixels, dst).is_ok()
+    })
 }
 
 fn draw_bgra_bitmap(dc: &ID2D1DeviceContext, w: u32, h: u32, bgra: &[u8], dst: RectF) -> Result<()> {
@@ -280,39 +290,8 @@ pub struct BarLayers {
     pub workspace: Option<WorkspaceInk>,
 }
 
-#[derive(PartialEq)]
-pub struct WorkspaceInk {
-    pub bounds: RectF,
-    pub scale: f32,
-    rows: Vec<(RectF, Option<&'static str>)>,
-    fill: Rgba,
-    ink: Rgba,
-}
-
-impl WorkspaceInk {
-    // The foreground stays registered with the icons on the base layer.
-    // Moving the capsule clip reveals only the covered parts of each glyph.
-    pub fn paint(&self, dc: &ID2D1DeviceContext, offset: POINT, fonts: &FontEngine) -> Result<()> {
-        unsafe {
-            dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
-            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            dc.Clear(Some(&D2D1_COLOR_F {
-                r: self.fill.r as f32 / 255., g: self.fill.g as f32 / 255.,
-                b: self.fill.b as f32 / 255., a: 1.,
-            }));
-        }
-        for &(r, icon) in &self.rows {
-            let cy = r.y + if icon.is_some() { 11. * self.scale } else { r.h * 0.5 };
-            draw_pacman(dc, r.x + 0.5 * r.w, cy, 5.2 * self.scale, self.ink)?;
-            if let Some(icon) = icon {
-                draw_text(dc, fonts, icon, FAMILY_ICONS, 13.5 * self.scale, FontEngine::weight_normal(),
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    RectF::new(r.x, r.y + 19. * self.scale, r.w, 17. * self.scale), self.ink, false)?;
-            }
-        }
-        Ok(())
-    }
-}
+mod workspaces;
+use workspaces::WorkspaceInk;
 
 pub fn draw_bar(
     dc: &ID2D1DeviceContext,
@@ -326,7 +305,7 @@ pub fn draw_bar(
     compact: bool,
     modules: &[String],
     ws_trail: &mut WorkspaceTrailAnim,
-    mut layers: Option<&mut BarLayers>,
+    layers: Option<&mut BarLayers>,
     out_hits: &mut Vec<HitRegion>,
 ) -> Result<()> {
     out_hits.clear();
@@ -343,31 +322,8 @@ pub fn draw_bar(
         snap.wall_luminance,
     );
 
-    let mon_glaze: Option<&GlazeMonitorState> = snap.glaze.monitors.get(device_name).filter(|m| !m.workspaces.is_empty());
-    let ws_count = mon_glaze.map(|m| m.workspaces.len()).unwrap_or(4).max(1);
-    let ws_gap = dp(4.0);
-    let ws_pad = if compact { dp(4.) } else { dp(6.) };
-    let mut ws_heights = Vec::with_capacity(ws_count);
-    let mut ws_offsets = Vec::with_capacity(ws_count);
-    let mut ws_cur_y = ws_pad;
-    for i in 0..ws_count {
-        let has_app = !compact
-            && mon_glaze
-                .and_then(|m| m.workspaces.get(i))
-                .map(|w| !w.window_processes.is_empty())
-                .unwrap_or(false);
-        let ih = if has_app {
-            dp(38.0)
-        } else if compact {
-            dp(20.0)
-        } else {
-            dp(26.0)
-        };
-        ws_offsets.push(ws_cur_y);
-        ws_heights.push(ih);
-        ws_cur_y += ih + if i + 1 < ws_count { ws_gap } else { 0.0 };
-    }
-    let ws_pill_h = ws_cur_y + ws_pad;
+    let monitor = snap.glaze.monitors.get(device_name).filter(|m| !m.workspaces.is_empty());
+    let mut workspace = None;
 
     // Status icons enabled count
     let visible_status: Vec<&str> = snap
@@ -424,7 +380,9 @@ pub fn draw_bar(
                 non_empty_count += 1;
             }
             "workspaces" => {
-                fixed_h += ws_pill_h;
+                let ink = WorkspaceInk::layout(monitor, compact, inner_w, scale, pal);
+                fixed_h += ink.bounds.h;
+                workspace = Some(ink);
                 non_empty_count += 1;
             }
             "active_window" => {
@@ -485,7 +443,6 @@ pub fn draw_bar(
     }
 
     let mut y = v_pad;
-    let retained = layers.is_some();
     let mut highlights = Vec::with_capacity(out_hits.capacity());
     let mut highlight = |i: usize, r: RectF, color: Rgba| {
         debug_assert_eq!(i, highlights.len());
@@ -514,132 +471,30 @@ pub fn draw_bar(
                 y += r.h + mod_spacing;
             }
             "workspaces" => {
-                let pill_r = RectF::new(left_x, y, inner_w, ws_pill_h);
+                let Some(ink) = workspace.as_mut() else { continue };
+                let ws_pill_h = ink.bounds.h;
+                let pill = RectF::new(left_x, y, inner_w, ws_pill_h);
                 let bg = brush(dc, pill_bg)?;
-                unsafe { dc.FillRoundedRectangle(&rrect(pill_r, inner_w * 0.5), &bg) };
+                unsafe { dc.FillRoundedRectangle(&rrect(pill, inner_w * 0.5), &bg) };
 
-                let active_idx = mon_glaze.map(|m| m.active_workspace_idx).unwrap_or(0).min(ws_count - 1);
-                let target_start = ws_offsets[active_idx];
-                let target_end = target_start + ws_heights[active_idx];
-                ws_trail.set_bounds(target_start, target_end, snap.config.bar.workspace_trail);
-
-                let ind_x = left_x + ws_pad;
-                let ind_w = inner_w - ws_pad * 2.0;
-
-                // Upstream OccupiedBg.qml: connected pill behind contiguous occupied workspaces!
-                if let Some(mg) = mon_glaze {
-                    let occ_bg = pal.layer_surface(
-                        pal.surface_container_highest,
-                        snap.config.appearance.surface_opacity,
-                        0.68,
-                        snap.wall_luminance,
-                    );
-                    let occ_br = brush(dc, occ_bg)?;
-                    let mut i = 0usize;
-                    while i < ws_count {
-                        if mg.workspaces[i].window_count > 0 {
-                            let start = i;
-                            while i + 1 < ws_count && mg.workspaces[i + 1].window_count > 0 {
-                                i += 1;
-                            }
-                            let gy0 = y + ws_offsets[start];
-                            let gy1 = y + ws_offsets[i] + ws_heights[i];
-                            let gr = RectF::new(ind_x, gy0, ind_w, gy1 - gy0);
-                            unsafe { dc.FillRoundedRectangle(&rrect(gr, ind_w * 0.5), &occ_br) };
-                        }
-                        i += 1;
-                    }
-                }
-
-                // Elastic trailing active indicator capsule (`ActiveIndicator.qml`)!
-                let ind_y = y + ws_trail.start.value.clamp(0., ws_pill_h - dp(16.));
-                let ind_h = (y + ws_trail.end.value - ind_y).clamp(dp(16.), (pill_r.bottom() - ind_y).max(dp(16.)));
-                let ind_rect = RectF::new(ind_x, ind_y, ind_w, ind_h);
-                if let Some(layers) = layers.as_deref_mut() {
-                    layers.workspace = Some(WorkspaceInk {
-                        bounds: RectF::new(ind_x, y, ind_w, ws_pill_h),
-                        scale, rows: Vec::with_capacity(ws_count), fill: pal.primary, ink: pal.on_primary,
-                    });
-                } else {
-                    // Offscreen exports draw the settled bar in a single pass.
-                    let ind_br = brush(dc, pal.primary)?;
-                    unsafe { dc.FillRoundedRectangle(&rrect(ind_rect, ind_w * 0.5), &ind_br) };
-                }
-
-                // Exact original Caelestia workspaces: ZERO numbers — Pac-Man + dots + running app icon!
-                let cx = ind_x + ind_w * 0.5;
-                for i in 0..ws_count {
-                    let iy = y + ws_offsets[i];
-                    let ih = ws_heights[i];
-                    highlight(out_hits.len(), RectF::new(ind_x, iy, ind_w, ih), pal.primary);
-                    let (ws_name, occupied, is_active, first_proc) = if let Some(mg) = mon_glaze {
-                        let w = &mg.workspaces[i];
-                        (
-                            w.name.clone(),
-                            w.window_count > 0,
-                            i == active_idx,
-                            w.window_processes.first().map(|s| s.as_str()),
-                        )
-                    } else {
-                        ((i + 1).to_string(), i == 0, i == 0, None)
-                    };
-
-                    let has_app = !compact && first_proc.is_some();
-                    let top_cy = if has_app { iy + dp(11.0) } else { iy + ih * 0.5 };
-                    if let Some(layer) = layers.as_deref_mut().and_then(|l| l.workspace.as_mut()) {
-                        layer.rows.push((RectF::new(ind_x, iy, ind_w, ih), first_proc.filter(|_| !compact).map(app_category_icon)));
-                    }
-                    let covered_by_pill = !retained && top_cy >= ind_y && top_cy <= ind_y + ind_h;
-
-                    if covered_by_pill {
-                        let _ = draw_pacman(dc, cx, top_cy, dp(5.2), pal.on_primary);
-                    } else if occupied || (!retained && is_active) {
-                        let _ = draw_pacman(dc, cx, top_cy, dp(4.4), pal.on_surface);
-                    } else {
-                        let dot_r = dp(2.8);
-                        let dot_br = brush(dc, pal.outline.with_alpha(0.55))?;
-                        unsafe {
-                            dc.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: Vector2::new(cx, top_cy),
-                                    radiusX: dot_r,
-                                    radiusY: dot_r,
-                                },
-                                &dot_br,
-                            );
-                        }
-                    }
-
-                    if let Some(proc_name) = first_proc.filter(|_| !compact) {
-                        let app_cy = iy + dp(28.0);
-                        let app_covered = !retained && app_cy >= ind_y && app_cy <= ind_y + ind_h;
-                        let app_col = if app_covered {
-                            pal.on_primary
-                        } else {
-                            pal.on_surface_variant
-                        };
-                        draw_text(
-                            dc, fonts, app_category_icon(proc_name), FAMILY_ICONS, dp(13.5),
-                            FontEngine::weight_normal(),
-                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                            RectF::new(ind_x, iy + dp(19.0), ind_w, dp(17.0)), app_col, false,
-                        )?;
-                    }
-
+                let active = monitor.map_or(0, |m| m.active_workspace_idx.min(m.workspaces.len() - 1));
+                ink.place(pill, active, ws_trail, snap.config.bar.workspace_trail);
+                ink.draw_base(dc, fonts, pal, layers.is_none().then_some(active))?;
+                for (i, rect) in ink.slots().enumerate() {
+                    let name = monitor.map_or_else(|| (i + 1).to_string(), |m| m.workspaces[i].name.clone());
+                    highlight(out_hits.len(), rect, pal.primary);
                     out_hits.push(HitRegion {
-                        rect: RectF::new(0.0, iy, bar_w_px, ih),
-                        action: BarHitAction::Workspace(ws_name),
-                        center_y: iy + ih * 0.5,
+                        rect: RectF::new(0., rect.y, bar_w_px, rect.h),
+                        action: BarHitAction::Workspace(name),
+                        center_y: rect.y + rect.h * 0.5,
                     });
                 }
                 y += ws_pill_h + mod_spacing;
             }
             "active_window" => {
                 if active_win_h < dp(24.) { y += active_win_h + mod_spacing; continue; }
-                let (icon_name, title) = match snap.glaze.focused_window {
-                    Some(ref fw) => (app_category_icon(&fw.process_name), fw.title.as_str()),
-                    None => ("desktop_windows", "Desktop"),
-                };
+                let focused = snap.glaze.focused_window.as_ref();
+                let title = focused.map_or("Desktop", |fw| fw.title.as_str());
                 let text_avail = (active_win_h - dp(32.)).max(0.);
                 let title_size = dp(if compact { 12. } else { 14. });
                 let mut metrics = Default::default();
@@ -653,13 +508,17 @@ pub fn draw_bar(
                 let top = y + (active_win_h - content_h) * 0.5;
                 let r = RectF::new(left_x, top, inner_w, content_h);
                 highlight(out_hits.len(),r,pal.primary);
-                let icon_r = RectF::new(left_x, top + dp(2.), inner_w, dp(22.0));
-                draw_text(
-                    dc, fonts, icon_name, FAMILY_ICONS, dp(18.0),
-                    FontEngine::weight_normal(),
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    icon_r, pal.on_surface_variant, false,
-                )?;
+                let size = dp(20.).min(inner_w);
+                let logo = RectF::new((bar_w_px - size) * 0.5, top + dp(13.) - size * 0.5, size, size);
+                if !draw_active_icon(dc, snap, logo) {
+                    let icon_name = focused.map_or("desktop_windows", |fw| app_category_icon(&fw.process_name));
+                    draw_text(
+                        dc, fonts, icon_name, FAMILY_ICONS, dp(18.0),
+                        FontEngine::weight_normal(),
+                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        RectF::new(left_x, top + dp(2.), inner_w, dp(22.)), pal.on_surface_variant, false,
+                    )?;
+                }
 
                 // Rotated 90-degree vertical title below icon (exact Caelestia ActiveWindow.qml!)
                 if text_avail > dp(16.0) {
@@ -852,6 +711,7 @@ pub fn draw_bar(
     }
 
     if let Some(layers) = layers {
+        layers.workspace = workspace;
         layers.highlights = highlights;
     }
     Ok(())
@@ -862,6 +722,7 @@ pub fn draw_bar(
 // ============================================================================
 
 mod panels;
+mod media_scene;
 mod playback;
 pub use playback::PlaybackMotion;
 pub use panels::{draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel, popout_size, Hover};
@@ -926,98 +787,34 @@ pub fn draw_dashboard_panel(
     let draw_page = |active_tab: u8, hovered_panel_idx: Option<usize>, out_hits: &mut Vec<PanelHitRegion>| -> Result<()> {
         match active_tab {
             1 => {
-                // === TAB 1: Exact Upstream `Media.qml` (BackgroundShapes + Rotating Cookie9Sided Cover + Real Live Audio Visualiser!) ===
                 let card_r = RectF::new(pad, body_y, inner_w, inner_h);
                 fill_m3_card(dc, card_r, dp(26.0), card_bg, card_rim, scale)?;
+                let scene = RectF::new(pad + dp(8.), body_y + dp(8.), inner_w * 0.43, inner_h - dp(16.));
+                media_scene::draw(dc, snap, scene, scale, cache, viz_phase, audio_peak)?;
 
-                // Upstream `BackgroundShapes.qml`: subtle drifting organic M3 scalloped shapes behind media
-                unsafe { dc.PushAxisAlignedClip(&rect_d2d(card_r), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
-                let bg_shapes: [(f32, f32, f32, usize, f32, Rgba); 6] = [
-                    (0.12, 0.18, dp(42.0), 4, 0.14, pal.primary_container.with_alpha(0.13)),
-                    (0.88, 0.20, dp(52.0), 9, 0.09, pal.secondary_container.with_alpha(0.14)),
-                    (0.55, 0.14, dp(34.0), 6, 0.11, pal.tertiary_container.with_alpha(0.10)),
-                    (0.76, 0.82, dp(46.0), 8, 0.12, pal.primary_container.with_alpha(0.11)),
-                    (0.38, 0.85, dp(38.0), 4, 0.15, pal.secondary_container.with_alpha(0.12)),
-                    (0.93, 0.62, dp(30.0), 7, 0.10, pal.outline_variant.with_alpha(0.10)),
-                ];
-                for (si, (fx, fy, rad, lobes, amp, col_s)) in bg_shapes.iter().enumerate() {
-                    let drift_x = ((viz_phase * (0.14 + si as f32 * 0.03) + si as f32 * 1.7).sin()) * dp(18.0);
-                    let drift_y = ((viz_phase * (0.11 + si as f32 * 0.025) + si as f32 * 2.3).cos()) * dp(14.0);
-                    let sx = card_r.x + card_r.w * *fx + drift_x;
-                    let sy = card_r.y + card_r.h * *fy + drift_y;
-                    let rot = viz_phase * (if si % 2 == 0 { 0.18 } else { -0.15 }) + si as f32;
-                    let _ = fill_m3_scalloped_shape(dc, sx, sy, *rad, *lobes, *amp, rot, *col_s);
-                }
-                unsafe { dc.PopAxisAlignedClip() };
-
-                let left_cx = card_r.x + inner_w * 0.22;
-                let left_cy = card_r.y + inner_h * 0.5;
-                let art_r = dp(87.0).min(inner_h * 0.28);
-                let cover_rot = viz_phase * 0.22;
-
-                // Radial visualizer bars starting from the rotating Cookie9Sided contour,
-                // modulated by REAL live WASAPI speaker peak amplitude (`audio_peak`)!
-                let bars = 52usize;
-                let max_bar_len = dp(48.0);
-                let viz_br = brush(dc, pal.primary)?;
-                let viz_dim = brush(dc, pal.secondary_container)?;
-                let cap_style = cache.round_stroke(dc)?;
-                let live_energy = if snap.media.playing {
-                    (0.28 + audio_peak * 1.15).clamp(0.25, 1.0)
-                } else {
-                    0.08
-                };
-                for bi in 0..bars {
-                    let ang = (bi as f32 / bars as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                    let contour_r = art_r * (1.0 + 0.085 * (9.0 * (ang - cover_rot)).cos()) + dp(7.0);
-                    let wave = if snap.media.playing {
-                        let f1 = (viz_phase * 4.2 + bi as f32 * 0.55).sin() * 0.5 + 0.5;
-                        let f2 = (viz_phase * 7.1 - bi as f32 * 0.85).cos() * 0.5 + 0.5;
-                        let f3 = (viz_phase * 2.5 + bi as f32 * 0.30).sin() * 0.5 + 0.5;
-                        let band = f1 * 0.45 + f2 * 0.35 + f3 * 0.20;
-                        (0.12 + 0.88 * band * live_energy).clamp(0.08, 1.0)
-                    } else {
-                        0.10
-                    };
-                    let len = dp(4.0) + max_bar_len * wave;
-                    let p0 = Vector2::new(left_cx + contour_r * ang.cos(), left_cy + contour_r * ang.sin());
-                    let p1 = Vector2::new(left_cx + (contour_r + len) * ang.cos(), left_cy + (contour_r + len) * ang.sin());
-                    unsafe {
-                        dc.DrawLine(p0, p1, if snap.media.playing { &viz_br } else { &viz_dim }, dp(3.5), cap_style);
-                    }
-                }
-
-                // Rotating Material 3 Expressive `Cookie9Sided` scalloped cover art (`CoverVisualiser.qml:79`!)
-                let cover_path = fill_m3_scalloped_shape(dc, left_cx, left_cy, art_r, 9, 0.085, cover_rot, pal.primary_container)?;
-                if let Some(bitmap) = cache.album(dc, snap.media) {
-                    let _ = draw_scalloped_bgra_bitmap(dc, bitmap, cover_path, left_cx, left_cy, art_r * (1.0 + 0.085));
-                } else {
-                    panels::vinyl(dc, cap_style, pal, left_cx, left_cy, art_r * 0.87, viz_phase)?;
-                }
-
-                // Right section: track title, artist, big expressive transport row, M3 volume slider
-                let rx = card_r.x + inner_w * 0.43;
-                let rw = (card_r.right() - rx - dp(32.0)).max(dp(180.0));
+                let rx = scene.right() + dp(16.);
+                let rw = card_r.right() - rx - dp(24.);
                 let m_title = if snap.media.active { &snap.media.title } else { "Nothing playing" };
                 let m_artist = if snap.media.active { &snap.media.artist } else { "Start playback in a media app" };
                 draw_text(
-                    dc, fonts, m_title, FAMILY_SANS, dp(21.0),
-                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                    RectF::new(rx, card_r.y + inner_h * 0.10, rw, dp(54.0)), pal.primary, true,
+                    dc, fonts, m_title, FAMILY_SANS, dp(24.0),
+                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+                    RectF::new(rx, card_r.y + inner_h * 0.23 - dp(62.), rw, dp(62.)), pal.on_surface, true,
                 )?;
                 draw_text(
-                    dc, fonts, m_artist, FAMILY_SANS, dp(13.0),
+                    dc, fonts, m_artist, FAMILY_SANS, dp(15.0),
                     FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                    RectF::new(rx, card_r.y + inner_h * 0.10 + dp(57.), rw, dp(22.0)), pal.secondary, false,
+                    RectF::new(rx, card_r.y + inner_h * 0.23 + dp(6.), rw, dp(24.)), pal.primary, false,
                 )?;
 
-                playback::transport(dc, pal, playback, Vector2::new(rx + rw * 0.5, card_r.y + inner_h * 0.45),
+                playback::transport(dc, pal, playback, Vector2::new(rx + rw * 0.5, card_r.y + inner_h * 0.645),
                     scale, false, hovered_panel_idx, out_hits)?;
 
                 if let Some(timeline) = &snap.media.timeline {
                     let elapsed = timeline.elapsed();
                     let ratio = (elapsed / timeline.duration) as f32;
-                    let y = card_r.y + inner_h * 0.62;
+                    let y = card_r.y + inner_h * 0.415;
                     let track = RectF::new(rx + dp(24.), y, rw - dp(48.), dp(6.));
                     let rail = brush(dc, pal.surface_container_highest)?;
                     let ink = brush(dc, pal.primary)?;
@@ -1039,9 +836,9 @@ pub fn draw_dashboard_panel(
                 } else if snap.media.active && !snap.media.album.is_empty() {
                     draw_text(dc, fonts, &snap.media.album, FAMILY_SANS, dp(14.), FontEngine::weight_medium(),
                         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        RectF::new(rx,card_r.y + inner_h * 0.61,rw,dp(28.)),pal.secondary,false)?;
+                        RectF::new(rx,card_r.y + inner_h * 0.39,rw,dp(28.)),pal.secondary,false)?;
                 }
-                let vol_r = RectF::new(rx + dp(10.0), card_r.bottom() - dp(75.0), rw - dp(20.0), dp(60.0));
+                let vol_r = RectF::new(rx, card_r.bottom() - dp(78.), rw, dp(60.));
                 panels::media_slider(dc, fonts, snap, vol_r, scale, Hover {index:hovered_panel_idx, strength:1.}, out_hits)?;
                 return Ok(());
             }
@@ -1282,37 +1079,6 @@ fn fill_top_rounded_rect(
     Ok(())
 }
 
-/// Draws the iconic Caelestia Pac-Man workspace emblem (crisp vector circle with 74° mouth wedge).
-fn draw_pacman(
-    dc: &ID2D1DeviceContext,
-    cx: f32,
-    cy: f32,
-    r: f32,
-    col: Rgba,
-) -> Result<()> {
-    let factory = unsafe { dc.GetFactory()? };
-    let path = unsafe { factory.CreatePathGeometry()? };
-    let sink = unsafe { path.Open()? };
-    let mouth = 37.0f32.to_radians();
-    let p_top = Vector2::new(cx + r * mouth.cos(), cy - r * mouth.sin());
-    let p_bot = Vector2::new(cx + r * mouth.cos(), cy + r * mouth.sin());
-    unsafe {
-        sink.BeginFigure(Vector2::new(cx, cy), D2D1_FIGURE_BEGIN_FILLED);
-        sink.AddLine(p_bot);
-        sink.AddArc(&D2D1_ARC_SEGMENT {
-            point: p_top,
-            size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F { width: r, height: r },
-            rotationAngle: 0.0,
-            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            arcSize: D2D1_ARC_SIZE_LARGE,
-        });
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close()?;
-    }
-    let br = brush(dc, col)?;
-    unsafe { dc.FillGeometry(&path, &br, None) };
-    Ok(())
-}
 
 /// Draws a BGRA bitmap clipped cleanly to a rounded rectangle (used for live ActiveWindow preview).
 fn draw_rounded_bgra_bitmap(
@@ -1323,6 +1089,10 @@ fn draw_rounded_bgra_bitmap(
     dst: RectF,
     rad: f32,
 ) -> Result<()> {
+    draw_rounded_bitmap(dc, &upload_bitmap(dc, w, h, bgra)?, dst, rad)
+}
+
+fn draw_rounded_bitmap(dc: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, dst: RectF, rad: f32) -> Result<()> {
     let factory = unsafe { dc.GetFactory()? };
     let clip_geom = unsafe { factory.CreateRoundedRectangleGeometry(&rrect(dst, rad))? };
     let mut params = D2D1_LAYER_PARAMETERS1 {
@@ -1335,7 +1105,7 @@ fn draw_rounded_bgra_bitmap(
         layerOptions: D2D1_LAYER_OPTIONS1_NONE,
     };
     unsafe { dc.PushLayer(&params, None) };
-    let res = draw_bgra_bitmap(dc, w, h, bgra, dst);
+    let res = draw_bitmap(dc, bitmap, dst);
     unsafe {
         dc.PopLayer();
         // The binding uses ManuallyDrop for COM fields in this C struct.

@@ -127,7 +127,6 @@ fn visible_motion() -> Result<()> {
         width: 1000,
         height: 740,
         bgra: [77, 58, 33, 255].repeat(740000),
-        icon_bgra: None,
     };
     let marker = gfx.compositor.CreateSpriteVisual()?;
     marker.SetSize(Vector2::new(10., 8.))?;
@@ -329,6 +328,7 @@ fn visible_motion() -> Result<()> {
                 gauges: &SysGaugesState::default(),
                 notifications: &notices,
                 tray_icons: &tray,
+                active_icon: None,
                 active_preview: Some(&preview),
                 brightness_pct: 0.7,
             };

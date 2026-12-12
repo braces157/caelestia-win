@@ -69,6 +69,7 @@ fn render_shell() -> Result<()> {
         },
         notifications: &[],
         tray_icons: &[],
+        active_icon: None,
         active_preview: None,
         brightness_pct: 0.6,
     };
@@ -82,11 +83,31 @@ fn render_shell() -> Result<()> {
             export_demo(&wic, &factory, &fonts, &snap, std::path::Path::new(&path))?;
         }
         let dash = (0, 0); // Use the selected page’s measured size.
+        let idle_media = MediaState::default();
+        let long_track = MediaState {
+            title: "The Moon and the Tides (Live at the Island Radio Summer Festival, Extended Session)".into(),
+            ..snap.media.clone()
+        };
         let with_art = MediaState {
             art_bgra: Some(SharedBitmap::new((32, 32, [0x80, 0x41, 0x7f, 0xff].repeat(32 * 32)))),
             ..snap.media.clone()
         };
         let mut desktop = caelestia_core::glazewm::GlazeState::default();
+        let monitor = |apps: &[&[&str]], active| caelestia_core::glazewm::GlazeMonitorState {
+            active_workspace_idx: active,
+            workspaces: apps.iter().enumerate().map(|(i, names)| caelestia_core::glazewm::GlazeWorkspace {
+                name: (i + 1).to_string(),
+                window_count: names.len(),
+                window_processes: names.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            }).collect(),
+            ..Default::default()
+        };
+        desktop.monitors.insert("full".into(), monitor(&[&["chrome"], &[], &["T3 Code"], &["ChatGPT"]], 2));
+        desktop.monitors.insert("compact".into(), monitor(&[&["Spotify"], &["Antigravity"], &["Discord"], &[]], 1));
+        desktop.monitors.insert("stack".into(), monitor(&[
+            &["chrome", "pwsh"], &[], &["T3 Code", "Spotify", "Discord", "explorer", "steam", "chrome"], &["ChatGPT"],
+        ], 2));
         desktop.focused_window = Some(caelestia_core::glazewm::GlazeWindow {
             title: "Weekend forecast".into(),
             process_name: "Weather".into(),
@@ -104,8 +125,9 @@ fn render_shell() -> Result<()> {
             let image = crate::services::system::executable_icon(&source).expect("application icon");
             assert_eq!((image.0, image.1), (256, 256));
             assert!(image.2.chunks_exact(4).any(|p| p[3] != 0));
-            image
+            SharedBitmap::new(image)
         });
+        let test_logo = SharedBitmap::new((16, 16, [20, 200, 90, 255].repeat(256)));
         let stored_preview = std::cell::OnceCell::new();
         let notices = ["Calendar", "Music", "Messages"].map(|name| NotificationItem {
             id: 1,
@@ -198,6 +220,10 @@ fn render_shell() -> Result<()> {
             (33, dash),
             (8, dash),
             (9, (105, 1080)),
+            (38, (60, 1080)),
+            (39, (105, 1800)),
+            (40, (46, 1080)),
+            (41, (105, 1800)),
             (29, dash),
             (30, dash),
             (31, dash),
@@ -225,7 +251,16 @@ fn render_shell() -> Result<()> {
             (35, dash),
             (36, dash),
             (37, dash),
+            (42, dash),
+            (43, dash),
         ] {
+            if view == 42 {
+                snap.media = &idle_media;
+            }
+            if view == 43 {
+                snap.media = &long_track;
+                snap.palette = &palette;
+            }
             if matches!(view, 29..=31) {
                 snap.media = &paused;
             }
@@ -235,6 +270,7 @@ fn render_shell() -> Result<()> {
             if view == 12 {
                 snap.palette = &palette;
                 snap.glaze = &desktop;
+                snap.active_icon = icon_bgra.as_ref();
                 snap.active_preview = stored_preview.get();
                 snap.tray_icons = &tray;
                 snap.network = &connected;
@@ -275,11 +311,11 @@ fn render_shell() -> Result<()> {
             }
             let mut dashboard = match view {
                 7 | 24 | 31..=34 => Dashboard::new(2880., 1800., 1.75, 2618.),
-                8 | 35 | 36 => Dashboard::new(1080., 1920., 1.25, 900.),
+                8 | 35 | 36 | 42 | 43 => Dashboard::new(1080., 1920., 1.25, 900.),
                 _ => Dashboard::new(1920., 1080., 1., 1770.),
             };
             let tab = match view {
-                1 | 6 | 11 | 30 | 32 => 1,
+                1 | 6 | 11 | 30 | 32 | 42 | 43 => 1,
                 2 | 8 | 33 | 34 | 36 => 2,
                 3 | 20 | 24 | 27 | 35 | 37 => 3,
                 _ => 0,
@@ -295,25 +331,52 @@ fn render_shell() -> Result<()> {
             let mut hits = vec![];
             let off = POINT::default();
             let (width, height) = (w as f32, h as f32);
+            let mut logo_center = None;
             match view {
-                4 | 9 => {
+                4 | 9 | 38..=41 => {
+                    let device = match view {
+                        38 | 39 => "full",
+                        40 => "compact",
+                        41 => "stack",
+                        _ => "",
+                    };
+                    let compact = device == "compact";
+                    let mut bar = RenderSnapshot { ..snap };
+                    if !device.is_empty() {
+                        bar.glaze = &desktop;
+                        bar.active_icon = Some(icon_bgra.as_ref().unwrap_or(&test_logo));
+                        assert!(bar.active_preview.is_none());
+                    }
                     let mut bar_hits = vec![];
                     draw_bar(
                         &dc,
                         off,
                         &fonts,
-                        &snap,
-                        "",
+                        &bar,
+                        device,
                         width,
                         height,
-                        width / 60.,
-                        false,
-                        &config.bar.modules,
+                        width / if compact { 46. } else { 60. },
+                        compact,
+                        if compact { &config.bar.compact_modules } else { &config.bar.modules },
                         &mut WorkspaceTrailAnim::new(),
                         None,
                         &mut bar_hits,
                     )?;
                     assert!(bar_hits.iter().all(|hit| hit.rect.bottom() <= height));
+                    if !device.is_empty() {
+                        let slots: Vec<_> = bar_hits.iter().filter_map(|h| match &h.action {
+                            BarHitAction::Workspace(name) => Some((name.as_str(), h.rect)),
+                            _ => None,
+                        }).collect();
+                        assert_eq!(slots.iter().map(|s| s.0).collect::<Vec<_>>(), ["1", "2", "3", "4"]);
+                        assert!(slots.windows(2).all(|s| s[0].1.bottom() < s[1].1.y));
+                        assert!(slots.iter().all(|s| s.1.h == slots[0].1.h));
+                    }
+                    if matches!(view, 38 | 39) && icon_bgra.is_none() {
+                        let hit = bar_hits.iter().find(|hit| matches!(hit.action, BarHitAction::ActiveWindow)).unwrap();
+                        logo_center = Some((hit.rect.y + 13. * width / 60.) as i32);
+                    }
                 }
                 12..=15 | 21 | 25 | 26 => {
                     let kind = match view {
@@ -470,6 +533,11 @@ fn render_shell() -> Result<()> {
                         assert!(matches!(controls[1].action, PanelClickAction::MediaPlayPause));
                         assert!(controls.windows(2).all(|pair| pair[0].rect.right() < pair[1].rect.x));
                         assert!(controls[1].rect.w > controls[0].rect.w);
+                        if tab == 1 {
+                            let volume = hits.iter().find(|h| matches!(h.action, PanelClickAction::AudioSetVolume)).unwrap();
+                            assert!(volume.rect.y > controls[1].rect.bottom());
+                            assert!(volume.rect.right() < width && volume.rect.bottom() < height);
+                        }
                     }
                     if matches!(view, 6 | 27) {
                         assert_eq!(hits.len(), 4, "Moving content should not accept clicks");
@@ -477,6 +545,12 @@ fn render_shell() -> Result<()> {
                 }
             }
             dc.EndDraw(None, None)?;
+            if let Some(y) = logo_center {
+                let center = WICRect { X: w as i32 / 2, Y: y, Width: 1, Height: 1 };
+                let mut pixel = [0; 4];
+                bitmap.CopyPixels(&center, 4, &mut pixel)?;
+                assert_eq!(pixel, [20, 200, 90, 255], "bar logo without a preview at width {w}");
+            }
             // Repaint a different frame and restore the reference through the
             // same narrow update area. Unchanged pixels and all hit regions
             // must match a full paint at both 100% and 175% scale.
@@ -538,7 +612,6 @@ fn render_shell() -> Result<()> {
                             width: w,
                             height: h,
                             bgra: pixels,
-                            icon_bgra: icon_bgra.clone(),
                         })
                         .unwrap();
                 }
@@ -664,6 +737,34 @@ fn hidden_compositor_reveal() -> Result<()> {
         };
         let mut tree =
             MonitorVisualTree::new(&gfx, hwnd, 1280, 900, 60, 22., M3DarkPalette::caelestia_default().surface, &spec)?;
+        // Retarget the highlight before the first move has settled.
+        let fonts = FontEngine::new()?;
+        let mut glaze = caelestia_core::glazewm::GlazeState::default();
+        let mut trail = WorkspaceTrailAnim::new();
+        let monitor = glaze.monitors.entry("test".into()).or_default();
+        monitor.workspaces = vec![Default::default(); 3];
+        monitor.workspaces[1].window_processes = vec!["chrome".into(), "pwsh".into()];
+        monitor.workspaces[1].window_count = 2;
+        for index in [0, 1, 1, 0, 2] {
+            glaze.monitors.get_mut("test").unwrap().active_workspace_idx = index;
+            let snap = RenderSnapshot {
+                palette: &M3DarkPalette::caelestia_default(), wall_luminance: 0.18,
+                config: &ShellConfig::default(), glaze: &glaze, audio: &Default::default(),
+                media: &Default::default(), network: &Default::default(), bluetooth: &Default::default(),
+                battery: &Default::default(), lock_keys: &Default::default(), weather: &Default::default(),
+                gauges: &Default::default(), notifications: &[], tray_icons: &[],
+                active_icon: None, active_preview: None, brightness_pct: 0.5,
+            };
+            trail.step(0.04);
+            tree.draw_bar_with(&fonts, |dc, off, layers| {
+                draw_bar(dc, off, &fonts, &snap, "test", 60., 900., 1., false, &snap.config.bar.modules,
+                    &mut trail, Some(layers), &mut Vec::new())?;
+                assert_eq!(trail.start.to, 6. + 30. * index as f32);
+                assert_eq!(trail.end.to - trail.start.to, 28.);
+                Ok(())
+            })?;
+            tree.move_bar(&gfx, &trail, &[])?;
+        }
         let mut dashboard = Dashboard::new(1280., 900., 1., 1130.);
         let (dash_w, dash_h) = dashboard.size();
         let mut backing = None;
