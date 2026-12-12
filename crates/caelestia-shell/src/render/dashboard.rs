@@ -10,7 +10,9 @@ pub struct Frame {
     pub left: [Option<f32>; 4],
 }
 
+#[derive(Clone)]
 pub struct Dashboard {
+    pub(super) page_snapshot: bool,
     pub scale: f32,
     size: (f32, f32),
     start: Frame,
@@ -27,7 +29,29 @@ impl Dashboard {
         let sy = (height / 1080.).clamp(scale * 0.95, scale);
         let size = ((WIDTH * sx).round(), (HEIGHT * sy).round());
         let progress = TimedAnim::new(1., AnimCurve::Standard);
-        Self { scale, size, start: Frame { indicator: 0., left: [Some(0.), None, None, None] }, selected: 0, progress }
+        Self { page_snapshot: false, scale, size, start: Frame { indicator: 0., left: [Some(0.), None, None, None] }, selected: 0, progress }
+    }
+
+    /// Paint a stationary page once. During the slide the compositor owns
+    /// its translation and the independently moving tab underline.
+    pub fn snapshot(&self, page: u8) -> Self {
+        let mut view = self.clone();
+        view.selected = page;
+        view.progress.snap(1.);
+        view.page_snapshot = true;
+        view
+    }
+
+    pub fn underline(&self) -> caelestia_core::geometry::RectF {
+        let pos = self.frame().indicator.clamp(0., 3.);
+        let widths = [82., 48., 96., 68.];
+        let a = widths[pos.floor() as usize];
+        let b = widths[pos.ceil() as usize];
+        let width = self.scale * (a + (b - a) * pos.fract());
+        let pad = 14. * self.scale;
+        let tab_width = (self.size.0 - 2. * pad) * 0.25;
+        let x = pad + (pos + 0.5) * tab_width - width * 0.5;
+        caelestia_core::geometry::RectF::new(x, 63. * self.scale, width, 3. * self.scale)
     }
 
     pub fn tab(&self) -> u8 {
