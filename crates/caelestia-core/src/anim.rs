@@ -240,9 +240,8 @@ impl Spring {
     }
 }
 
-/// Exact replica of upstream `ActiveIndicator.qml` elastic workspace trail:
-/// leading edge moves at `expressiveDefaultSpatial` (500ms) while trailing edge
-/// lags at `1.5x` (750ms), stretching the active pill across workspace switches!
+/// Two independently timed edges keep the active capsule stretched in the
+/// direction of travel. Measure distance in rows so DPI scales cancel out.
 #[derive(Clone, Copy, Debug)]
 pub struct WorkspaceTrailAnim {
     pub start: TimedAnim,
@@ -266,19 +265,18 @@ impl WorkspaceTrailAnim {
             self.initialized = true;
             return;
         }
-        let going_up = new_start < self.start.value;
-        let lead = AnimCurve::ExpressiveDefaultSpatial.default_duration_s();
-        let trail = if trail_enabled { lead * 1.5 } else { lead };
-        self.start.set_target(
-            new_start,
-            if going_up { lead } else { trail },
-            AnimCurve::ExpressiveDefaultSpatial,
-        );
-        self.end.set_target(
-            new_end,
-            if going_up { trail } else { lead },
-            AnimCurve::ExpressiveDefaultSpatial,
-        );
+        let delta = 0.5 * (new_start + new_end - self.start.value - self.end.value);
+        // A switch between unequal slots should take the same time in either
+        // direction. The 4dp gap adds at most 20% to an adjacent move (20dp
+        // compact slots). Only add time when crossing intervening slots.
+        let mean_height = 0.5 * ((self.end.value - self.start.value) + (new_end - new_start));
+        let rows = delta.abs() / mean_height.max(1.);
+        // With the two standard curves, 192ms gives the reference's ~104ms
+        // from 10% to 90% center travel, leaving time to settle at the end.
+        let lead = 0.192 + 0.100 * (rows - 1.2).clamp(0., 1.5);
+        let trail = if trail_enabled { lead * 1.35 } else { lead };
+        self.start.set_target(new_start, if delta < 0. { lead } else { trail }, AnimCurve::Standard);
+        self.end.set_target(new_end, if delta < 0. { trail } else { lead }, AnimCurve::Standard);
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
@@ -335,6 +333,69 @@ mod tests {
         assert!(!trail.is_active());
         assert!((trail.start.value - 72.0).abs() < 0.01);
         assert!((trail.end.value - 96.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn adjacent_workspace_center_tracks_reference_in_both_directions() {
+        // 10% to 50% and 90% in the demo take about 27ms and 104ms.
+        // Sample the same 240Hz timeline as the compositor keyframes.
+        for (a, b) in [(20., 20.), (26., 38.), (38., 26.), (38., 38.)] {
+            for scale in [1., 1.25, 1.75, 2.] {
+                let low = (0., a * scale);
+                let high = ((a + 4.) * scale, (a + 4. + b) * scale);
+                for (from, to) in [(low, high), (high, low)] {
+                    let mut motion = WorkspaceTrailAnim::new();
+                    motion.set_bounds(from.0, from.1, true);
+                    motion.set_bounds(to.0, to.1, true);
+                    let mut crossings = [0; 3];
+                    let mut previous = 0.;
+                    for frame in 1..=96 {
+                        motion.step(1. / 240.);
+                        let progress = (motion.start.value + motion.end.value - from.0 - from.1)
+                            / (to.0 + to.1 - from.0 - from.1);
+                        assert!(progress >= previous && progress <= 1.00001);
+                        previous = progress;
+                        for (tick, threshold) in crossings.iter_mut().zip([0.1, 0.5, 0.9]) {
+                            if *tick == 0 && progress >= threshold {
+                                *tick = frame;
+                            }
+                        }
+                    }
+                    let [early, mid, late] = crossings;
+                    assert!((5..=8).contains(&(mid - early)), "{crossings:?}");
+                    assert!((23..=27).contains(&(late - early)), "{crossings:?}");
+                    assert_eq!((motion.start.value, motion.end.value), to);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_motion_matches_across_scales_and_reverses_continuously() {
+        for hz in [60., 90., 120., 144., 165., 240.] {
+            for scale in [1., 1.25, 1.75, 2.] {
+                let mut motion = WorkspaceTrailAnim::new();
+                motion.set_bounds(6. * scale, 44. * scale, true);
+                motion.set_bounds(48. * scale, 86. * scale, true);
+                for _ in 0..(hz * 0.1_f32).round() as usize {
+                    motion.step(1. / hz);
+                    // Redraws and duplicate GlazeWM updates cannot restart the trail.
+                    motion.set_bounds(48. * scale, 86. * scale, true);
+                }
+                let edge = (motion.end.value / scale - 44.) / 42.;
+                assert!((0.76..0.9).contains(&edge), "leading edge {edge} at {hz} Hz");
+                let bounds = (motion.start.value, motion.end.value);
+                motion.set_bounds(6. * scale, 44. * scale, true);
+                assert_eq!((motion.start.from, motion.end.from), bounds);
+                for _ in 0..(hz * 0.5) as usize {
+                    motion.step(1. / hz);
+                    assert!(motion.start.value >= 6. * scale - 0.001);
+                    assert!(motion.end.value - motion.start.value >= 38. * scale - 0.001);
+                }
+                assert!(!motion.is_active());
+                assert_eq!((motion.start.value, motion.end.value), (6. * scale, 44. * scale));
+            }
+        }
     }
 
     #[test]

@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod event_bus;
+#[cfg(test)]
+mod motion_tests;
 mod platform;
 mod render;
 mod services;
@@ -273,6 +275,7 @@ struct MonitorHost {
     bar_w_px: f32,
     border_t_px: f32,
     ws_trail: WorkspaceTrailAnim,
+    ws_sample: Instant,
     dash_anim: TimedAnim,
     dashboard: Dashboard,
     popout_anim: TimedAnim,
@@ -368,6 +371,8 @@ impl MonitorHost {
         // Win32 mouse hit-testing across all edges on Windows 11 while remaining visually invisible.
         let input_ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
 
+        #[cfg(test)]
+        let input_ex = input_ex | WS_EX_TRANSPARENT;
         let bar_input_hwnd = unsafe {
             let hw = CreateWindowExW(
                 input_ex,
@@ -476,6 +481,7 @@ impl MonitorHost {
             bar_w_px,
             border_t_px,
             ws_trail: WorkspaceTrailAnim::new(),
+            ws_sample: Instant::now(),
             dash_anim: TimedAnim::new(0.0, AnimCurve::ExpressiveDefaultSpatial),
             dashboard: Dashboard::new(
                 w as f32, h as f32, s,
@@ -528,8 +534,7 @@ impl MonitorHost {
     }
 
     fn is_animating(&self, media_playing: bool) -> bool {
-        self.ws_trail.is_active()
-            || self.bar_feedback.iter().any(|a| a.active)
+        self.bar_feedback.iter().any(|a| a.active)
             || self.hover_fade.active
             || self.playback.active()
             || self.dash_anim.active
@@ -557,7 +562,6 @@ impl MonitorHost {
                 animation.set_target(0., 0.19, AnimCurve::Standard);
             }
         }
-        self.bar_dirty = true;
     }
 
     fn popout_target_dims_px(&self, kind: PopoutKind, cfg: &ShellConfig, tray_count: usize) -> (f32, f32) {
@@ -1794,7 +1798,6 @@ impl ShellApp {
     }
 
     fn render_dirty(&mut self, dt: f32) -> Result<bool> {
-        let mut any_animating = false;
         let snap = RenderSnapshot {
             palette: &self.palette,
             wall_luminance: self.wall_luminance,
@@ -1814,15 +1817,26 @@ impl ShellApp {
             brightness_pct: self.brightness_pct,
         };
 
-        for h in &mut self.hosts {
+        let any_animating = Self::render_hosts(&mut self.hosts, &self.gfx, &self.fonts, &snap, dt)?;
+        if self.active_preview.is_some() && !self.hosts.iter().any(|h| h.popout_kind == PopoutKind::ActiveWindow) {
+            self.active_preview = None;
+        }
+        Ok(any_animating)
+    }
+
+    fn render_hosts(
+        hosts: &mut [MonitorHost], gfx: &GraphicsEngine, fonts: &FontEngine,
+        snap: &RenderSnapshot<'_>, dt: f32,
+    ) -> Result<bool> {
+        let mut any_animating = false;
+        for h in hosts {
+            let mut bar_motion = h.bar_dirty;
+            let mut tray_motion = false;
             let mut opacity_changed = false;
             let mut update_left = 0;
             if dt > 0.0 {
                 for channel in &mut h.bar_feedback {
-                    h.bar_dirty |= channel.step(dt);
-                }
-                if h.ws_trail.step(dt) {
-                    h.bar_dirty = true;
+                    bar_motion |= channel.step(dt);
                 }
                 if h.dash_anim.step(dt) {
                     h.clip_dirty = true;
@@ -1830,7 +1844,8 @@ impl ShellApp {
                 let playback_changed = h.playback.step(dt) && h.dash_open;
                 h.panel_dirty |= h.dashboard.step(dt);
                 if h.hover_fade.step(dt) {
-                    h.panel_dirty = true;
+                    tray_motion = h.popout_kind == PopoutKind::TrayOverflow;
+                    h.panel_dirty |= !tray_motion;
                 }
                 if step_all([
                     &mut h.popout_anim, &mut h.popout_y_anim,
@@ -1842,9 +1857,14 @@ impl ShellApp {
                 if h.right_anim.step(dt) {
                     h.clip_dirty = true;
                 }
-                let gauges_changed = step_all([&mut h.cpu_anim, &mut h.ram_anim, &mut h.disk_anim], dt)
+                // Reveal an already-painted panel. Start its live content as
+                // it reaches the screen, keeping the fast part of the entrance
+                // and tab slides free of repeated surface uploads.
+                let moving_page = h.dash_open && (h.dash_anim.value < 0.98 || h.dashboard.active());
+                let gauges_changed = !moving_page
+                    && step_all([&mut h.cpu_anim, &mut h.ram_anim, &mut h.disk_anim], dt)
                     && h.dash_open && matches!(h.dashboard.tab(), 0 | 2);
-                let playing = h.dash_open && !h.is_fullscreen && h.dashboard.tab() <= 1 && self.media.playing;
+                let playing = h.dash_open && !moving_page && !h.is_fullscreen && h.dashboard.tab() <= 1 && snap.media.playing;
                 if playing {
                     h.viz_phase += dt;
                     if h.dashboard.tab() == 1 {
@@ -1877,30 +1897,38 @@ impl ShellApp {
 
             if h.bar_dirty {
                 let (_, _, compact, mods) =
-                    self.config.resolved_monitor(&h.desc.device_name, h.desc.is_portrait());
+                    snap.config.resolved_monitor(&h.desc.device_name, h.desc.is_portrait());
                 h.tree.ensure_bar_size(h.bar_w_px as i32, h.desc.height())?;
-                let dev_name = h.desc.device_name.clone();
+                let dev_name = &h.desc.device_name;
                 let bar_w = h.bar_w_px;
                 let mon_h = h.desc.height() as f32;
                 let scale = h.desc.scale();
-                let hov = &h.bar_feedback;
-                let fonts = &self.fonts;
+                // DWM owns the workspace animation and can run it while the
+                // UI thread sleeps. Sample its previous trajectory only when
+                // we need a new layout or a mid-flight retarget.
+                let now = Instant::now();
+                h.ws_trail.step(now.duration_since(h.ws_sample).as_secs_f32());
+                h.ws_sample = now;
                 let ws_trail = &mut h.ws_trail;
                 let bar_hits = &mut h.bar_hits;
-                h.tree.draw_bar_with(|dc, off| {
+                h.tree.draw_bar_with(fonts, |dc, off, layers| {
                     draw_bar(
-                        dc, off, fonts, &snap, &dev_name, bar_w, mon_h, scale, compact, mods,
-                        ws_trail, hov, bar_hits,
+                        dc, off, fonts, snap, dev_name, bar_w, mon_h, scale, compact, mods,
+                        ws_trail, Some(layers), bar_hits,
                     )
                 })?;
                 h.bar_dirty = false;
             }
 
-            if h.clip_dirty || h.panel_dirty || opacity_changed {
+            if bar_motion {
+                h.tree.move_bar(gfx, &h.ws_trail, &h.bar_feedback)?;
+            }
+
+            if h.clip_dirty || h.panel_dirty || opacity_changed || tray_motion {
                 let (spec, panel_rect, final_target_rect, target_sz, anim_opacity, slide_prog, slot, from_right, from_top) =
-                    h.compute_frame_spec(&self.config, self.tray_icons.len());
+                    h.compute_frame_spec(snap.config, snap.tray_icons.len());
                 if h.clip_dirty {
-                    h.tree.update_clip(&self.gfx, &spec)?;
+                    h.tree.update_clip(gfx, &spec)?;
                     h.clip_dirty = false;
                 }
                 let target_changed = h.panel_target_size != target_sz;
@@ -1921,13 +1949,16 @@ impl ShellApp {
                 if h.panel_dirty {
                     if let Some((tw, th)) = target_sz {
                         if tw > 16.0 && th > 16.0 && slot != ActivePanelSlot::None {
-                            let fonts = &self.fonts;
                             let scale = h.desc.scale();
                             let right_mode = h.right_mode;
                             let pop_kind = h.popout_kind;
                             let hov_tray = h.hovered_tray_idx;
                             let hov_panel = h.hovered_panel_idx;
-                            let hover = render::draw::Hover {index: hov_panel, strength: h.hover_fade.value};
+                            let hover = if slot == ActivePanelSlot::Popout && pop_kind == PopoutKind::TrayOverflow {
+                                render::draw::Hover::default()
+                            } else {
+                                render::draw::Hover {index: hov_panel, strength: h.hover_fade.value}
+                            };
                             let cal_off = h.cal_month_offset;
                             let viz = h.viz_phase;
                             let peak = h.audio_peak;
@@ -1937,25 +1968,32 @@ impl ShellApp {
                             let toast_ref = h.active_toast.as_ref();
                             let panel_hits = &mut h.panel_hits;
                             panel_hits.clear();
-                            h.tree.draw_panel_from((tw, th), update_left, |dc, off, left| match slot {
-                                ActivePanelSlot::Dashboard => draw_dashboard_panel(
-                                    dc, off, left, fonts, &snap, &h.dashboard, &h.dashboard_cache, &h.playback,
-                                    cal_off, viz, peak, s_cpu, s_ram, s_disk, hov_panel, panel_hits,
-                                ),
-                                ActivePanelSlot::Right => match right_mode {
-                                    RightPanelMode::Osd(k) => draw_osd_panel(dc, off, fonts, &snap, k, tw, th, scale),
-                                    RightPanelMode::Session => draw_session_panel(dc, off, fonts, &snap, tw, th, scale, hover, panel_hits),
-                                    RightPanelMode::Notifications => draw_notifications_panel(dc, off, fonts, &snap, None, h.first_notification, tw, th, scale, hover, panel_hits),
-                                    RightPanelMode::Toast => draw_notifications_panel(dc, off, fonts, &snap, toast_ref, 0, tw, th, scale, hover, panel_hits),
-                                    RightPanelMode::None => Ok(()),
-                                },
-                                ActivePanelSlot::Popout => draw_popout_panel(
-                                    dc, off, fonts, &snap, pop_kind, tw, th,
-                                    tw / render::draw::popout_size(pop_kind, self.tray_icons.len(), h.preview_aspect).0,
-                                    hov_tray, hover, panel_hits,
-                                ),
-                                ActivePanelSlot::None => Ok(()),
-                            })?;
+                            if slot == ActivePanelSlot::Dashboard && h.dashboard.active() {
+                                h.tree.slide_dashboard(gfx, &h.dashboard, snap.palette.primary, panel_hits, |dc, off, page, hits| {
+                                    draw_dashboard_panel(dc, off, 0, fonts, snap, page, &h.dashboard_cache, &h.playback,
+                                        cal_off, viz, peak, s_cpu, s_ram, s_disk, None, hits)
+                                })?;
+                            } else {
+                                h.tree.draw_panel_from((tw, th), update_left, |dc, off, left| match slot {
+                                    ActivePanelSlot::Dashboard => draw_dashboard_panel(
+                                        dc, off, left, fonts, snap, &h.dashboard, &h.dashboard_cache, &h.playback,
+                                        cal_off, viz, peak, s_cpu, s_ram, s_disk, hov_panel, panel_hits,
+                                    ),
+                                    ActivePanelSlot::Right => match right_mode {
+                                        RightPanelMode::Osd(k) => draw_osd_panel(dc, off, fonts, snap, k, tw, th, scale),
+                                        RightPanelMode::Session => draw_session_panel(dc, off, fonts, snap, tw, th, scale, hover, panel_hits),
+                                        RightPanelMode::Notifications => draw_notifications_panel(dc, off, fonts, snap, None, h.first_notification, tw, th, scale, hover, panel_hits),
+                                        RightPanelMode::Toast => draw_notifications_panel(dc, off, fonts, snap, toast_ref, 0, tw, th, scale, hover, panel_hits),
+                                        RightPanelMode::None => Ok(()),
+                                    },
+                                    ActivePanelSlot::Popout => draw_popout_panel(
+                                        dc, off, fonts, snap, pop_kind, tw, th,
+                                        tw / render::draw::popout_size(pop_kind, snap.tray_icons.len(), h.preview_aspect).0,
+                                        hov_tray, hover, panel_hits,
+                                    ),
+                                    ActivePanelSlot::None => Ok(()),
+                                })?;
+                            }
                             h.panel_dirty = false;
                         }
                     } else {
@@ -1963,15 +2001,19 @@ impl ShellApp {
                         h.panel_dirty = false;
                     }
                 }
+                let tray_tile = if slot == ActivePanelSlot::Popout && h.popout_kind == PopoutKind::TrayOverflow {
+                    h.hovered_panel_idx.and_then(|i| h.panel_hits.get(i)).map(|hit| hit.rect)
+                } else {
+                    None
+                };
+                h.tree.highlight_tray(gfx, tray_tile, snap.palette.primary, h.hover_fade.value)?;
             }
 
-            if h.is_animating(self.media.playing) {
+            if h.is_animating(snap.media.playing) {
                 any_animating = true;
             }
         }
-        if self.active_preview.is_some() && !self.hosts.iter().any(|h| h.popout_kind == PopoutKind::ActiveWindow) {
-            self.active_preview = None;
-        }
+        gfx.commit()?;
         Ok(any_animating)
     }
 
@@ -2052,9 +2094,7 @@ impl ShellApp {
                 Err(_) => self.hosts.iter().any(|h| h.is_animating(self.media.playing)),
             };
 
-            // CRITICAL for smooth Windows.UI.Composition animations:
-            // Pump pending DispatcherQueue commit messages IMMEDIATELY after mutating visuals
-            // so the batch commits into the CURRENT VSync interval before DwmFlush() waits!
+            // Dispatch any messages that arrived while submitting the batch.
             unsafe {
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -2071,7 +2111,7 @@ impl ShellApp {
                     last_tick = Instant::now();
                 }
                 // Locked to monitor VSync ONLY while an animation or spring is active!
-                let _ = unsafe { DwmFlush() };
+                wait_for_frame();
                 was_animating = true;
             } else {
                 was_animating = false;
@@ -2469,6 +2509,16 @@ fn ms_until_next_clock_tick(show_seconds: bool) -> u32 {
         let secs_rem = 60u32.saturating_sub(st.wSecond as u32);
         let ms = secs_rem * 1000;
         ms.saturating_sub(st.wMilliseconds as u32).max(50)
+    }
+}
+
+// Windows 11 provides a compositor clock independent of a particular swap chain.
+fn wait_for_frame() {
+    use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
+    unsafe {
+        if DCompositionWaitForCompositorClock(None, 50) == u32::MAX {
+            let _ = DwmFlush();
+        }
     }
 }
 

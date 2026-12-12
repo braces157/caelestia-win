@@ -1,11 +1,16 @@
 //! Windows.UI.Composition + Direct3D 11 + Direct2D 1.1 compositor engine.
 //!
-//! Uses the Phase-0-verified pipeline:
-//! - `CreateHostBackdropBrush` + `CLSID_D2D1GaussianBlur` (`IGraphicsEffectD2D1Interop`)
-//!   + `ACCENT_ENABLE_HOSTBACKDROP(5)` + `CompositionGeometricClip` (`IGeometrySource2DInterop`)
-//! - Zero full-screen offscreen surfaces: UI content is drawn ONLY into tight
-//!   `bar_surface` (`bar_w x H`) and a reusable, grow-on-demand `panel_surface`.
+//! Edge strips, corners and the active panel have bounded glass effects.
+//! The bar, workspace ink and live panel use retained Direct2D surfaces.
+//! Page snapshots are owned by the current dashboard transition.
 
+mod slide;
+
+use super::dashboard::Dashboard;
+use super::draw::{BarLayers, PanelHitRegion};
+use super::fonts::FontEngine;
+use caelestia_core::anim::{TimedAnim, WorkspaceTrailAnim};
+use windows::UI::Composition::CompositionRoundedRectangleGeometry;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -210,6 +215,7 @@ pub struct GraphicsEngine {
     pub d2d_factory: ID2D1Factory1,
     pub _d2d_device: ID2D1Device,
     pub compositor: Compositor,
+    controller: windows::UI::Composition::Core::CompositorController,
     pub gfx_device: CompositionGraphicsDevice,
 }
 
@@ -240,7 +246,8 @@ impl GraphicsEngine {
         };
         let d2d_device: ID2D1Device = unsafe { d2d_factory.CreateDevice(&dxgi_device)? };
 
-        let compositor = Compositor::new()?;
+        let controller = windows::UI::Composition::Core::CompositorController::new()?;
+        let compositor = controller.Compositor()?;
         let interop: ICompositorInterop = compositor.cast()?;
         let gfx_device = unsafe { interop.CreateGraphicsDevice(&d2d_device)? };
 
@@ -249,8 +256,13 @@ impl GraphicsEngine {
             d2d_factory,
             _d2d_device: d2d_device,
             compositor,
+            controller,
             gfx_device,
         })
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        self.controller.Commit()
     }
 
     pub fn adapter_name(&self) -> String {
@@ -323,30 +335,104 @@ pub fn is_device_lost_err(err: &windows::core::Error) -> bool {
     code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET
 }
 
-/// Per-monitor Windows.UI.Composition visual tree:
-/// `root` ->
-///   1. `clipped_backdrop` (clipped by `CompositionGeometricClip` to exact Caelestia frame+concave panels)
-///      -> `blur_visual` (`HostBackdropBrush` + `CLSID_D2D1GaussianBlur`)
-///      -> `tint_visual` (`CompositionColorBrush` dark surface tint)
-///   2. `bar_visual` (tight `bar_w x H` Direct2D `CompositionDrawingSurface` — < 0.8 MB!)
-///   3. `panel_visual` (hidden when closed, with its backing surface retained)
+struct Capsule {
+    visual: SpriteVisual,
+    clip: CompositionRoundedRectangleGeometry,
+}
+
+impl Capsule {
+    fn new(compositor: &Compositor, root: &ContainerVisual) -> Result<Self> {
+        let visual = compositor.CreateSpriteVisual()?;
+        let clip = compositor.CreateRoundedRectangleGeometry()?;
+        visual.SetClip(&compositor.CreateGeometricClipWithGeometry(&clip)?)?;
+        visual.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&visual)?;
+        Ok(Self { visual, clip })
+    }
+
+    fn reveal(&self, r: RectF) -> Result<()> {
+        let radius = r.w.min(r.h) * 0.5;
+        self.clip.SetOffset(Vector2::new(r.x, r.y))?;
+        self.clip.SetSize(Vector2::new(r.w, r.h))?;
+        self.clip.SetCornerRadius(Vector2::new(radius, radius))?;
+        self.visual.SetIsVisible(true)
+    }
+}
+
+/// Crop in geometry space before handing the path to Windows. Otherwise
+/// a single moving corner can invalidate a mask the size of the monitor.
+fn local_path(gfx: &GraphicsEngine, frame: &ID2D1PathGeometry, r: RectF) -> Result<CompositionPath> {
+    use windows::Win32::Graphics::Direct2D::{Common::D2D_RECT_F, D2D1_COMBINE_MODE_INTERSECT};
+    let path = unsafe {
+        let bounds = gfx.d2d_factory.CreateRectangleGeometry(&D2D_RECT_F {
+            left: 0., top: 0., right: r.w, bottom: r.h,
+        })?;
+        let path = gfx.d2d_factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        let shift = windows_numerics::Matrix3x2::translation(-r.x, -r.y);
+        bounds.CombineWithGeometry(frame, D2D1_COMBINE_MODE_INTERSECT, Some(&shift), 0.1, &sink)?;
+        sink.Close()?;
+        path
+    };
+    let src: IGeometrySource2D = D2DGeometrySource { geometry: path.cast()? }.into();
+    CompositionPath::Create(&src)
+}
+
+struct Glass {
+    group: ContainerVisual,
+    blur: SpriteVisual,
+    tint: SpriteVisual,
+}
+
+impl Glass {
+    fn new(gfx: &GraphicsEngine, root: &ContainerVisual, blur_brush: &CompositionEffectBrush,
+           tint_brush: &CompositionColorBrush, path: Option<&CompositionPathGeometry>) -> Result<Self> {
+        let c = &gfx.compositor;
+        let group = c.CreateContainerVisual()?;
+        if let Some(path) = path {
+            group.SetClip(&c.CreateGeometricClipWithGeometry(path)?)?;
+        }
+        let blur = c.CreateSpriteVisual()?;
+        blur.SetBrush(blur_brush)?;
+        let tint = c.CreateSpriteVisual()?;
+        tint.SetBrush(tint_brush)?;
+        group.Children()?.InsertAtTop(&blur)?;
+        group.Children()?.InsertAtTop(&tint)?;
+        root.Children()?.InsertAtTop(&group)?;
+        Ok(Self { group, blur, tint })
+    }
+
+    fn place(&self, r: RectF) -> Result<()> {
+        let size = Vector2::new(r.w, r.h);
+        self.group.SetOffset(windows_numerics::Vector3::new(r.x, r.y, 0.))?;
+        self.group.SetSize(size)?;
+        self.blur.SetSize(size)?;
+        self.tint.SetSize(size)?;
+        self.group.SetIsVisible(true)
+    }
+}
+
 pub struct MonitorVisualTree {
     _target: DesktopWindowTarget,
     pub root: ContainerVisual,
-    _clipped_backdrop: ContainerVisual,
+    panel_glass: Glass,
     frame_path: CompositionPathGeometry,
     panel_brush: CompositionSurfaceBrush,
-    _blur_visual: SpriteVisual,
-    _blur_brush: CompositionEffectBrush,
-    _tint_visual: SpriteVisual,
     pub tint_brush: CompositionColorBrush,
     pub bar_visual: SpriteVisual,
     pub bar_surface: CompositionDrawingSurface,
     pub bar_size: (i32, i32),
+    layers: BarLayers,
+    indicator: Capsule,
+    indicator_target: Option<RectF>,
+    ink_surface: CompositionDrawingSurface,
+    highlights: Vec<(Capsule, CompositionColorBrush)>,
     pub panel_visual: SpriteVisual,
     pub panel_surface: CompositionDrawingSurface,
     pub panel_size: (i32, i32),
     panel_initialized: bool,
+    slide: Option<slide::Slide>,
+    tray_highlight: Capsule,
 }
 
 impl MonitorVisualTree {
@@ -369,40 +455,45 @@ impl MonitorVisualTree {
         root.SetSize(Vector2::new(mon_w as f32, mon_h as f32))?;
         target.SetRoot(&root)?;
 
-        // Clipped backdrop group (blur + tint)
+        // Reuse the same effect and tint for every section of glass.
         let d2d_path = gfx.build_d2d_path(initial_spec)?;
-        let geom_src: IGeometrySource2D = D2DGeometrySource { geometry: d2d_path.cast()? }.into();
-        let comp_path = CompositionPath::Create(&geom_src)?;
-        let path_geom: CompositionPathGeometry = gfx.compositor.CreatePathGeometryWithPath(&comp_path)?;
-        let clip = gfx.compositor.CreateGeometricClipWithGeometry(&path_geom)?;
-
-        let clipped_backdrop = gfx.compositor.CreateContainerVisual()?;
-        clipped_backdrop.SetSize(Vector2::new(mon_w as f32, mon_h as f32))?;
-        clipped_backdrop.SetClip(&clip)?;
-
         let blur_fx: IGraphicsEffect = GaussianBlurEffect::new(blur_sigma_px)?.into();
         let factory = gfx.compositor.CreateEffectFactory(&blur_fx)?;
         let blur_brush = factory.CreateBrush()?;
         let host_backdrop = gfx.compositor.CreateHostBackdropBrush()?;
         blur_brush.SetSourceParameter(&HSTRING::from("backdrop"), &host_backdrop)?;
 
-        let blur_visual = gfx.compositor.CreateSpriteVisual()?;
-        blur_visual.SetSize(Vector2::new(mon_w as f32, mon_h as f32))?;
-        blur_visual.SetBrush(&blur_brush)?;
-
         let tint_brush = gfx.compositor.CreateColorBrushWithColor(Color {
-            A: tint.a,
-            R: tint.r,
-            G: tint.g,
-            B: tint.b,
+            A: tint.a, R: tint.r, G: tint.g, B: tint.b,
         })?;
-        let tint_visual = gfx.compositor.CreateSpriteVisual()?;
-        tint_visual.SetSize(Vector2::new(mon_w as f32, mon_h as f32))?;
-        tint_visual.SetBrush(&tint_brush)?;
-
-        clipped_backdrop.Children()?.InsertAtTop(&blur_visual)?;
-        clipped_backdrop.Children()?.InsertAtTop(&tint_visual)?;
-        root.Children()?.InsertAtTop(&clipped_backdrop)?;
+        let inner = initial_spec.inner_rect();
+        let top = initial_spec.border_t;
+        let (w, h) = (mon_w as f32, mon_h as f32);
+        // Rectangular edges need no mask. Only the four small corner tiles
+        // and the moving panel need a geometric clip.
+        for r in [
+            RectF::new(0., 0., inner.x, h),
+            RectF::new(inner.right(), 0., top, h),
+            RectF::new(inner.x, 0., inner.w, top),
+            RectF::new(inner.x, h - top, inner.w, top),
+        ] {
+            if r.w > 0. && r.h > 0. {
+                Glass::new(gfx, &root, &blur_brush, &tint_brush, None)?.place(r)?;
+            }
+        }
+        let edge = initial_spec.inner_r.ceil().min(inner.w * 0.5).min(inner.h * 0.5);
+        if edge > 0. {
+            for x in [inner.x, w - top - edge] {
+                for y in [inner.y, h - top - edge] {
+                    let r = RectF::new(x, y, edge, edge);
+                    let path = gfx.compositor.CreatePathGeometryWithPath(&local_path(gfx, &d2d_path, r)?)?;
+                    Glass::new(gfx, &root, &blur_brush, &tint_brush, Some(&path))?.place(r)?;
+                }
+            }
+        }
+        let frame_path = gfx.compositor.CreatePathGeometry()?;
+        let panel_glass = Glass::new(gfx, &root, &blur_brush, &tint_brush, Some(&frame_path))?;
+        panel_glass.group.SetIsVisible(false)?;
 
         // Tight left-bar surface (bar_w x mon_h ONLY!)
         let bw = bar_w.max(1);
@@ -421,7 +512,16 @@ impl MonitorVisualTree {
         bar_visual.SetBrush(&bar_brush)?;
         root.Children()?.InsertAtTop(&bar_visual)?;
 
-        // Tight on-demand active-panel surface (1x1 = 4 bytes when all panels are closed!)
+        let indicator = Capsule::new(&gfx.compositor, &root)?;
+        let ink_surface = gfx.gfx_device.CreateDrawingSurface2(
+            SizeInt32 { Width: bw, Height: bh },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        indicator.visual.SetSize(Vector2::new(bw as f32, bh as f32))?;
+        indicator.visual.SetBrush(&gfx.compositor.CreateSurfaceBrushWithSurface(&ink_surface)?)?;
+
+        // Allocate on first use and retain the largest panel while hidden.
         let panel_surface = gfx.gfx_device.CreateDrawingSurface2(
             SizeInt32 { Width: 1, Height: 1 },
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -436,33 +536,58 @@ impl MonitorVisualTree {
         panel_visual.SetBrush(&panel_brush)?;
         panel_visual.SetIsVisible(false)?;
         root.Children()?.InsertAtTop(&panel_visual)?;
+        let tray_highlight = Capsule::new(&gfx.compositor, &root)?;
 
         Ok(Self {
             _target: target,
             root,
-            _clipped_backdrop: clipped_backdrop,
-            frame_path: path_geom,
+            panel_glass,
+            frame_path,
             panel_brush,
-            _blur_visual: blur_visual,
-            _blur_brush: blur_brush,
-            _tint_visual: tint_visual,
             tint_brush,
             bar_visual,
             bar_surface,
             bar_size: (bw, bh),
+            layers: BarLayers::default(),
+            indicator,
+            indicator_target: None,
+            ink_surface,
+            highlights: Vec::new(),
             panel_visual,
             panel_surface,
             panel_size: (1, 1),
             panel_initialized: false,
+            slide: None,
+            tray_highlight,
         })
     }
 
     pub fn update_clip(&self, gfx: &GraphicsEngine, spec: &FrameGeometrySpec) -> Result<()> {
-        let d2d_path = gfx.build_d2d_path(spec)?;
-        let geom_src: IGeometrySource2D = D2DGeometrySource { geometry: d2d_path.cast()? }.into();
-        let comp_path = CompositionPath::Create(&geom_src)?;
-        self.frame_path.SetPath(&comp_path)?;
-        Ok(())
+        let inner = spec.inner_rect();
+        let f = spec.fillet_r;
+        let top = spec.top_dashboard;
+        let left = spec.left_popout;
+        let right = spec.right_panel;
+        let r = if top.depth > 0. {
+            RectF::new(top.span_start - f, inner.y, top.span_end - top.span_start + 2. * f, top.depth)
+        } else if left.depth > 0. {
+            RectF::new(inner.x, left.span_start - f, left.depth, left.span_end - left.span_start + 2. * f)
+        } else if right.depth > 0. {
+            RectF::new(inner.right() - right.depth, right.span_start - f, right.depth, right.span_end - right.span_start + 2. * f)
+        } else {
+            return self.panel_glass.group.SetIsVisible(false);
+        };
+        let x = r.x.floor().max(inner.x);
+        let y = r.y.floor().max(inner.y);
+        let w = r.right().ceil().min(inner.right()) - x;
+        let h = r.bottom().ceil().min(inner.bottom()) - y;
+        if w < 1. || h < 1. {
+            return self.panel_glass.group.SetIsVisible(false);
+        }
+        let bounds = RectF::new(x, y, w, h);
+        let frame = gfx.build_d2d_path(spec)?;
+        self.frame_path.SetPath(&local_path(gfx, &frame, bounds)?)?;
+        self.panel_glass.place(bounds)
     }
 
     pub fn set_tint(&self, tint: Rgba) -> Result<()> {
@@ -479,20 +604,115 @@ impl MonitorVisualTree {
         if self.bar_size != (w, h) {
             self.bar_surface.Resize(SizeInt32 { Width: w, Height: h })?;
             self.bar_visual.SetSize(Vector2::new(w as f32, h as f32))?;
+            self.ink_surface.Resize(SizeInt32 { Width: w, Height: h })?;
+            self.indicator.visual.SetSize(Vector2::new(w as f32, h as f32))?;
+            self.layers.workspace = None;
+            self.indicator_target = None;
+            for (highlight, _) in &self.highlights {
+                highlight.visual.SetSize(self.bar_visual.Size()?)?;
+            }
             self.bar_size = (w, h);
         }
         Ok(())
     }
 
-    pub fn draw_bar_with<F>(&self, f: F) -> Result<()>
+    pub fn draw_bar_with<F>(&mut self, fonts: &FontEngine, f: F) -> Result<()>
+    where
+        F: FnOnce(&ID2D1DeviceContext, POINT, &mut BarLayers) -> Result<()>,
+    {
+        let mut layers = BarLayers::default();
+        Self::paint_surface(&self.bar_surface, |dc, off| f(dc, off, &mut layers))?;
+        if layers.workspace != self.layers.workspace {
+            if let Some(ink) = &layers.workspace {
+                Self::paint_surface(&self.ink_surface, |dc, off| ink.paint(dc, off, fonts))?;
+            } else {
+                self.indicator.visual.SetIsVisible(false)?;
+                self.indicator_target = None;
+            }
+        }
+        self.layers = layers;
+        Ok(())
+    }
+
+    // Motion-only frames update retained shapes. They never submit a D2D
+    // surface or re-upload the tray, title or app icons.
+    pub fn move_bar(&mut self, gfx: &GraphicsEngine, trail: &WorkspaceTrailAnim, feedback: &[TimedAnim]) -> Result<()> {
+        if let Some(ink) = &self.layers.workspace {
+            let r = ink.bounds;
+            let min = 16. * ink.scale;
+            let rect = |motion: &WorkspaceTrailAnim| {
+                let top = motion.start.value.clamp(0., r.h - min);
+                let bottom = motion.end.value.clamp(top + min, r.h.max(top + min));
+                RectF::new(r.x, r.y + top, r.w, bottom - top)
+            };
+            let mut settled = *trail;
+            settled.step(1.);
+            let target = rect(&settled);
+            if self.indicator_target != Some(target) {
+                self.indicator.reveal(rect(trail))?;
+                let radius = r.w * 0.5;
+                self.indicator.clip.SetCornerRadius(Vector2::new(radius, radius))?;
+                if trail.is_active() {
+                    // Schedule both edges in one composition batch. DWM can
+                    // interpolate them even while the UI thread is painting a panel.
+                    let c = &gfx.compositor;
+                    let offset = c.CreateVector2KeyFrameAnimation()?;
+                    let size = c.CreateVector2KeyFrameAnimation()?;
+                    let linear = c.CreateLinearEasingFunction()?;
+                    let duration = [trail.start, trail.end].iter().filter(|a| a.active)
+                        .map(|a| a.duration - a.elapsed).fold(0.001_f32, f32::max);
+                    let time = windows::Foundation::TimeSpan { Duration: (duration * 10_000_000.) as i64 };
+                    offset.SetDuration(time)?;
+                    size.SetDuration(time)?;
+                    // Subdivide at 240 Hz to preserve the two independent easings.
+                    let samples = (duration * 240.).ceil() as u32;
+                    for i in 0..=samples {
+                        let t = i as f32 / samples as f32;
+                        let mut sample = *trail;
+                        sample.step(t * duration);
+                        let p = rect(&sample);
+                        offset.InsertKeyFrameWithEasingFunction(t, Vector2::new(p.x, p.y), &linear)?;
+                        size.InsertKeyFrameWithEasingFunction(t, Vector2::new(p.w, p.h), &linear)?;
+                    }
+                    self.indicator.clip.StartAnimation(&HSTRING::from("Offset"), &offset)?;
+                    self.indicator.clip.StartAnimation(&HSTRING::from("Size"), &size)?;
+                }
+                self.indicator_target = Some(target);
+            }
+        }
+        let mut used = 0;
+        for (&(r, color), a) in self.layers.highlights.iter().zip(feedback) {
+            let t = a.value;
+            if t <= 0.001 { continue; }
+            if self.highlights.len() == used {
+                let highlight = Capsule::new(&gfx.compositor, &self.root)?;
+                let brush = gfx.compositor.CreateColorBrush()?;
+                highlight.visual.SetBrush(&brush)?;
+                highlight.visual.SetSize(self.bar_visual.Size()?)?;
+                self.highlights.push((highlight, brush));
+            }
+            let (highlight, brush) = &self.highlights[used];
+            let inset = 0.1 * r.w.min(r.h) * (1. - t);
+            brush.SetColor(Color { R: color.r, G: color.g, B: color.b, A: 41 })?;
+            highlight.visual.SetOpacity(t)?;
+            highlight.reveal(RectF::new(r.x + inset, r.y + inset, r.w - 2. * inset, r.h - 2. * inset))?;
+            used += 1;
+        }
+        for (highlight, _) in &self.highlights[used..] {
+            highlight.visual.SetIsVisible(false)?;
+        }
+        Ok(())
+    }
+
+    fn paint_surface<F>(surface: &CompositionDrawingSurface, f: F) -> Result<()>
     where
         F: FnOnce(&ID2D1DeviceContext, POINT) -> Result<()>,
     {
-        let interop: ICompositionDrawingSurfaceInterop = self.bar_surface.cast()?;
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
         let mut offset = POINT::default();
         let res = {
             let dc: ID2D1DeviceContext = unsafe { interop.BeginDraw(None, &mut offset)? };
-            f(&dc, offset)
+            f(&dc, offset).and_then(|()| unsafe { dc.Flush(None, None) })
             // `dc` MUST be dropped BEFORE `interop.EndDraw()`!
         };
         unsafe { interop.EndDraw()? };
@@ -535,13 +755,37 @@ impl MonitorVisualTree {
                 let dx = if slide_from_right || slide_from_top { 0.0 } else { tw * (sp - 1.0) };
                 let dy = if slide_from_top { th * (sp - 1.0) } else { 0.0 };
                 self.panel_brush.SetOffset(Vector2::new(dx, dy))?;
+                if let Some(slide) = &self.slide {
+                    slide.position(dy)?;
+                }
                 self.panel_visual.SetIsVisible(true)?;
             }
             _ => {
+                self.end_slide()?;
                 self.panel_visual.SetIsVisible(false)?;
             }
         }
         Ok(())
+    }
+
+    // Only the tooltip needs painting when the pointer enters a tray cell.
+    // Keep its highlight in panel coordinates throughout a popout morph.
+    pub fn highlight_tray(&self, gfx: &GraphicsEngine, tile: Option<RectF>, color: Rgba, strength: f32) -> Result<()> {
+        let layer = &self.tray_highlight;
+        let Some(tile) = tile else {
+            return layer.visual.SetIsVisible(false);
+        };
+        if !layer.visual.IsVisible()? {
+            let brush = gfx.compositor.CreateColorBrushWithColor(Color { R: color.r, G: color.g, B: color.b, A: 46 })?;
+            layer.visual.SetBrush(&brush)?;
+        }
+        let offset = self.panel_brush.Offset()?;
+        layer.visual.SetOffset(self.panel_visual.Offset()?)?;
+        layer.visual.SetSize(self.panel_visual.Size()?)?;
+        layer.visual.SetOpacity(strength * self.panel_visual.Opacity()?)?;
+        layer.reveal(RectF::new(tile.x + offset.X, tile.y + offset.Y, tile.w, tile.h))?;
+        let radius = tile.w * 0.3;
+        layer.clip.SetCornerRadius(Vector2::new(radius, radius))
     }
 
     pub(super) fn panel_update_rect(&self, (tw, th): (f32, f32), left: i32) -> Option<RECT> {
@@ -556,10 +800,34 @@ impl MonitorVisualTree {
             .then_some(RECT { left, top: 0, right, bottom })
     }
 
+    pub fn slide_dashboard(
+        &mut self, gfx: &GraphicsEngine, dashboard: &Dashboard, color: Rgba,
+        hits: &mut Vec<PanelHitRegion>,
+        paint: impl FnMut(&ID2D1DeviceContext, POINT, &Dashboard, &mut Vec<PanelHitRegion>) -> Result<()>,
+    ) -> Result<()> {
+        if self.slide.is_none() {
+            let slide = slide::Slide::new(gfx, &self.panel_visual, color)?;
+            self.slide = Some(slide);
+        }
+        let slide = self.slide.as_mut().unwrap();
+        slide.position(self.panel_brush.Offset()?.Y)?;
+        slide.update(gfx, dashboard, hits, paint)
+    }
+
+    fn end_slide(&mut self) -> Result<()> {
+        if self.slide.take().is_some() {
+            self.panel_visual.Children()?.RemoveAll()?;
+            self.panel_visual.SetClip(None)?;
+            self.panel_visual.SetBrush(&self.panel_brush)?;
+        }
+        Ok(())
+    }
+
     pub fn draw_panel_from<F>(&mut self, target_size: (f32, f32), left: i32, f: F) -> Result<()>
     where
         F: FnOnce(&ID2D1DeviceContext, POINT, i32) -> Result<()>,
     {
+        self.end_slide()?;
         let interop: ICompositionDrawingSurfaceInterop = self.panel_surface.cast()?;
         let update = self.panel_update_rect(target_size, left);
         let origin = update.map_or(0, |rect| rect.left);

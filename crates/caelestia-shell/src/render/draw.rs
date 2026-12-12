@@ -272,6 +272,47 @@ pub fn tray_bar_changed(old: &[TrayIconInfo], new: &[TrayIconInfo]) -> bool {
         })
 }
 
+/// Layout shared by the static bar and its two animated overlays.
+#[derive(Default)]
+pub struct BarLayers {
+    pub highlights: Vec<(RectF, Rgba)>,
+    pub workspace: Option<WorkspaceInk>,
+}
+
+#[derive(PartialEq)]
+pub struct WorkspaceInk {
+    pub bounds: RectF,
+    pub scale: f32,
+    rows: Vec<(RectF, Option<&'static str>)>,
+    fill: Rgba,
+    ink: Rgba,
+}
+
+impl WorkspaceInk {
+    // The foreground stays registered with the icons on the base layer.
+    // Moving the capsule clip reveals only the covered parts of each glyph.
+    pub fn paint(&self, dc: &ID2D1DeviceContext, offset: POINT, fonts: &FontEngine) -> Result<()> {
+        unsafe {
+            dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            dc.Clear(Some(&D2D1_COLOR_F {
+                r: self.fill.r as f32 / 255., g: self.fill.g as f32 / 255.,
+                b: self.fill.b as f32 / 255., a: 1.,
+            }));
+        }
+        for &(r, icon) in &self.rows {
+            let cy = r.y + if icon.is_some() { 11. * self.scale } else { r.h * 0.5 };
+            draw_pacman(dc, r.x + 0.5 * r.w, cy, 5.2 * self.scale, self.ink)?;
+            if let Some(icon) = icon {
+                draw_text(dc, fonts, icon, FAMILY_ICONS, 13.5 * self.scale, FontEngine::weight_normal(),
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    RectF::new(r.x, r.y + 19. * self.scale, r.w, 17. * self.scale), self.ink, false)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn draw_bar(
     dc: &ID2D1DeviceContext,
     offset: POINT,
@@ -284,7 +325,7 @@ pub fn draw_bar(
     compact: bool,
     modules: &[String],
     ws_trail: &mut WorkspaceTrailAnim,
-    feedback: &[caelestia_core::anim::TimedAnim],
+    mut layers: Option<&mut BarLayers>,
     out_hits: &mut Vec<HitRegion>,
 ) -> Result<()> {
     out_hits.clear();
@@ -418,7 +459,7 @@ pub fn draw_bar(
     let minimum = fixed_h + 2. * v_pad + if active_win_present { dp(48.) } else { 0. };
     if minimum > mon_h_px + 1. && mon_h_px > 0. {
         return draw_bar(dc, offset, fonts, snap, device_name, bar_w_px, mon_h_px,
-            scale * mon_h_px / minimum, compact, modules, ws_trail, feedback, out_hits);
+            scale * mon_h_px / minimum, compact, modules, ws_trail, layers, out_hits);
     }
     let gaps = non_empty_count.saturating_sub(1) as f32;
     let mod_spacing = mod_spacing.min(((mon_h_px - v_pad * 2. - fixed_h - dp(48.)) / gaps.max(1.)).max(0.));
@@ -443,15 +484,11 @@ pub fn draw_bar(
     }
 
     let mut y = v_pad;
-    let highlight = |i: usize, r: RectF, color: Rgba| -> Result<()> {
-        let t = feedback.get(i).map_or(0., |a| a.value);
-        if t > 0.001 {
-            let inset = dp(3.0) * (1. - t);
-            let bg = brush(dc, color.with_alpha(0.16 * t))?;
-            let rect = RectF::new(r.x + inset, r.y + inset, r.w - 2. * inset, r.h - 2. * inset);
-            unsafe { dc.FillRoundedRectangle(&rrect(rect, rect.w.min(rect.h) * 0.5), &bg) };
-        }
-        Ok(())
+    let retained = layers.is_some();
+    let mut highlights = Vec::with_capacity(out_hits.capacity());
+    let mut highlight = |i: usize, r: RectF, color: Rgba| {
+        debug_assert_eq!(i, highlights.len());
+        highlights.push((r, color));
     };
 
     for m in modules {
@@ -461,7 +498,7 @@ pub fn draw_bar(
             }
             "logo" => {
                 let r = RectF::new(left_x, y, inner_w, dp(28.0));
-                highlight(out_hits.len(), r, pal.primary)?;
+                highlight(out_hits.len(), r, pal.primary);
                 draw_text(
                     dc, fonts, "auto_awesome", FAMILY_ICONS, dp(20.0),
                     FontEngine::weight_normal(),
@@ -517,15 +554,23 @@ pub fn draw_bar(
                 let ind_y = y + ws_trail.start.value.clamp(0., ws_pill_h - dp(16.));
                 let ind_h = (y + ws_trail.end.value - ind_y).clamp(dp(16.), (pill_r.bottom() - ind_y).max(dp(16.)));
                 let ind_rect = RectF::new(ind_x, ind_y, ind_w, ind_h);
-                let ind_br = brush(dc, pal.primary)?;
-                unsafe { dc.FillRoundedRectangle(&rrect(ind_rect, ind_w * 0.5), &ind_br) };
+                if let Some(layers) = layers.as_deref_mut() {
+                    layers.workspace = Some(WorkspaceInk {
+                        bounds: RectF::new(ind_x, y, ind_w, ws_pill_h),
+                        scale, rows: Vec::with_capacity(ws_count), fill: pal.primary, ink: pal.on_primary,
+                    });
+                } else {
+                    // Offscreen exports draw the settled bar in a single pass.
+                    let ind_br = brush(dc, pal.primary)?;
+                    unsafe { dc.FillRoundedRectangle(&rrect(ind_rect, ind_w * 0.5), &ind_br) };
+                }
 
                 // Exact original Caelestia workspaces: ZERO numbers — Pac-Man + dots + running app icon!
                 let cx = ind_x + ind_w * 0.5;
                 for i in 0..ws_count {
                     let iy = y + ws_offsets[i];
                     let ih = ws_heights[i];
-                    highlight(out_hits.len(), RectF::new(ind_x, iy, ind_w, ih), pal.primary)?;
+                    highlight(out_hits.len(), RectF::new(ind_x, iy, ind_w, ih), pal.primary);
                     let (ws_name, occupied, is_active, first_proc) = if let Some(mg) = mon_glaze {
                         let w = &mg.workspaces[i];
                         (
@@ -540,11 +585,14 @@ pub fn draw_bar(
 
                     let has_app = !compact && first_proc.is_some();
                     let top_cy = if has_app { iy + dp(11.0) } else { iy + ih * 0.5 };
-                    let covered_by_pill = top_cy >= ind_y && top_cy <= ind_y + ind_h;
+                    if let Some(layer) = layers.as_deref_mut().and_then(|l| l.workspace.as_mut()) {
+                        layer.rows.push((RectF::new(ind_x, iy, ind_w, ih), first_proc.filter(|_| !compact).map(app_category_icon)));
+                    }
+                    let covered_by_pill = !retained && top_cy >= ind_y && top_cy <= ind_y + ind_h;
 
                     if covered_by_pill {
                         let _ = draw_pacman(dc, cx, top_cy, dp(5.2), pal.on_primary);
-                    } else if occupied || is_active {
+                    } else if occupied || (!retained && is_active) {
                         let _ = draw_pacman(dc, cx, top_cy, dp(4.4), pal.on_surface);
                     } else {
                         let dot_r = dp(2.8);
@@ -563,7 +611,7 @@ pub fn draw_bar(
 
                     if let Some(proc_name) = first_proc.filter(|_| !compact) {
                         let app_cy = iy + dp(28.0);
-                        let app_covered = app_cy >= ind_y && app_cy <= ind_y + ind_h;
+                        let app_covered = !retained && app_cy >= ind_y && app_cy <= ind_y + ind_h;
                         let app_col = if app_covered {
                             pal.on_primary
                         } else {
@@ -603,7 +651,7 @@ pub fn draw_bar(
                 let content_h = (dp(32.) + metrics.width).min(active_win_h);
                 let top = y + (active_win_h - content_h) * 0.5;
                 let r = RectF::new(left_x, top, inner_w, content_h);
-                highlight(out_hits.len(),r,pal.primary)?;
+                highlight(out_hits.len(),r,pal.primary);
                 let icon_r = RectF::new(left_x, top + dp(2.), inner_w, dp(22.0));
                 draw_text(
                     dc, fonts, icon_name, FAMILY_ICONS, dp(18.0),
@@ -655,7 +703,7 @@ pub fn draw_bar(
                     let mut ty = y + dp(4.0);
                     for (i, icon) in snap.tray_icons.iter().take(tray_inline).enumerate() {
                         let ir = RectF::new(left_x + (inner_w - tray_item_sz) * 0.5, ty, tray_item_sz, tray_item_sz);
-                        highlight(out_hits.len(),RectF::new(left_x,ty,inner_w,ir.h),pal.primary)?;
+                        highlight(out_hits.len(),RectF::new(left_x,ty,inner_w,ir.h),pal.primary);
                         if let Some((w, h, bgra)) = icon.icon_bgra.as_deref() {
                             let pad = dp(2.0);
                             let dst = RectF::new(ir.x + pad, ir.y + pad, ir.w - pad * 2.0, ir.h - pad * 2.0);
@@ -670,7 +718,7 @@ pub fn draw_bar(
                     }
                     if has_tray_overflow {
                         let ov_r = RectF::new(left_x, ty, inner_w, tray_item_sz);
-                        highlight(out_hits.len(),ov_r,pal.primary)?;
+                        highlight(out_hits.len(),ov_r,pal.primary);
                         draw_text(
                             dc, fonts, "more_horiz", FAMILY_ICONS, dp(14.0),
                             FontEngine::weight_normal(),
@@ -700,7 +748,7 @@ pub fn draw_bar(
                 };
                 let hh = format!("{:02}", hour);
                 let mm = format!("{:02}", st.wMinute);
-                highlight(out_hits.len(),RectF::new(left_x,y,inner_w,clock_h),pal.primary)?;
+                highlight(out_hits.len(),RectF::new(left_x,y,inner_w,clock_h),pal.primary);
                 let mut cy = y;
                 if snap.config.bar.clock_show_icon && !compact {
                     draw_text(
@@ -748,7 +796,7 @@ pub fn draw_bar(
                     let mut sy = y + st_pad;
                     for &id in &visible_status {
                         let ir = RectF::new(left_x, sy, inner_w, st_item_h);
-                        highlight(out_hits.len(),RectF::new(left_x + dp(4.),sy - dp(2.),inner_w - dp(8.),st_item_h + dp(4.)),pal.primary)?;
+                        highlight(out_hits.len(),RectF::new(left_x + dp(4.),sy - dp(2.),inner_w - dp(8.),st_item_h + dp(4.)),pal.primary);
                         let (glyph, pop) = match id {
                             "lock_status" => ("keyboard_capslock", PopoutKind::None),
                             "audio" => (volume_icon(snap.audio.volume, snap.audio.muted), PopoutKind::Audio),
@@ -784,7 +832,7 @@ pub fn draw_bar(
             }
             "power" => {
                 let r = RectF::new(left_x, y, inner_w, dp(32.0));
-                highlight(out_hits.len(),r,pal.error)?;
+                highlight(out_hits.len(),r,pal.error);
                 draw_text(
                     dc, fonts, "power_settings_new", FAMILY_ICONS, dp(19.0),
                     FontEngine::weight_normal(),
@@ -802,6 +850,9 @@ pub fn draw_bar(
         }
     }
 
+    if let Some(layers) = layers {
+        layers.highlights = highlights;
+    }
     Ok(())
 }
 
@@ -898,17 +949,13 @@ pub fn draw_dashboard_panel(
         out_hits.push(PanelHitRegion { rect: tr, action: PanelClickAction::DashTab(ti as u8) });
     }
     // Exact Material 3 Primary Tab Indicator (`Tabs.qml`): top-rounded half-pill sitting FLUSH on the 1px divider!
-    let pos = frame.indicator.clamp(0.0, 3.0);
-    let widths = [82., 48., 96., 68.];
-    let a = widths[pos.floor() as usize];
-    let b = widths[pos.ceil() as usize];
-    let ind_w = dp(a + (b - a) * pos.fract());
-    let ind_h = dp(3.0);
-    let ind_x = pad + pos * tab_w + (tab_w - ind_w) * 0.5;
     let sep_y = tab_bar_y + tab_h + dp(6.0);
     let sep_br = brush(dc, pal.outline_variant.with_alpha(0.55))?;
     unsafe { dc.FillRectangle(&rect_d2d(RectF::new(pad, sep_y, inner_w, dp(1.0))), &sep_br) };
-    let _ = fill_top_rounded_rect(dc, RectF::new(ind_x, sep_y - ind_h, ind_w, ind_h), ind_h, pal.primary);
+    if !dashboard.page_snapshot {
+        let underline = dashboard.underline();
+        fill_top_rounded_rect(dc, underline, underline.h, pal.primary)?;
+    }
 
     let body_y = sep_y + dp(14.0);
     let inner_h = (h - body_y - pad).max(dp(160.0));

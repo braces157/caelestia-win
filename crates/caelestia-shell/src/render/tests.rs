@@ -272,7 +272,7 @@ fn render_shell() -> Result<()> {
                         false,
                         &config.bar.modules,
                         &mut WorkspaceTrailAnim::new(),
-                        &[],
+                        None,
                         &mut bar_hits,
                     )?;
                     assert!(bar_hits.iter().all(|hit| hit.rect.bottom() <= height));
@@ -530,7 +530,7 @@ fn export_demo(
         dc.BeginDraw();
         draw_bar(
             &dc, POINT::default(), fonts, snap, "", 60., h, 1., false, &snap.config.bar.modules,
-            &mut WorkspaceTrailAnim::new(), &[], &mut Vec::new(),
+            &mut WorkspaceTrailAnim::new(), None, &mut Vec::new(),
         )?;
         dc.EndDraw(None, None)?;
         for frame in 0..180 {
@@ -659,6 +659,40 @@ fn hidden_compositor_reveal() -> Result<()> {
                 assert_eq!(tree.panel_visual.Size()?.Y, dash_h);
             }
         }
+        // Keep the same page surfaces through a reversal and a third tab.
+        // Body controls are disabled until the final full paint.
+        let mut paints = [0; 4];
+        let mut hits = Vec::new();
+        for tab in [1, 0, 2, 3, 1] {
+            dashboard.select(tab);
+            for _ in 0..8 {
+                dashboard.step(1. / 120.);
+                tree.slide_dashboard(&gfx, &dashboard, M3DarkPalette::caelestia_default().primary,
+                    &mut hits, |dc, _, page, regions| {
+                        assert!(!page.active());
+                        paints[page.tab() as usize] += 1;
+                        dc.Clear(None);
+                        for i in 0..5 {
+                            regions.push(PanelHitRegion {
+                                rect: open,
+                                action: if i < 4 { PanelClickAction::DashTab(i) } else { PanelClickAction::MediaNext },
+                            });
+                        }
+                        Ok(())
+                    })?;
+                assert_eq!(hits.len(), 4);
+                assert!(tree.panel_visual.Clip().is_ok());
+                assert_eq!(tree.panel_visual.Size()?.X, dash_w);
+                gfx.commit()?;
+            }
+        }
+        assert_eq!(paints, [1; 4]);
+        tree.draw_panel_from(dashboard.size(), 0, |dc, _, _| {
+            dc.Clear(None);
+            Ok(())
+        })?;
+        assert!(tree.panel_visual.Brush().is_ok());
+        assert_eq!(tree.panel_visual.Children()?.Count()?, 0);
         tree.set_panel_bounds(None, None, 0., 0., false, false)?;
         assert!(!tree.panel_visual.IsVisible()?);
         // Draw a partially revealed popout after the large dashboard. Its
