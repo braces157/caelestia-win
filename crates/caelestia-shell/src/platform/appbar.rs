@@ -10,11 +10,11 @@
 use std::mem::{size_of, zeroed};
 use std::sync::{Mutex, OnceLock};
 
-use windows::core::{w, Result};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{w, Error, Result};
+use windows::Win32::Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
-    ABM_SETPOS, ABN_FULLSCREENAPP, APPBARDATA,
+    ABM_SETPOS, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
@@ -54,6 +54,12 @@ unsafe extern "system" fn appbar_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_APPBAR_CALLBACK && wparam.0 as u32 == ABN_POSCHANGED {
+        // Explorer also sends this during our own ABM_SETPOS calls. Check once
+        // after the frame settles, outside the synchronous shell callback.
+        crate::push_ui(crate::UiMsg::WorkAreaChanged);
+        return LRESULT(0);
+    }
     if msg == WM_APPBAR_CALLBACK && wparam.0 as u32 == ABN_FULLSCREENAPP {
         let mut is_fs = lparam.0 != 0;
         let entry = registry()
@@ -135,21 +141,24 @@ impl EdgeAppBar {
         abd.cbSize = size_of::<APPBARDATA>() as u32;
         abd.hWnd = hwnd;
         abd.uCallbackMessage = WM_APPBAR_CALLBACK;
-        unsafe {
-            SHAppBarMessage(ABM_NEW, &mut abd);
+        if unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } == 0 {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(Error::new(E_FAIL, "Explorer rejected ABM_NEW"));
         }
 
         if let Ok(mut g) = registry().lock() {
             g.push((hwnd.0 as isize, mon.device_name.clone(), mon.rect, watch_fs));
         }
 
-        let mut bar = Self { hwnd, edge, thickness };
-        bar.set_pos(mon, thickness);
+        let bar = Self { hwnd, edge, thickness };
+        bar.set_pos(mon)?;
         Ok(bar)
     }
 
-    fn set_pos(&mut self, mon: &MonitorDesc, thickness: i32) {
-        self.thickness = thickness;
+    fn set_pos(&self, mon: &MonitorDesc) -> Result<()> {
+        let thickness = self.thickness;
         let mut abd: APPBARDATA = unsafe { zeroed() };
         abd.cbSize = size_of::<APPBARDATA>() as u32;
         abd.hWnd = self.hwnd;
@@ -182,7 +191,9 @@ impl EdgeAppBar {
             _ => mon.rect,
         };
         unsafe {
-            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            if SHAppBarMessage(ABM_QUERYPOS, &mut abd) == 0 {
+                return Err(Error::new(E_FAIL, "Explorer rejected ABM_QUERYPOS"));
+            }
             match self.edge {
                 ABE_LEFT => abd.rc.right = abd.rc.left + thickness,
                 ABE_TOP => abd.rc.bottom = abd.rc.top + thickness,
@@ -190,8 +201,11 @@ impl EdgeAppBar {
                 ABE_BOTTOM => abd.rc.top = abd.rc.bottom - thickness,
                 _ => {}
             }
-            SHAppBarMessage(ABM_SETPOS, &mut abd);
+            if SHAppBarMessage(ABM_SETPOS, &mut abd) == 0 {
+                return Err(Error::new(E_FAIL, "Explorer rejected ABM_SETPOS"));
+            }
         }
+        Ok(())
     }
 }
 
@@ -239,11 +253,19 @@ impl FrameAppBars {
         Ok(Self { bars })
     }
 
-    pub fn set_pos(&mut self, mon: &MonitorDesc, left_px: i32, border_px: i32) {
-        for bar in &mut self.bars {
-            let t = if bar.edge == ABE_LEFT { left_px } else { border_px };
-            bar.set_pos(mon, t);
-        }
+    /// A taskbar or another dock can reserve additional space on any edge.
+    pub fn is_reserved(&self, monitor: RECT, work: RECT) -> bool {
+        self.bars.iter().all(|bar| edge_reserved(monitor, work, bar.edge, bar.thickness))
+    }
+}
+
+fn edge_reserved(monitor: RECT, work: RECT, edge: u32, thickness: i32) -> bool {
+    match edge {
+        ABE_LEFT => work.left - monitor.left >= thickness,
+        ABE_TOP => work.top - monitor.top >= thickness,
+        ABE_RIGHT => monitor.right - work.right >= thickness,
+        ABE_BOTTOM => monitor.bottom - work.bottom >= thickness,
+        _ => false,
     }
 }
 
@@ -263,5 +285,31 @@ pub fn emergency_remove_all_appbars() {
         for (raw, _, _, _) in g.drain(..) {
             remove_appbar_hwnd(HWND(raw as *mut _));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_work_area_or_partial_reservation_needs_repair() {
+        let monitor = RECT { left: 0, top: 0, right: 2880, bottom: 1800 };
+        let work = RECT { left: 105, top: 18, right: 2862, bottom: 1782 };
+        for (edge, size) in [(ABE_LEFT, 105), (ABE_TOP, 18), (ABE_RIGHT, 18), (ABE_BOTTOM, 18)] {
+            assert!(!edge_reserved(monitor, monitor, edge, size));
+            assert!(!edge_reserved(monitor, work, edge, size + 1));
+            assert!(edge_reserved(monitor, work, edge, size));
+        }
+    }
+
+    #[test]
+    fn a_portrait_display_left_of_primary_can_also_have_a_taskbar() {
+        let monitor = RECT { left: -1080, top: 0, right: 0, bottom: 1920 };
+        let work = RECT { left: -1022, top: 10, right: -10, bottom: 1850 };
+        assert!(edge_reserved(monitor, work, ABE_LEFT, 58));
+        assert!(edge_reserved(monitor, work, ABE_RIGHT, 10));
+        assert!(edge_reserved(monitor, work, ABE_BOTTOM, 10));
+        assert!(!edge_reserved(monitor, RECT { left: -1080, ..work }, ABE_LEFT, 58));
     }
 }

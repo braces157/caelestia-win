@@ -82,7 +82,6 @@ static TRAY_SENDER: OnceLock<EventSender> = OnceLock::new();
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static EXPLORER_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROXY_HWND: AtomicIsize = AtomicIsize::new(0);
-static PROXY_STOPPED: AtomicBool = AtomicBool::new(false);
 static SELF_BROADCASTING: AtomicBool = AtomicBool::new(false);
 static TRAY_COPYDATA_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -134,6 +133,10 @@ fn find_explorer_tray(exclude: HWND) -> Option<HWND> {
         }
     }
     None
+}
+
+pub fn explorer_tray_ready() -> bool {
+    find_explorer_tray(HWND::default()).is_some()
 }
 
 fn rasterize_tray_icon(hicon_raw: u32) -> Option<(u32,u32,Vec<u8>)> {
@@ -445,7 +448,13 @@ unsafe extern "system" fn tray_wnd_proc(
 }
 
 pub fn spawn_tray_service(sender: EventSender) {
+    if PROXY_HWND.load(Ordering::Acquire) != 0 {
+        return;
+    }
     let _ = TRAY_SENDER.set(sender);
+    // A display broadcast can trigger another rebuild immediately. Publish the
+    // proxy before returning so stop_tray_service cannot miss a starting worker.
+    let (ready, started) = std::sync::mpsc::channel();
     thread::Builder::new()
         .name("tray-proxy".into())
         .spawn(move || {
@@ -489,8 +498,8 @@ pub fn spawn_tray_service(sender: EventSender) {
             }) else {
                 return;
             };
-            PROXY_STOPPED.store(false, Ordering::Relaxed);
-            PROXY_HWND.store(proxy.0 as isize, Ordering::Relaxed);
+            PROXY_HWND.store(proxy.0 as isize, Ordering::Release);
+            let _ = ready.send(());
             unsafe {
                 let _ = SetWindowPos(
                     proxy,
@@ -520,18 +529,18 @@ pub fn spawn_tray_service(sender: EventSender) {
                 }
                 let _ = DestroyWindow(proxy);
             }
-            PROXY_HWND.store(0, Ordering::Relaxed);
-            PROXY_STOPPED.store(true, Ordering::Relaxed);
+            PROXY_HWND.store(0, Ordering::Release);
         })
         .ok();
+    // An early return or a spawn failure disconnects the channel.
+    let _ = started.recv();
 }
 
-/// Synchronously destroys our proxy `Shell_TrayWnd` BEFORE `SHAppBarMessage(ABM_REMOVE)`
-/// runs on exit so AppBar removal talks directly to real `explorer.exe` with zero race!
-pub fn stop_tray_service() {
-    let raw = PROXY_HWND.swap(0, Ordering::AcqRel);
+/// Keep the handle published until the window is gone, even on timeout.
+pub fn stop_tray_service() -> bool {
+    let raw = PROXY_HWND.load(Ordering::Acquire);
     if raw == 0 {
-        return;
+        return true;
     }
     let hwnd = HWND(raw as *mut _);
     unsafe {
@@ -545,11 +554,12 @@ pub fn stop_tray_service() {
         }
     }
     for _ in 0..30 {
-        if PROXY_STOPPED.load(Ordering::Acquire) {
-            break;
+        if PROXY_HWND.load(Ordering::Acquire) == 0 {
+            return true;
         }
         thread::sleep(Duration::from_millis(5));
     }
+    PROXY_HWND.load(Ordering::Acquire) == 0
 }
 
 pub fn dispatch_tray_click(icon: &TrayIconInfo, screen_pt: POINT, right_click: bool, double_click: bool) {

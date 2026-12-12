@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
-    PBT_POWERSETTINGCHANGE, QS_ALLINPUT, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA,
+    PBT_POWERSETTINGCHANGE, QS_ALLINPUT, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
@@ -86,7 +86,7 @@ use crate::services::system::{
     sample_sys_gauges, set_detected_gpu_name, set_power_profile,
     spawn_network_and_bluetooth_services, spawn_weather_service, spawn_window_icons,
 };
-use crate::services::tray::{dispatch_tray_click, spawn_tray_service, stop_tray_service};
+use crate::services::tray::{dispatch_tray_click, explorer_tray_ready, spawn_tray_service, stop_tray_service};
 use crate::services::wallpaper::resolve_palette;
 
 // ============================================================================
@@ -105,6 +105,7 @@ enum UiMsg {
     PanelMouseLeave { mon_idx: usize },
     PanelClick { mon_idx: usize, x: f32, y: f32, right: bool, double_click: bool },
     DisplayChanged,
+    WorkAreaChanged,
     WallpaperChanged,
     BrightnessChanged { hwnd: HWND, level: u8 },
     PowerChanged,
@@ -179,6 +180,8 @@ unsafe extern "system" fn shell_wnd_proc(
         WM_SETTINGCHANGE => {
             if wparam.0 as u32 == SPI_SETDESKWALLPAPER.0 {
                 push_ui(UiMsg::WallpaperChanged);
+            } else if wparam.0 as u32 == SPI_SETWORKAREA.0 {
+                push_ui(UiMsg::WorkAreaChanged);
             }
         }
         WM_POWERBROADCAST => {
@@ -340,7 +343,6 @@ impl MonitorHost {
         gfx: &GraphicsEngine,
         cfg: &ShellConfig,
         palette: &M3DarkPalette,
-        register_appbar: bool,
     ) -> Result<Self> {
         let s = desc.scale();
         let (bar_w_dp, border_t_dp, _compact, _) = cfg.resolved_monitor(&desc.device_name, desc.is_portrait());
@@ -443,15 +445,6 @@ impl MonitorHost {
             hw
         };
 
-        let gap_comp_px = (cfg.glazewm.outer_gap_compensation_dp * s).round() as i32;
-        let appbar = if register_appbar {
-            let ab_left = (bar_w_px as i32 - gap_comp_px).max(1);
-            let ab_border = (border_t_px as i32 - gap_comp_px).max(1);
-            FrameAppBars::register(hinst, &desc, ab_left, ab_border).ok()
-        } else {
-            None
-        };
-
         let spec = FrameGeometrySpec {
             width: w as f32,
             height: h as f32,
@@ -484,7 +477,7 @@ impl MonitorHost {
             bar_input_hwnd,
             top_trigger_hwnd,
             panel_input_hwnd,
-            appbar,
+            appbar: None,
             brightness_notifications: None,
             tree,
             bar_w_px,
@@ -793,6 +786,8 @@ impl MonitorHost {
 // Application Orchestrator (Single UI Thread)
 // ============================================================================
 
+const APPBAR_SETTLE: Duration = Duration::from_secs(1);
+
 struct ShellApp {
     hinst: HINSTANCE,
     bus: EventBus,
@@ -824,6 +819,8 @@ struct ShellApp {
     // Per-monitor hosts
     hosts: Vec<MonitorHost>,
     register_appbars: bool,
+    appbar_check: Option<Instant>,
+    appbar_retry_delay: Duration,
     gauge_request: std::sync::mpsc::SyncSender<bool>,
     last_gauge_sample: Instant,
 }
@@ -863,8 +860,7 @@ impl ShellApp {
         // Decode once before the first dashboard animation.
         let _ = render::draw::profile_pixels();
 
-        // Spawn OS listeners (tray proxy is spawned AFTER rebuild_monitors so initial
-        // SHAppBarMessage calls go straight to Explorer's Shell_TrayWnd with zero indirection!)
+        // Start the tray proxy only after the initial AppBar registrations.
         spawn_config_watcher(sender.clone());
         let glaze_ctl = spawn_glazewm_service(config.glazewm.ws_url.clone(), sender.clone());
         let audio_ctl = spawn_audio_service(sender.clone());
@@ -919,24 +915,17 @@ impl ShellApp {
             notif_ctl,
             hosts: Vec::new(),
             register_appbars,
+            appbar_check: None,
+            appbar_retry_delay: APPBAR_SETTLE,
             last_gauge_sample: Instant::now(),
         };
-        app.rebuild_monitors_inner(false)?;
-        spawn_tray_service(sender);
+        app.rebuild_monitors()?;
         Ok(app)
     }
 
     fn rebuild_monitors(&mut self) -> Result<()> {
-        self.rebuild_monitors_inner(true)
-    }
-
-    fn rebuild_monitors_inner(&mut self, restart_tray: bool) -> Result<()> {
-        // CRITICAL: SHAppBarMessage talks to FindWindow("Shell_TrayWnd"). If our tray proxy
-        // is active during hot-reload/display-change, stop it first so ABM_REMOVE/ABM_NEW
-        // go straight to real explorer.exe and GlazeWM never loses our work-area reservation!
-        if restart_tray {
-            stop_tray_service();
-        }
+        // SHAppBarMessage must find Explorer's Shell_TrayWnd before our proxy.
+        stop_tray_service();
         for h in self.hosts.drain(..) {
             hotkeys::unregister_all(h.visual_hwnd);
             h.destroy();
@@ -955,7 +944,6 @@ impl ShellApp {
                 &self.gfx,
                 &self.config,
                 &self.palette,
-                self.register_appbars,
             )?;
             // Subscribe only on the first enabled host, where the shell shows the popup.
             if self.hosts.is_empty() {
@@ -966,11 +954,57 @@ impl ShellApp {
             }
             self.hosts.push(host);
         }
-        if restart_tray {
+        self.appbar_retry_delay = APPBAR_SETTLE;
+        if self.register_appbars && !self.hosts.is_empty() {
+            self.ensure_appbars();
+        } else {
             spawn_tray_service(self.bus.sender());
         }
         self.render_dirty(0.0)?;
         Ok(())
+    }
+
+    fn schedule_appbar_check(&mut self) {
+        if self.register_appbars {
+            self.appbar_check.get_or_insert_with(|| Instant::now() + APPBAR_SETTLE);
+        }
+    }
+
+    fn ensure_appbars(&mut self) {
+        self.appbar_check = None;
+        // A successful registration can be lost while Explorer finishes signing
+        // in. Read the current work areas, not the snapshot from host creation.
+        let monitors = enumerate_monitors();
+        let mut missing = self.hosts.iter_mut().filter(|h| {
+            let Some(bars) = &h.appbar else { return true };
+            monitors.iter().find(|m| m.hmon == h.desc.hmon)
+                .is_some_and(|m| !bars.is_reserved(m.rect, m.work))
+        }).peekable();
+        if missing.peek().is_none() {
+            self.appbar_retry_delay = APPBAR_SETTLE;
+            return;
+        }
+
+        // The logon task can run before Explorer has a taskbar. Do not let
+        // our proxy become the only Shell_TrayWnd in that interval.
+        if explorer_tray_ready() && stop_tray_service() {
+            for h in missing {
+                // Explorer may have discarded the registration itself. Remove
+                // any surviving edges before issuing a fresh ABM_NEW for each.
+                h.appbar = None;
+                let gap = (self.config.glazewm.outer_gap_compensation_dp * h.desc.scale()).round() as i32;
+                let left = (h.bar_w_px as i32 - gap).max(1);
+                let border = (h.border_t_px as i32 - gap).max(1);
+                match FrameAppBars::register(self.hinst, &h.desc, left, border) {
+                    Ok(bars) => h.appbar = Some(bars),
+                    Err(err) => eprintln!("AppBar registration failed on {}: {err}", h.desc.device_name),
+                }
+            }
+            spawn_tray_service(self.bus.sender());
+        }
+        // Verify even after success. Back off only while an edge is missing.
+        self.appbar_check = Some(Instant::now() + self.appbar_retry_delay);
+        self.appbar_retry_delay = (self.appbar_retry_delay * 2).min(Duration::from_secs(30));
     }
 
     fn recover_graphics_device(&mut self) -> Result<()> {
@@ -1359,20 +1393,7 @@ impl ShellApp {
                     h.panel_dirty |= h.dash_open && h.dashboard.tab() == 0;
                 }
             }
-            ShellEvent::ExplorerRestarted => {
-                // Re-apply 4-edge FrameAppBars cleanly after explorer.exe restarts so work areas stay reserved
-                let gap_comp_dp = self.config.glazewm.outer_gap_compensation_dp;
-                for h in &mut self.hosts {
-                    if let Some(ref mut ab) = h.appbar {
-                        let gap_comp_px = (gap_comp_dp * h.desc.scale()).round() as i32;
-                        ab.set_pos(
-                            &h.desc,
-                            (h.bar_w_px as i32 - gap_comp_px).max(1),
-                            (h.border_t_px as i32 - gap_comp_px).max(1),
-                        );
-                    }
-                }
-            }
+            ShellEvent::ExplorerRestarted => self.schedule_appbar_check(),
         }
     }
 
@@ -1417,6 +1438,7 @@ impl ShellApp {
             UiMsg::DisplayChanged => {
                 let _ = self.rebuild_monitors();
             }
+            UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
             UiMsg::WallpaperChanged => {
                 let app_cfg = self.config.appearance.clone();
                 let pal_tx = self.bus.sender();
@@ -1757,6 +1779,9 @@ impl ShellApp {
     }
 
     fn check_timers(&mut self, now: Instant) {
+        if self.appbar_check.is_some_and(|deadline| now >= deadline) {
+            self.ensure_appbars();
+        }
         let mut need_gauge_refresh = false;
         let close_delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
         let cursor_pt = std::cell::LazyCell::new(|| unsafe {
@@ -2081,6 +2106,9 @@ impl ShellApp {
 
     fn next_wait_ms(&self, now: Instant) -> u32 {
         let mut wait = ms_until_next_clock_tick(self.config.bar.clock_show_seconds);
+        if let Some(deadline) = self.appbar_check {
+            wait = wait.min((deadline.saturating_duration_since(now).as_millis() as u32).max(1));
+        }
         for h in &self.hosts {
             if h.is_animating(self.media.playing) {
                 return 0;
@@ -2109,7 +2137,13 @@ impl ShellApp {
         }
         // Drain UI WndProc messages
         let ui_msgs: Vec<UiMsg> = UI_QUEUE.with(|q| q.borrow_mut().drain(..).collect());
+        // WM_DISPLAYCHANGE is broadcast to every input and visual window.
+        let mut rebuilt = false;
         for m in ui_msgs {
+            if matches!(m, UiMsg::DisplayChanged) {
+                if rebuilt { continue; }
+                rebuilt = true;
+            }
             self.handle_ui_msg(m);
         }
         // Drain background service events
@@ -2226,6 +2260,7 @@ impl ShellApp {
         let mut last_render_err: Option<String> = None;
         while Instant::now() < settle_end {
             self.drain_all_queues(&mut events);
+            self.check_timers(Instant::now());
             if let Err(e) = self.render_dirty(1.0 / 60.0) {
                 last_render_err = Some(format!("{:?}", e));
             }
@@ -2248,7 +2283,7 @@ impl ShellApp {
             log(format!(
                 "ACTIVE_WORKAREA: dev={} mon=({},{},{},{}) work=({},{},{},{})",
                 m.device_name, m.rect.left, m.rect.top, m.rect.right, m.rect.bottom,
-                m._work.left, m._work.top, m._work.right, m._work.bottom
+                m.work.left, m.work.top, m.work.right, m.work.bottom
             ));
         }
         for (i, h) in self.hosts.iter().enumerate() {
