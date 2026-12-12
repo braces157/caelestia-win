@@ -10,7 +10,7 @@ pub struct MonitorDesc {
     pub hmon: isize,
     pub device_name: String,
     pub rect: RECT,
-    pub _work: RECT,
+    pub work: RECT,
     pub dpi: u32,
     pub primary: bool,
 }
@@ -54,7 +54,7 @@ pub fn enumerate_monitors() -> Vec<MonitorDesc> {
                 hmon: hmon.0 as isize,
                 device_name,
                 rect: mi.monitorInfo.rcMonitor,
-                _work: mi.monitorInfo.rcWork,
+                work: mi.monitorInfo.rcWork,
                 dpi: dx,
                 primary: (mi.monitorInfo.dwFlags & 1) != 0,
             });
