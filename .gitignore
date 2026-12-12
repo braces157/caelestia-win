@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pdb
+*.log
+/assets/braces.png
+/assets/profile.png
+/config.toml
+/config.json
+/.env*
+/.idea/
+/.vscode/
+Thumbs.db
+*.lnk

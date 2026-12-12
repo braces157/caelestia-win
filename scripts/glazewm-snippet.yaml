@@ -1,0 +1,20 @@
+# Add this to %USERPROFILE%\.glzr\glazewm\config.yaml under `window_rules:`
+# so GlazeWM never tiles, floats, or strips topmost z-order from Caelestia Shell.
+- commands:
+  - ignore
+  match:
+  - window_process:
+      equals: caelestia-shell
+
+# Optional `gaps:` block in the same file
+# (left bar is reserved via SHAppBarMessage; top/right/bottom 10px scale with DPI
+# to match the 10dp Caelestia rounded inner frame border cleanly):
+#
+# gaps:
+#   scale_with_dpi: true
+#   inner_gap: 6px
+#   outer_gap:
+#     top: 10px
+#     right: 10px
+#     bottom: 10px
+#     left: 0px
