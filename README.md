@@ -67,6 +67,8 @@ To disable automatic startup, run `.\scripts\install-startup.ps1 -Uninstall`. Th
 | Mute or unmute | Right-click the speaker |
 | Change display brightness | Scroll on the lower half of the bar, on supported displays |
 
+The brightness popup also appears when you use the brightness keys or the Windows slider on displays that report changes to Windows.
+
 The session menu includes sign-out, restart and shutdown. Save your work before selecting a power action.
 
 ## Customize

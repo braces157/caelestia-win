@@ -208,6 +208,7 @@ fn render_shell() -> Result<()> {
             (15, (324, 206)),
             (16, (204, 316)),
             (17, (68, 210)),
+            (38, (68, 210)),
             (18, (380, 350)),
             (19, (360, 116)),
             (20, dash),
@@ -368,12 +369,16 @@ fn render_shell() -> Result<()> {
                     )?;
                     assert_eq!(hits.len(), 5);
                 }
-                17 | 22 => draw_osd_panel(
+                17 | 22 | 38 => draw_osd_panel(
                     &dc,
                     off,
                     &fonts,
                     &snap,
-                    if view == 17 { OsdKind::Volume } else { OsdKind::CapsLock },
+                    match view {
+                        17 => OsdKind::Volume,
+                        38 => OsdKind::Brightness,
+                        _ => OsdKind::CapsLock,
+                    },
                     width,
                     height,
                     1.,

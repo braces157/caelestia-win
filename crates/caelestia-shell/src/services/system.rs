@@ -3,7 +3,7 @@
 //! - Wi-Fi (`WlanRegisterNotification` callback — zero polling!)
 //! - Bluetooth (WinRT `Radio` state-changed event — zero polling!)
 //! - Lock keys (`GetKeyState` helper triggered on keyboard/shell events)
-//! - Brightness (DDC/CI `dxva2` physical monitor brightness adjustment)
+//! - Brightness (Windows power notifications and DDC/CI monitor adjustment)
 //! - On-demand System Gauges (CPU/RAM/Disk/Uptime — sampled ONLY while dashboard is open!)
 //! - Free Weather via Open-Meteo over native WinHTTP (zero external TLS crate bloat!)
 
@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::HSTRING;
+use windows::core::{HSTRING, Owned};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Foundation::TypedEventHandler;
 use windows::Win32::Devices::Display::{
@@ -45,7 +45,10 @@ use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
     PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
 };
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
+    SYSTEM_POWER_STATUS,
+};
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_FORCEIFHUNG, EWX_LOGOFF, EWX_POWEROFF, EWX_REBOOT,
     SHTDN_REASON_MAJOR_OTHER,
@@ -53,8 +56,10 @@ use windows::Win32::System::Shutdown::{
 use windows::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
+use windows::Win32::System::SystemServices::GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL};
+use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE;
 
 use crate::event_bus::EventSender;
 use caelestia_core::config::WeatherConfig;
@@ -246,8 +251,103 @@ pub fn spawn_network_and_bluetooth_services(sender: EventSender) {
 }
 
 // ============================================================================
-// DDC/CI Monitor Brightness Control
+// Windows brightness notifications and DDC/CI monitor control
 // ============================================================================
+
+pub struct BrightnessNotifications {
+    _registration: Owned<HPOWERNOTIFY>,
+    previous: Option<u8>,
+}
+
+impl BrightnessNotifications {
+    pub fn register(hwnd: HWND) -> Option<Self> {
+        unsafe {
+            let handle = RegisterPowerSettingNotification(
+                HANDLE(hwnd.0),
+                &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+            .ok()?;
+            Some(Self {
+                _registration: Owned::new(handle),
+                previous: None,
+            })
+        }
+    }
+
+    pub fn update(&mut self, level: u8) -> Option<ShellEvent> {
+        // Windows sends the current value on registration, including after display changes.
+        let previous = self.previous.replace(level);
+        (previous != Some(level)).then_some(ShellEvent::BrightnessUpdated {
+            percent: f32::from(level) / 100.0,
+            show_osd: previous.is_some(),
+        })
+    }
+}
+
+/// Read the variable-length payload while Windows still owns the message.
+///
+/// # Safety
+/// `setting` must be null or a live PBT_POWERSETTINGCHANGE payload.
+pub unsafe fn brightness_level(setting: *const POWERBROADCAST_SETTING) -> Option<u8> {
+    if setting.is_null() {
+        return None;
+    }
+    unsafe {
+        if (*setting).PowerSetting != GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS
+            || (*setting).DataLength != size_of::<u32>() as u32
+        {
+            return None;
+        }
+        let value = (&raw const (*setting).Data).cast::<u32>().read_unaligned();
+        (value <= 100).then_some(value as u8)
+    }
+}
+
+#[cfg(test)]
+mod brightness_tests {
+    use super::*;
+    use windows::core::GUID;
+
+    #[test]
+    fn brightness_only_pops_up_for_changes() {
+        let mut listener = BrightnessNotifications {
+            _registration: Owned::default(),
+            previous: None,
+        };
+        let mut update = |level| match listener.update(level) {
+            Some(ShellEvent::BrightnessUpdated { percent, show_osd }) => Some((percent, show_osd)),
+            None => None,
+            _ => unreachable!(),
+        };
+        assert_eq!(update(80), Some((0.8, false)));
+        assert_eq!(update(80), None);
+        assert_eq!(update(0), Some((0.0, true)));
+        assert_eq!(update(0), None);
+        assert_eq!(update(100), Some((1.0, true)));
+    }
+
+    #[test]
+    fn brightness_requires_a_valid_windows_percentage() {
+        // POWERBROADCAST_SETTING with its trailing Data array sized for a DWORD.
+        #[repr(C)]
+        struct Message {
+            guid: GUID,
+            length: u32,
+            value: u32,
+        }
+        let read = |guid, length, value| {
+            let msg = Message { guid, length, value };
+            unsafe { brightness_level((&raw const msg).cast()) }
+        };
+        let guid = GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
+        assert_eq!(read(guid, 4, 75), Some(75));
+        assert_eq!(read(guid, 4, 256), None);
+        assert_eq!(read(guid, 1, 75), None);
+        assert_eq!(read(GUID::default(), 4, 75), None);
+        assert_eq!(unsafe { brightness_level(std::ptr::null()) }, None);
+    }
+}
 
 pub fn adjust_monitor_brightness(hmon: isize, delta_pct: i32) -> Option<f32> {
     unsafe {
