@@ -2,8 +2,11 @@
 //! Zero polling: subscribes to CurrentSessionChanged, MediaPropertiesChanged, and
 //! PlaybackInfoChanged and TimelinePropertiesChanged.
 
+mod worker;
+
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+pub use worker::{MediaController, run_worker, spawn_media_service};
+use worker::Update;
 
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -19,8 +22,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
-use crate::event_bus::EventSender;
-use caelestia_core::state::{MediaState, MediaTimeline, SharedBitmap, ShellEvent};
+use caelestia_core::state::{MediaState, MediaTimeline, SharedBitmap};
 
 pub enum MediaCommand {
     Refresh,
@@ -31,31 +33,7 @@ pub enum MediaCommand {
     Prev,
 }
 
-#[derive(Clone)]
-pub struct MediaController {
-    tx: Sender<MediaCommand>,
-}
-
-impl MediaController {
-    pub fn play_pause(&self) {
-        let _ = self.tx.send(MediaCommand::PlayPause);
-    }
-    pub fn next(&self) {
-        let _ = self.tx.send(MediaCommand::Next);
-    }
-    pub fn prev(&self) {
-        let _ = self.tx.send(MediaCommand::Prev);
-    }
-}
-
-pub fn spawn_media_service(sender: EventSender) -> MediaController {
-    let (tx, rx) = mpsc::channel();
-    let tx_clone = tx.clone();
-    thread::Builder::new().name("winrt-smtc".into()).spawn(move || smtc_thread(sender, tx_clone, rx)).ok();
-    MediaController { tx }
-}
-
-fn smtc_thread(sender: EventSender, tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
+fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -109,10 +87,19 @@ fn smtc_thread(sender: EventSender, tx: Sender<MediaCommand>, rx: Receiver<Media
     let mut current_session = attach(&manager, &tx);
     let _ = tx.send(MediaCommand::Refresh);
 
+    let mut rate = 0.;
     let mut last_art_key = String::new();
     let mut cached_art: Option<SharedBitmap> = None;
 
-    while let Ok(cmd) = rx.recv() {
+    loop {
+        let cmd = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(cmd) => cmd,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                worker::publish(Update::Alive);
+                continue;
+            }
+            Err(_) => return,
+        };
         match cmd {
             MediaCommand::RebindSession => {
                 if let Some((previous, [media, playback, timeline])) = current_session.take() {
@@ -126,6 +113,7 @@ fn smtc_thread(sender: EventSender, tx: Sender<MediaCommand>, rx: Receiver<Media
                         let _ = previous.RemoveTimelinePropertiesChanged(id);
                     }
                 }
+                rate = 0.;
                 current_session = attach(&manager, &tx);
                 let _ = tx.send(MediaCommand::Refresh);
             }
@@ -151,16 +139,21 @@ fn smtc_thread(sender: EventSender, tx: Sender<MediaCommand>, rx: Receiver<Media
                 }
             }
             MediaCommand::Timeline => {
-                sender.send(ShellEvent::TimelineUpdated(current_session.as_ref().and_then(|(s, _)| read_timeline(s))));
+                worker::publish(Update::Timeline(current_session.as_ref().and_then(|(s, _)| read_timeline(s, rate))));
             }
             MediaCommand::Refresh => {
                 let state = if let Some((ref s, _)) = current_session {
                     let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-                    let playing = s
-                        .GetPlaybackInfo()
-                        .and_then(|pi| pi.PlaybackStatus())
+                    let playback = s.GetPlaybackInfo();
+                    let playing = playback.as_ref().ok()
+                        .and_then(|pi| pi.PlaybackStatus().ok())
                         .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                         .unwrap_or(false);
+                    rate = if playing {
+                        playback.and_then(|pi| pi.PlaybackRate()).and_then(|v| v.Value()).unwrap_or(1.)
+                    } else {
+                        0.
+                    };
                     if let Ok(prop_op) = s.TryGetMediaPropertiesAsync() {
                         if let Ok(props) = prop_op.get() {
                             let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
@@ -178,7 +171,7 @@ fn smtc_thread(sender: EventSender, tx: Sender<MediaCommand>, rx: Receiver<Media
                                 artist,
                                 album,
                                 app_id,
-                                timeline: read_timeline(s),
+                                timeline: read_timeline(s, rate),
                                 art_bgra: cached_art.clone(),
                             }
                         } else {
@@ -192,25 +185,19 @@ fn smtc_thread(sender: EventSender, tx: Sender<MediaCommand>, rx: Receiver<Media
                     cached_art = None;
                     MediaState::default()
                 };
-                sender.send(ShellEvent::MediaUpdated(state));
+                worker::publish(Update::Media(state));
             }
         }
     }
 }
 
-fn read_timeline(session: &GlobalSystemMediaTransportControlsSession) -> Option<MediaTimeline> {
+fn read_timeline(session: &GlobalSystemMediaTransportControlsSession, rate: f64) -> Option<MediaTimeline> {
     let timeline = session.GetTimelineProperties().ok()?;
     let start = timeline.StartTime().ok()?.Duration;
     let ticks = timeline.EndTime().ok()?.Duration.checked_sub(start)?;
     if ticks <= 0 {
         return None;
     }
-    let info = session.GetPlaybackInfo().ok()?;
-    let rate = if info.PlaybackStatus().ok()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing {
-        info.PlaybackRate().and_then(|v| v.Value()).unwrap_or(1.)
-    } else {
-        0.
-    };
     let pos = timeline.Position().ok()?.Duration.saturating_sub(start);
     let age = timeline
         .LastUpdatedTime()

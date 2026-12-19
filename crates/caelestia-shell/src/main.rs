@@ -2783,6 +2783,10 @@ fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
 // ============================================================================
 
 fn main() -> Result<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--media-worker")) {
+        services::media::run_worker();
+        return Ok(());
+    }
     install_safety_hooks();
 
     let args: Vec<String> = env::args().collect();

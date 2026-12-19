@@ -18,7 +18,7 @@ pub struct AudioState {
     pub device_name: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct MediaState {
     pub active: bool,
     pub playing: bool,
@@ -28,14 +28,16 @@ pub struct MediaState {
     pub app_id: String,
     pub timeline: Option<MediaTimeline>,
     /// Downscaled BGRA8 album art thumbnail.
+    #[serde(skip)]
     pub art_bgra: Option<SharedBitmap>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MediaTimeline {
     pub position: f64,
     pub duration: f64,
     pub rate: f64,
+    #[serde(skip, default = "std::time::Instant::now")]
     pub sampled_at: std::time::Instant,
 }
 
