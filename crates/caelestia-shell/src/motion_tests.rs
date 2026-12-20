@@ -74,7 +74,7 @@ fn visible_motion() -> Result<()> {
             },
         );
         hosts.push(MonitorHost::create(
-            i, desc, hinst, &gfx, &config, &palette,
+            i, desc, hinst, &gfx, &config, &palette, false,
         )?);
     }
     let index = std::env::var("CAELESTIA_MOTION_MONITOR")

@@ -180,7 +180,8 @@ fn parse_window(w: &serde_json::Value) -> GlazeWindow {
         process_name: w["processName"].as_str().unwrap_or("").to_string(),
         class_name: w["className"].as_str().unwrap_or("").to_string(),
         has_focus: w["hasFocus"].as_bool().unwrap_or(false),
-        is_fullscreen: state_type == "fullscreen",
+        // MotionWM includes hidden windows. GlazeWM can omit isVisible.
+        is_fullscreen: state_type == "fullscreen" && w["isVisible"].as_bool() != Some(false),
     }
 }
 
@@ -213,6 +214,30 @@ pub fn app_category_icon(process_name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_fullscreen_window_does_not_hide_the_active_workspace() {
+        let mut state = GlazeState::default();
+        for (visibility, expected) in [(Some(false), false), (Some(true), true), (None, true)] {
+            let mut window = serde_json::json!({"type":"window", "state":{"type":"fullscreen"}});
+            if let Some(visible) = visibility {
+                window["isVisible"] = visible.into();
+            }
+            let response = serde_json::json!({"data":{"monitors":[{
+                "deviceName":"primary", "children":[
+                    {"type":"workspace", "name":"1", "isDisplayed":false},
+                    {"type":"workspace", "name":"2", "isDisplayed":true, "children":[
+                        {"type":"window", "state":{"type":"tiling"}, "hasFocus":true},
+                        window
+                    ]}
+                ]
+            }]}});
+            assert!(state.apply_monitors_query(&response.to_string()));
+            let monitor = &state.monitors["primary"];
+            assert_eq!(monitor.active_workspace_idx, 1);
+            assert_eq!(monitor.has_fullscreen, expected);
+        }
+    }
 
     #[test]
     fn parses_real_glazewm_3_10_monitors_payload() {
