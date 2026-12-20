@@ -454,6 +454,7 @@ const STARTING: u8 = 1;
 const ACTIVE: u8 = 2;
 const CANCELLED: u8 = 3;
 static PROXY_STATE: AtomicU8 = AtomicU8::new(IDLE);
+static PENDING_TRAY_SENDER: Mutex<Option<EventSender>> = Mutex::new(None);
 
 struct ProxySlot<'a>(&'a AtomicU8);
 
@@ -471,6 +472,10 @@ impl<'a> ProxySlot<'a> {
 impl Drop for ProxySlot<'_> {
     fn drop(&mut self) {
         self.0.store(IDLE, Ordering::Release);
+        let pending = PENDING_TRAY_SENDER.lock().ok().and_then(|mut sender| sender.take());
+        if let Some(sender) = pending {
+            spawn_tray_service(sender);
+        }
     }
 }
 
@@ -482,7 +487,12 @@ fn cancel_start(state: &AtomicU8) -> u8 {
 }
 
 pub fn spawn_tray_service(sender: EventSender) {
-    let Some(slot) = ProxySlot::acquire(&PROXY_STATE) else { return };
+    let Some(slot) = ProxySlot::acquire(&PROXY_STATE) else {
+        if let Ok(mut pending) = PENDING_TRAY_SENDER.lock() {
+            *pending = Some(sender);
+        }
+        return;
+    };
     let _ = TRAY_SENDER.set(sender);
     thread::Builder::new()
         .name("tray-proxy".into())

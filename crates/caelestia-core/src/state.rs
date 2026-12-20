@@ -32,13 +32,56 @@ pub struct MediaState {
     pub art_bgra: Option<SharedBitmap>,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub struct MediaTimeline {
     pub position: f64,
     pub duration: f64,
     pub rate: f64,
-    #[serde(skip, default = "std::time::Instant::now")]
     pub sampled_at: std::time::Instant,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MediaTimelineWire {
+    position: f64,
+    duration: f64,
+    rate: f64,
+    #[serde(default)]
+    sampled_age_secs: f64,
+}
+
+impl serde::Serialize for MediaTimeline {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serde::Serialize::serialize(
+            &MediaTimelineWire {
+            position: self.position,
+            duration: self.duration,
+            rate: self.rate,
+            sampled_age_secs: self.sampled_at.elapsed().as_secs_f64(),
+            },
+            serializer,
+        )
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MediaTimeline {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire: MediaTimelineWire = serde::Deserialize::deserialize(deserializer)?;
+        let sampled_at = std::time::Instant::now();
+        let position = (wire.position + wire.rate * wire.sampled_age_secs.max(0.0))
+            .clamp(0.0, wire.duration);
+        Ok(Self {
+            position,
+            duration: wire.duration,
+            rate: wire.rate,
+            sampled_at,
+        })
+    }
 }
 
 impl MediaTimeline {
@@ -205,4 +248,26 @@ pub enum ShellEvent {
     HotkeyTriggered(String),
     ClockTick,
     ExplorerRestarted,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MediaTimeline;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn timeline_wire_age_is_advanced_at_receipt() {
+        let timeline = MediaTimeline {
+            position: 1.0,
+            duration: 20.0,
+            rate: 1.0,
+            sampled_at: Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .unwrap(),
+        };
+        let encoded = serde_json::to_vec(&timeline).unwrap();
+        let decoded: MediaTimeline = serde_json::from_slice(&encoded).unwrap();
+        assert!(decoded.position >= 2.0);
+        assert!(decoded.sampled_at.elapsed() < Duration::from_secs(1));
+    }
 }

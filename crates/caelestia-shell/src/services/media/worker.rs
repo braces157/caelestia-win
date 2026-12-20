@@ -213,7 +213,7 @@ mod tests {
             panic!()
         };
         assert_eq!(first.title, "a\nb 🎵");
-        assert_eq!(first.timeline.unwrap().position, 2.);
+        assert!((first.timeline.unwrap().position - 2.).abs() < 0.1);
         assert!(matches!(
             read_update(&mut input, &mut cache),
             Ok(Update::Alive)
