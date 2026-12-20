@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -447,14 +447,53 @@ unsafe extern "system" fn tray_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-pub fn spawn_tray_service(sender: EventSender) {
-    if PROXY_HWND.load(Ordering::Acquire) != 0 {
-        return;
+// Never wait on window creation from the UI thread. A rebuild may cancel a
+// starting proxy, but its slot stays reserved until its HWND is destroyed.
+const IDLE: u8 = 0;
+const STARTING: u8 = 1;
+const ACTIVE: u8 = 2;
+const CANCELLED: u8 = 3;
+static PROXY_STATE: AtomicU8 = AtomicU8::new(IDLE);
+static PENDING_TRAY_SENDER: Mutex<Option<EventSender>> = Mutex::new(None);
+
+struct ProxySlot<'a>(&'a AtomicU8);
+
+impl<'a> ProxySlot<'a> {
+    fn acquire(state: &'a AtomicU8) -> Option<Self> {
+        state.compare_exchange(IDLE, STARTING, Ordering::AcqRel, Ordering::Acquire)
+            .ok().map(|_| Self(state))
     }
+
+    fn activate(&self) -> bool {
+        self.0.compare_exchange(STARTING, ACTIVE, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+impl Drop for ProxySlot<'_> {
+    fn drop(&mut self) {
+        self.0.store(IDLE, Ordering::Release);
+        let pending = PENDING_TRAY_SENDER.lock().ok().and_then(|mut sender| sender.take());
+        if let Some(sender) = pending {
+            spawn_tray_service(sender);
+        }
+    }
+}
+
+fn cancel_start(state: &AtomicU8) -> u8 {
+    match state.compare_exchange(STARTING, CANCELLED, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => CANCELLED,
+        Err(current) => current,
+    }
+}
+
+pub fn spawn_tray_service(sender: EventSender) {
+    let Some(slot) = ProxySlot::acquire(&PROXY_STATE) else {
+        if let Ok(mut pending) = PENDING_TRAY_SENDER.lock() {
+            *pending = Some(sender);
+        }
+        return;
+    };
     let _ = TRAY_SENDER.set(sender);
-    // A display broadcast can trigger another rebuild immediately. Publish the
-    // proxy before returning so stop_tray_service cannot miss a starting worker.
-    let (ready, started) = std::sync::mpsc::channel();
     thread::Builder::new()
         .name("tray-proxy".into())
         .spawn(move || {
@@ -499,7 +538,11 @@ pub fn spawn_tray_service(sender: EventSender) {
                 return;
             };
             PROXY_HWND.store(proxy.0 as isize, Ordering::Release);
-            let _ = ready.send(());
+            if !slot.activate() {
+                unsafe { let _ = DestroyWindow(proxy); }
+                PROXY_HWND.store(0, Ordering::Release);
+                return;
+            }
             unsafe {
                 let _ = SetWindowPos(
                     proxy,
@@ -532,16 +575,16 @@ pub fn spawn_tray_service(sender: EventSender) {
             PROXY_HWND.store(0, Ordering::Release);
         })
         .ok();
-    // An early return or a spawn failure disconnects the channel.
-    let _ = started.recv();
 }
 
 /// Keep the handle published until the window is gone, even on timeout.
 pub fn stop_tray_service() -> bool {
-    let raw = PROXY_HWND.load(Ordering::Acquire);
-    if raw == 0 {
-        return true;
+    match cancel_start(&PROXY_STATE) {
+        IDLE => return true,
+        ACTIVE => (),
+        _ => return false,
     }
+    let raw = PROXY_HWND.load(Ordering::Acquire);
     let hwnd = HWND(raw as *mut _);
     unsafe {
         if IsWindow(Some(hwnd)).as_bool() {
@@ -554,12 +597,12 @@ pub fn stop_tray_service() -> bool {
         }
     }
     for _ in 0..30 {
-        if PROXY_HWND.load(Ordering::Acquire) == 0 {
+        if PROXY_STATE.load(Ordering::Acquire) == IDLE {
             return true;
         }
         thread::sleep(Duration::from_millis(5));
     }
-    PROXY_HWND.load(Ordering::Acquire) == 0
+    PROXY_STATE.load(Ordering::Acquire) == IDLE
 }
 
 pub fn dispatch_tray_click(icon: &TrayIconInfo, screen_pt: POINT, right_click: bool, double_click: bool) {
@@ -621,4 +664,20 @@ pub fn dispatch_tray_click(icon: &TrayIconInfo, screen_pt: POINT, right_click: b
             let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(icon.uid as usize), LPARAM(WM_LBUTTONUP as isize));
         }
     }
+}
+
+#[test]
+fn late_tray_start_cannot_overlap_replacement() {
+    let state = AtomicU8::new(IDLE);
+    let first = ProxySlot::acquire(&state).unwrap();
+    assert_eq!(cancel_start(&state), CANCELLED);
+    assert!(!first.activate());
+    assert!(ProxySlot::acquire(&state).is_none());
+    drop(first);
+    let second = ProxySlot::acquire(&state).unwrap();
+    assert!(second.activate());
+    assert_eq!(cancel_start(&state), ACTIVE);
+    assert!(ProxySlot::acquire(&state).is_none());
+    drop(second);
+    assert_eq!(cancel_start(&state), IDLE);
 }

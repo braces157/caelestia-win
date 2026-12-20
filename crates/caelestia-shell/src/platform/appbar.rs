@@ -8,7 +8,7 @@
 //! area on exit.
 
 use std::mem::{size_of, zeroed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -21,21 +21,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_APP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-use crate::event_bus::EventSender;
 use crate::platform::monitors::MonitorDesc;
-use caelestia_core::state::ShellEvent;
 
 pub const WM_APPBAR_CALLBACK: u32 = WM_APP + 201;
 
-static ACTIVE_APPBARS: OnceLock<Mutex<Vec<(isize, String, RECT, bool)>>> = OnceLock::new();
-static APPBAR_SENDER: OnceLock<EventSender> = OnceLock::new();
+static ACTIVE_APPBARS: Mutex<Vec<(isize, bool)>> = Mutex::new(Vec::new());
 
-fn registry() -> &'static Mutex<Vec<(isize, String, RECT, bool)>> {
-    ACTIVE_APPBARS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-pub fn init_appbar_class(hinst: HINSTANCE, sender: EventSender) {
-    let _ = APPBAR_SENDER.set(sender);
+pub fn init_appbar_class(hinst: HINSTANCE) {
     let wc = WNDCLASSW {
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(appbar_wnd_proc),
@@ -61,44 +53,10 @@ unsafe extern "system" fn appbar_wnd_proc(
         return LRESULT(0);
     }
     if msg == WM_APPBAR_CALLBACK && wparam.0 as u32 == ABN_FULLSCREENAPP {
-        let mut is_fs = lparam.0 != 0;
-        let entry = registry()
-            .lock()
-            .ok()
-            .and_then(|g| g.iter().find(|(h, _, _, _)| *h == hwnd.0 as isize).cloned());
-        if let Some((_, dev, mon_rc, watch_fs)) = entry {
-            if !watch_fs {
-                return LRESULT(0);
-            }
-            if is_fs {
-                // Only treat as fullscreen if the actual foreground window belongs to ANOTHER
-                // process, is not the desktop shell, and truly covers this monitor's full rect!
-                let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-                let mut fg_pid = 0u32;
-                let mut fg_rc = RECT::default();
-                let mut cls = [0u16; 64];
-                unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-                    let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(fg, &mut fg_rc);
-                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(fg, &mut cls);
-                }
-                let cls_end = cls.iter().position(|&c| c == 0).unwrap_or(cls.len());
-                let cls_name = String::from_utf16_lossy(&cls[..cls_end]);
-                let is_desktop = cls_name == "Progman" || cls_name == "WorkerW" || cls_name == "Shell_TrayWnd";
-                let covers_mon = fg_rc.left <= mon_rc.left
-                    && fg_rc.top <= mon_rc.top
-                    && fg_rc.right >= mon_rc.right
-                    && fg_rc.bottom >= mon_rc.bottom;
-                if fg.is_invalid() || fg_pid == std::process::id() || is_desktop || !covers_mon {
-                    is_fs = false;
-                }
-            }
-            if let Some(tx) = APPBAR_SENDER.get() {
-                tx.send(ShellEvent::FullscreenChanged {
-                    monitor_device: dev,
-                    is_fullscreen: is_fs,
-                });
-            }
+        if ACTIVE_APPBARS.lock().is_ok_and(|bars| {
+            bars.iter().any(|&(raw, watch_fs)| raw == hwnd.0 as isize && watch_fs)
+        }) {
+            crate::push_ui(crate::UiMsg::FullscreenProbe);
         }
         return LRESULT(0);
     }
@@ -148,8 +106,8 @@ impl EdgeAppBar {
             return Err(Error::new(E_FAIL, "Explorer rejected ABM_NEW"));
         }
 
-        if let Ok(mut g) = registry().lock() {
-            g.push((hwnd.0 as isize, mon.device_name.clone(), mon.rect, watch_fs));
+        if let Ok(mut g) = ACTIVE_APPBARS.lock() {
+            g.push((hwnd.0 as isize, watch_fs));
         }
 
         let bar = Self { hwnd, edge, thickness };
@@ -212,8 +170,8 @@ impl EdgeAppBar {
 impl Drop for EdgeAppBar {
     fn drop(&mut self) {
         remove_appbar_hwnd(self.hwnd);
-        if let Ok(mut g) = registry().lock() {
-            g.retain(|(h, _, _, _)| *h != self.hwnd.0 as isize);
+        if let Ok(mut g) = ACTIVE_APPBARS.lock() {
+            g.retain(|(h, _)| *h != self.hwnd.0 as isize);
         }
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -275,16 +233,6 @@ fn remove_appbar_hwnd(hwnd: HWND) {
     abd.hWnd = hwnd;
     unsafe {
         SHAppBarMessage(ABM_REMOVE, &mut abd);
-    }
-}
-
-/// Called from panic hook and Ctrl+C handler to guarantee zero orphaned work-area strips.
-pub fn emergency_remove_all_appbars() {
-    crate::services::tray::stop_tray_service();
-    if let Ok(mut g) = registry().lock() {
-        for (raw, _, _, _) in g.drain(..) {
-            remove_appbar_hwnd(HWND(raw as *mut _));
-        }
     }
 }
 

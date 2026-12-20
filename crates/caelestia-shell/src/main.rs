@@ -41,13 +41,14 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetWindowLongPtrW, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
+    GetWindowLongPtrW, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
     SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
     PBT_POWERSETTINGCHANGE, QS_ALLINPUT, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_ENDSESSION, WM_QUERYENDSESSION,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
@@ -65,8 +66,11 @@ use caelestia_core::state::{
 
 use crate::event_bus::EventBus;
 use crate::platform::appbar::{init_appbar_class, FrameAppBars};
+use crate::platform::fullscreen::{detect_fullscreen_monitors, FullscreenWatcher};
 use crate::platform::hotkeys;
-use crate::platform::instance::{install_safety_hooks, SingleInstanceGuard, SHUTDOWN_REQUESTED};
+use crate::platform::instance::{
+    install_safety_hooks, set_shutdown_wake_handle, SingleInstanceGuard, SHUTDOWN_REQUESTED,
+};
 use crate::platform::monitors::{enumerate_monitors, MonitorDesc};
 use crate::render::compositor::{is_device_lost_err, GraphicsEngine, MonitorVisualTree};
 use crate::render::dashboard::Dashboard;
@@ -105,6 +109,7 @@ enum UiMsg {
     PanelMouseLeave { mon_idx: usize },
     PanelClick { mon_idx: usize, x: f32, y: f32, right: bool, double_click: bool },
     DisplayChanged,
+    FullscreenProbe,
     WorkAreaChanged,
     WallpaperChanged,
     BrightnessChanged { hwnd: HWND, level: u8 },
@@ -112,12 +117,39 @@ enum UiMsg {
     Hotkey(i32),
 }
 
-thread_local! {
-    static UI_QUEUE: RefCell<Vec<UiMsg>> = const { RefCell::new(Vec::new()) };
+impl UiMsg {
+    fn is_host_input(&self) -> bool {
+        matches!(
+            self,
+            Self::BarMouseMove { .. }
+                | Self::BarMouseLeave { .. }
+                | Self::BarClick { .. }
+                | Self::BarWheel { .. }
+                | Self::PanelWheel { .. }
+                | Self::TopTriggerEnter { .. }
+                | Self::PanelMouseMove { .. }
+                | Self::PanelMouseLeave { .. }
+                | Self::PanelClick { .. }
+                | Self::BrightnessChanged { .. }
+        )
+    }
 }
 
+struct QueuedUiMsg {
+    generation: u64,
+    msg: UiMsg,
+}
+
+thread_local! {
+    static UI_QUEUE: RefCell<Vec<QueuedUiMsg>> = const { RefCell::new(Vec::new()) };
+}
+
+static UI_TOPOLOGY_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn push_ui(msg: UiMsg) {
-    UI_QUEUE.with(|q| q.borrow_mut().push(msg));
+    let generation = UI_TOPOLOGY_GENERATION.load(Ordering::Acquire);
+    UI_QUEUE.with(|q| q.borrow_mut().push(QueuedUiMsg { generation, msg }));
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +191,17 @@ unsafe extern "system" fn shell_wnd_proc(
     let (mon_idx, role) = decode_userdata(ud);
 
     match msg {
+        WM_QUERYENDSESSION => {
+            // Accept shutdown and let the UI loop tear down all windows and
+            // AppBars on their owning thread before Windows ends the session.
+            return LRESULT(1);
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+            }
+            return LRESULT(0);
+        }
         WM_NCHITTEST => {
             if role == 0 {
                 return LRESULT(HTTRANSPARENT as isize);
@@ -273,6 +316,18 @@ enum ActivePanelSlot {
     Popout,
 }
 
+#[derive(Clone, Copy, Default)]
+struct FullscreenSources {
+    shell: bool,
+    glaze: bool,
+}
+
+impl FullscreenSources {
+    fn active(self, hide_on_fullscreen: bool) -> bool {
+        hide_on_fullscreen && (self.shell || self.glaze)
+    }
+}
+
 struct MonitorHost {
     desc: MonitorDesc,
     visual_hwnd: HWND,
@@ -329,7 +384,9 @@ struct MonitorHost {
     panel_rect: Option<RectF>,
     panel_target_size: Option<(f32, f32)>,
     panel_input_target: Option<RectF>,
+    fullscreen_sources: FullscreenSources,
     is_fullscreen: bool,
+    visibility_dirty: bool,
     bar_dirty: bool,
     panel_dirty: bool,
     clip_dirty: bool,
@@ -343,7 +400,19 @@ impl MonitorHost {
         gfx: &GraphicsEngine,
         cfg: &ShellConfig,
         palette: &M3DarkPalette,
+        initial_fullscreen: bool,
     ) -> Result<Self> {
+        // A failed device recovery must not leave orphaned topmost windows on each retry.
+        struct PendingWindows(Vec<HWND>);
+        impl Drop for PendingWindows {
+            fn drop(&mut self) {
+                for hwnd in self.0.drain(..).rev() {
+                    unsafe { let _ = DestroyWindow(hwnd); }
+                }
+            }
+        }
+        let mut pending = PendingWindows(Vec::with_capacity(4));
+        let style = if initial_fullscreen { WS_POPUP } else { WS_POPUP | WS_VISIBLE };
         let s = desc.scale();
         let (bar_w_dp, border_t_dp, _compact, _) = cfg.resolved_monitor(&desc.device_name, desc.is_portrait());
         let bar_w_px = (bar_w_dp * s).round();
@@ -363,7 +432,7 @@ impl MonitorHost {
                     | WS_EX_TRANSPARENT,
                 w!("CaelestiaShellWnd"),
                 w!("CaelestiaVisual"),
-                WS_POPUP | WS_VISIBLE,
+                style,
                 desc.rect.left,
                 desc.rect.top,
                 w,
@@ -374,6 +443,7 @@ impl MonitorHost {
                 None,
             )?;
             SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::Visual));
+            pending.0.push(hw);
             hw
         };
 
@@ -388,7 +458,7 @@ impl MonitorHost {
                 input_ex,
                 w!("CaelestiaShellWnd"),
                 w!("CaelestiaBarInput"),
-                WS_POPUP | WS_VISIBLE,
+                style,
                 desc.rect.left,
                 desc.rect.top,
                 bar_w_px as i32,
@@ -400,6 +470,7 @@ impl MonitorHost {
             )?;
             let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
             SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::BarInput));
+            pending.0.push(hw);
             hw
         };
 
@@ -410,7 +481,7 @@ impl MonitorHost {
                 input_ex,
                 w!("CaelestiaShellWnd"),
                 w!("CaelestiaTopTrigger"),
-                WS_POPUP | WS_VISIBLE,
+                style,
                 trig_x,
                 desc.rect.top,
                 trig_w.max(60),
@@ -422,6 +493,7 @@ impl MonitorHost {
             )?;
             let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
             SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::TopTrigger));
+            pending.0.push(hw);
             hw
         };
 
@@ -442,6 +514,7 @@ impl MonitorHost {
             )?;
             let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
             SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::PanelInput));
+            pending.0.push(hw);
             hw
         };
 
@@ -470,6 +543,10 @@ impl MonitorHost {
             tint,
             &spec,
         )?;
+        if initial_fullscreen {
+            tree.set_visible(false)?;
+        }
+        pending.0.clear();
 
         Ok(Self {
             desc,
@@ -528,7 +605,9 @@ impl MonitorHost {
             panel_rect: None,
             panel_target_size: None,
             panel_input_target: None,
-            is_fullscreen: false,
+            fullscreen_sources: FullscreenSources { shell: initial_fullscreen, glaze: false },
+            is_fullscreen: initial_fullscreen,
+            visibility_dirty: initial_fullscreen,
             bar_dirty: true,
             panel_dirty: false,
             clip_dirty: true,
@@ -546,6 +625,9 @@ impl MonitorHost {
     }
 
     fn is_animating(&self, media_playing: bool) -> bool {
+        if self.is_fullscreen {
+            return false;
+        }
         self.bar_feedback.iter().any(|a| a.active)
             || self.hover_fade.active
             || self.playback.active()
@@ -560,7 +642,7 @@ impl MonitorHost {
             || self.cpu_anim.active
             || self.ram_anim.active
             || self.disk_anim.active
-            || (self.dash_open && !self.is_fullscreen && self.dashboard.tab() <= 1 && media_playing)
+            || (self.dash_open && self.dashboard.tab() <= 1 && media_playing)
     }
 
     fn hover_bar(&mut self, index: Option<usize>) {
@@ -753,20 +835,50 @@ impl MonitorHost {
         }
     }
 
-    fn set_fullscreen(&mut self, fs: bool) {
+    fn apply_fullscreen(&mut self, hide_on_fullscreen: bool) -> bool {
+        let fs = self.fullscreen_sources.active(hide_on_fullscreen);
         if self.is_fullscreen == fs {
-            return;
+            return false;
         }
         self.is_fullscreen = fs;
+        self.visibility_dirty = true;
+        self.clip_dirty = true;
+        if fs {
+            self.dash_open = false;
+            self.dash_anim.snap(0.0);
+            self.popout_anim.snap(0.0);
+            self.popout_kind = PopoutKind::None;
+            self.right_anim.snap(0.0);
+            self.right_mode = RightPanelMode::None;
+            self.active_toast = None;
+            self.hover_close_at = None;
+            self.osd_close_at = None;
+            self.toast_close_at = None;
+            self.dash_grace_until = None;
+            self.pointer_in_bar = false;
+            self.pointer_in_panel = false;
+            self.hovered_bar_idx = None;
+            self.hovered_panel_idx = None;
+            self.hovered_tray_idx = None;
+            self.hover_fade.snap(0.0);
+            self.bar_feedback.clear();
+            self.panel_hits.clear();
+            self.panel_rect = None;
+            self.panel_input_target = None;
+        } else {
+            self.bar_dirty = true;
+        }
         let _ = self.tree.set_visible(!fs);
         unsafe {
             let cmd = if fs { SW_HIDE } else { SW_SHOWNA };
+            let _ = ShowWindow(self.visual_hwnd, cmd);
             let _ = ShowWindow(self.bar_input_hwnd, cmd);
             let _ = ShowWindow(self.top_trigger_hwnd, cmd);
             if fs {
                 let _ = ShowWindow(self.panel_input_hwnd, SW_HIDE);
             }
         }
+        true
     }
 
     fn destroy(self) {
@@ -787,6 +899,44 @@ impl MonitorHost {
 // ============================================================================
 
 const APPBAR_SETTLE: Duration = Duration::from_secs(1);
+const FULLSCREEN_SETTLE: Duration = Duration::from_millis(200);
+
+#[derive(Clone, PartialEq)]
+struct MonitorTopologyKey {
+    device_name: String,
+    rect: RECT,
+    dpi: u32,
+    primary: bool,
+}
+
+impl From<&MonitorDesc> for MonitorTopologyKey {
+    fn from(m: &MonitorDesc) -> Self {
+        Self { device_name: m.device_name.clone(), rect: m.rect, dpi: m.dpi, primary: m.primary }
+    }
+}
+
+fn topology_changed(current: &[MonitorTopologyKey], next: &[MonitorTopologyKey]) -> bool {
+    current.len() != next.len() || current.iter().any(|key| !next.contains(key))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MonitorWork {
+    Wait,
+    Rebuild,
+    CheckAppbars,
+}
+
+fn monitor_work(fullscreen: bool, changed: bool, check_appbars: bool) -> MonitorWork {
+    if fullscreen {
+        MonitorWork::Wait
+    } else if changed {
+        MonitorWork::Rebuild
+    } else if check_appbars {
+        MonitorWork::CheckAppbars
+    } else {
+        MonitorWork::Wait
+    }
+}
 
 struct ShellApp {
     hinst: HINSTANCE,
@@ -818,6 +968,11 @@ struct ShellApp {
     notif_ctl: NotificationController,
     // Per-monitor hosts
     hosts: Vec<MonitorHost>,
+    _fullscreen_watcher: FullscreenWatcher,
+    pending_monitor_rebuild: bool,
+    pending_appbar_check: bool,
+    fullscreen_recheck_at: Option<Instant>,
+    device_recovery_retry_at: Option<Instant>,
     register_appbars: bool,
     appbar_check: Option<Instant>,
     appbar_retry_delay: Duration,
@@ -829,7 +984,7 @@ impl ShellApp {
     fn new(hinst: HINSTANCE, register_appbars: bool) -> Result<Self> {
         let bus = EventBus::new(256)?;
         let sender = bus.sender();
-        init_appbar_class(hinst, sender.clone());
+        init_appbar_class(hinst);
 
         let config = load_or_create_config();
         // Start immediately with exact video dark obsidian-violet palette (or sakura/pinned seed)
@@ -914,6 +1069,11 @@ impl ShellApp {
             media_ctl,
             notif_ctl,
             hosts: Vec::new(),
+            _fullscreen_watcher: FullscreenWatcher::new(),
+            pending_monitor_rebuild: false,
+            pending_appbar_check: false,
+            fullscreen_recheck_at: None,
+            device_recovery_retry_at: None,
             register_appbars,
             appbar_check: None,
             appbar_retry_delay: APPBAR_SETTLE,
@@ -923,20 +1083,93 @@ impl ShellApp {
         Ok(app)
     }
 
-    fn rebuild_monitors(&mut self) -> Result<()> {
+    fn enabled_monitors(&self) -> Vec<MonitorDesc> {
+        enumerate_monitors().into_iter().filter(|m| {
+            self.config.monitors.get(&m.device_name).is_none_or(|cfg| cfg.enabled)
+        }).collect()
+    }
+
+    fn any_fullscreen(&self) -> bool {
+        // Even with hiding disabled, work-area changes can disrupt an exclusive game.
+        self.hosts.iter().any(|h| h.fullscreen_sources.shell || h.fullscreen_sources.glaze)
+    }
+
+    fn probe_fullscreen(&mut self, monitors: &[MonitorDesc], display_changed: bool) -> bool {
+        let detected = detect_fullscreen_monitors(monitors);
+        for h in &mut self.hosts {
+            let current = monitors.iter().zip(&detected)
+                .find(|(m, _)| m.device_name == h.desc.device_name);
+            // A mode switch can temporarily invalidate the foreground window and HMONITOR.
+            // Keep an existing hide until the settle probe can confirm the exit.
+            h.fullscreen_sources.shell = current.is_some_and(|(_, fs)| *fs)
+                || (display_changed && h.fullscreen_sources.shell);
+            if let Some((m, _)) = current {
+                h.desc.hmon = m.hmon;
+            }
+            h.apply_fullscreen(self.config.interaction.hide_on_fullscreen);
+        }
+        // A newly attached display may not have a host until the deferred rebuild.
+        detected.contains(&true) || self.any_fullscreen()
+    }
+
+    fn refresh_fullscreen(&mut self, display_changed: bool) {
+        let monitors = self.enabled_monitors();
+        let fullscreen = self.probe_fullscreen(&monitors, display_changed);
+        if display_changed || self.pending_monitor_rebuild {
+            let current: Vec<_> = self.hosts.iter().map(|h| MonitorTopologyKey::from(&h.desc)).collect();
+            let next: Vec<_> = monitors.iter().map(MonitorTopologyKey::from).collect();
+            self.pending_monitor_rebuild = topology_changed(&current, &next);
+        }
+        if self.device_recovery_retry_at.is_some() {
+            return;
+        }
+        match monitor_work(fullscreen, self.pending_monitor_rebuild, self.pending_appbar_check) {
+            MonitorWork::Wait => {}
+            MonitorWork::Rebuild => {
+                if let Err(err) = self.rebuild_monitors() {
+                    self.retry_device_recovery(err);
+                }
+            }
+            MonitorWork::CheckAppbars => {
+                self.pending_appbar_check = false;
+                self.schedule_appbar_check();
+            }
+        }
+    }
+
+    fn flush_after_fullscreen(&mut self) {
+        if (self.pending_monitor_rebuild || self.pending_appbar_check) && !self.any_fullscreen() {
+            self.refresh_fullscreen(false);
+        }
+    }
+
+    fn destroy_hosts(&mut self) {
         // SHAppBarMessage must find Explorer's Shell_TrayWnd before our proxy.
         stop_tray_service();
         for h in self.hosts.drain(..) {
             hotkeys::unregister_all(h.visual_hwnd);
             h.destroy();
         }
-        let mons = enumerate_monitors();
-        for (idx, desc) in mons.into_iter().enumerate() {
-            if let Some(ov) = self.config.monitors.get(&desc.device_name) {
-                if !ov.enabled {
-                    continue;
-                }
-            }
+    }
+
+    fn rebuild_monitors(&mut self) -> Result<()> {
+        self.destroy_hosts();
+        let result = self.create_hosts();
+        if result.is_ok() {
+            UI_TOPOLOGY_GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    }
+
+    fn create_hosts(&mut self) -> Result<()> {
+        self.pending_monitor_rebuild = false;
+        self.pending_appbar_check = false;
+        self.appbar_check = None;
+        let mons = self.enabled_monitors();
+        let detected = detect_fullscreen_monitors(&mons);
+        for (idx, (desc, shell)) in mons.into_iter().zip(detected).enumerate() {
+            let glaze = self.glaze.monitors.get(&desc.device_name).is_some_and(|m| m.has_fullscreen);
+            let sources = FullscreenSources { shell, glaze };
             let mut host = MonitorHost::create(
                 idx,
                 desc,
@@ -944,7 +1177,9 @@ impl ShellApp {
                 &self.gfx,
                 &self.config,
                 &self.palette,
+                sources.active(self.config.interaction.hide_on_fullscreen),
             )?;
+            host.fullscreen_sources = sources;
             // Subscribe only on the first enabled host, where the shell shows the popup.
             if self.hosts.is_empty() {
                 host.brightness_notifications = BrightnessNotifications::register(host.visual_hwnd);
@@ -957,15 +1192,23 @@ impl ShellApp {
         self.appbar_retry_delay = APPBAR_SETTLE;
         if self.register_appbars && !self.hosts.is_empty() {
             self.ensure_appbars();
+            // Fullscreen defers work-area registration, but tray capture remains
+            // useful while the bar is visible and must start independently.
+            if self.any_fullscreen() {
+                spawn_tray_service(self.bus.sender());
+            }
         } else {
             spawn_tray_service(self.bus.sender());
+        }
+        if self.any_fullscreen() {
+            self.fullscreen_recheck_at = Some(Instant::now() + FULLSCREEN_SETTLE);
         }
         self.render_dirty(0.0)?;
         Ok(())
     }
 
     fn schedule_appbar_check(&mut self) {
-        if self.register_appbars {
+        if self.register_appbars && !self.pending_appbar_check {
             self.appbar_check.get_or_insert_with(|| Instant::now() + APPBAR_SETTLE);
         }
     }
@@ -974,7 +1217,12 @@ impl ShellApp {
         self.appbar_check = None;
         // A successful registration can be lost while Explorer finishes signing
         // in. Read the current work areas, not the snapshot from host creation.
-        let monitors = enumerate_monitors();
+        let monitors = self.enabled_monitors();
+        if self.any_fullscreen() || self.probe_fullscreen(&monitors, false) {
+            self.pending_appbar_check = true;
+            return;
+        }
+        self.pending_appbar_check = false;
         let mut missing = self.hosts.iter_mut().filter(|h| {
             let Some(bars) = &h.appbar else { return true };
             monitors.iter().find(|m| m.hmon == h.desc.hmon)
@@ -1008,13 +1256,16 @@ impl ShellApp {
     }
 
     fn recover_graphics_device(&mut self) -> Result<()> {
-        for h in self.hosts.drain(..) {
-            hotkeys::unregister_all(h.visual_hwnd);
-            h.destroy();
-        }
-        self.gfx = GraphicsEngine::new()?;
+        let gfx = GraphicsEngine::new()?;
+        self.destroy_hosts();
+        self.gfx = gfx;
         set_detected_gpu_name(self.gfx.adapter_name());
-        self.rebuild_monitors()
+        self.create_hosts()
+    }
+
+    fn retry_device_recovery(&mut self, err: windows::core::Error) {
+        eprintln!("Graphics recovery failed, retrying in 500ms: {err}");
+        self.device_recovery_retry_at = Some(Instant::now() + Duration::from_millis(500));
     }
 
     fn close_all_panels(&mut self, mon_idx: usize) {
@@ -1032,7 +1283,7 @@ impl ShellApp {
     }
 
     fn open_dashboard(&mut self, mon_idx: usize) {
-        if self.hosts.get(mon_idx).is_none_or(|h| h.dash_open) {
+        if self.hosts.get(mon_idx).is_none_or(|h| h.is_fullscreen || h.dash_open) {
             return;
         }
         if !self.hosts.iter().any(|h| h.dash_open) {
@@ -1068,7 +1319,7 @@ impl ShellApp {
     }
 
     fn open_popout(&mut self, mon_idx: usize, kind: PopoutKind, center_y: f32) {
-        if kind == PopoutKind::None {
+        if kind == PopoutKind::None || self.hosts.get(mon_idx).is_none_or(|h| h.is_fullscreen) {
             return;
         }
         let tray_len = self.tray_icons.len();
@@ -1144,6 +1395,9 @@ impl ShellApp {
 
     fn open_right_panel(&mut self, mon_idx: usize, mode: RightPanelMode) {
         if let Some(h) = self.hosts.get_mut(mon_idx) {
+            if h.is_fullscreen {
+                return;
+            }
             // OS feedback must never replace the surface the user is interacting with.
             if matches!(mode, RightPanelMode::Osd(_) | RightPanelMode::Toast)
                 && (h.dash_open || h.popout_anim.to > 0.5 ||
@@ -1194,6 +1448,7 @@ impl ShellApp {
                 let _ = self.rebuild_monitors();
             }
             ShellEvent::GlazeUpdated(st) => {
+                let was_fullscreen = self.any_fullscreen();
                 let focus_changed = self.glaze.focused_window != st.focused_window;
                 if let Some(window) = &st.focused_window {
                     let same_window = self.glaze.focused_window.as_ref()
@@ -1204,15 +1459,15 @@ impl ShellApp {
                 }
                 for h in &mut self.hosts {
                     let monitor = st.monitors.get(&h.desc.device_name);
-                    if self.config.interaction.hide_on_fullscreen {
-                        if let Some(mg) = monitor {
-                            h.set_fullscreen(mg.has_fullscreen);
-                        }
-                    }
+                    h.fullscreen_sources.glaze = monitor.is_some_and(|mg| mg.has_fullscreen);
+                    h.apply_fullscreen(self.config.interaction.hide_on_fullscreen);
                     h.bar_dirty |= focus_changed || self.glaze.monitors.get(&h.desc.device_name) != monitor;
                     h.panel_dirty |= focus_changed && h.popout_kind == PopoutKind::ActiveWindow;
                 }
                 self.glaze = st;
+                if was_fullscreen {
+                    self.flush_after_fullscreen();
+                }
             }
             ShellEvent::AudioUpdated { state, show_osd } => {
                 self.audio = state;
@@ -1330,7 +1585,7 @@ impl ShellApp {
                 }
                 if let Some(toast) = newest_toast {
                     if let Some(h) = self.hosts.first_mut() {
-                        if h.right_mode != RightPanelMode::Notifications && h.right_mode != RightPanelMode::Session {
+                        if !h.is_fullscreen && h.right_mode != RightPanelMode::Notifications && h.right_mode != RightPanelMode::Session {
                             h.active_toast = Some(toast);
                             self.open_right_panel(0, RightPanelMode::Toast);
                         }
@@ -1378,12 +1633,12 @@ impl ShellApp {
                 }
             }
             ShellEvent::FullscreenChanged { monitor_device, is_fullscreen } => {
-                if self.config.interaction.hide_on_fullscreen {
-                    for h in &mut self.hosts {
-                        if h.desc.device_name == monitor_device {
-                            h.set_fullscreen(is_fullscreen);
-                        }
-                    }
+                if let Some(h) = self.hosts.iter_mut().find(|h| h.desc.device_name == monitor_device) {
+                    h.fullscreen_sources.shell = is_fullscreen;
+                    h.apply_fullscreen(self.config.interaction.hide_on_fullscreen);
+                }
+                if !is_fullscreen {
+                    self.flush_after_fullscreen();
                 }
             }
             ShellEvent::HotkeyTriggered(action) => self.trigger_action(&action),
@@ -1435,8 +1690,9 @@ impl ShellApp {
 
     fn handle_ui_msg(&mut self, msg: UiMsg) {
         match msg {
-            UiMsg::DisplayChanged => {
-                let _ = self.rebuild_monitors();
+            UiMsg::DisplayChanged | UiMsg::FullscreenProbe => {
+                self.refresh_fullscreen(matches!(msg, UiMsg::DisplayChanged));
+                self.fullscreen_recheck_at = Some(Instant::now() + FULLSCREEN_SETTLE);
             }
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
             UiMsg::WallpaperChanged => {
@@ -1470,6 +1726,17 @@ impl ShellApp {
                     self.trigger_action(name);
                 }
             }
+            // Input queued before SW_HIDE can arrive after a fullscreen probe.
+            UiMsg::TopTriggerEnter { mon_idx }
+            | UiMsg::BarMouseMove { mon_idx, .. }
+            | UiMsg::BarMouseLeave { mon_idx }
+            | UiMsg::BarClick { mon_idx, .. }
+            | UiMsg::BarWheel { mon_idx, .. }
+            | UiMsg::PanelMouseMove { mon_idx, .. }
+            | UiMsg::PanelMouseLeave { mon_idx }
+            | UiMsg::PanelClick { mon_idx, .. }
+            | UiMsg::PanelWheel { mon_idx, .. }
+                if self.hosts.get(mon_idx).is_none_or(|h| h.is_fullscreen) => return,
             UiMsg::TopTriggerEnter { mon_idx } => {
                 if self.config.interaction.hover_dashboard {
                     self.open_dashboard(mon_idx);
@@ -1779,6 +2046,13 @@ impl ShellApp {
     }
 
     fn check_timers(&mut self, now: Instant) {
+        if self.fullscreen_recheck_at.is_some_and(|deadline| now >= deadline) {
+            self.fullscreen_recheck_at = None;
+            self.refresh_fullscreen(false);
+            if self.any_fullscreen() {
+                self.fullscreen_recheck_at = Some(now + FULLSCREEN_SETTLE);
+            }
+        }
         if self.appbar_check.is_some_and(|deadline| now >= deadline) {
             self.ensure_appbars();
         }
@@ -1914,7 +2188,12 @@ impl ShellApp {
         snap: &RenderSnapshot<'_>, dt: f32,
     ) -> Result<bool> {
         let mut any_animating = false;
-        for h in hosts {
+        let mut needs_commit = false;
+        for h in hosts.iter_mut() {
+            needs_commit |= h.visibility_dirty;
+            if h.is_fullscreen {
+                continue;
+            }
             let mut bar_motion = h.bar_dirty;
             let mut tray_motion = false;
             let mut opacity_changed = false;
@@ -1949,7 +2228,7 @@ impl ShellApp {
                 let gauges_changed = !moving_page
                     && step_all([&mut h.cpu_anim, &mut h.ram_anim, &mut h.disk_anim], dt)
                     && h.dash_open && matches!(h.dashboard.tab(), 0 | 2);
-                let playing = h.dash_open && !moving_page && !h.is_fullscreen && h.dashboard.tab() <= 1 && snap.media.playing;
+                let playing = h.dash_open && !moving_page && h.dashboard.tab() <= 1 && snap.media.playing;
                 if playing {
                     h.viz_phase += dt;
                     if h.dashboard.tab() == 1 {
@@ -1982,6 +2261,7 @@ impl ShellApp {
                 h.active_toast = None;
             }
 
+            needs_commit |= bar_motion || h.clip_dirty || h.panel_dirty || opacity_changed || tray_motion;
             if h.bar_dirty {
                 let (_, _, compact, mods) =
                     snap.config.resolved_monitor(&h.desc.device_name, h.desc.is_portrait());
@@ -2100,14 +2380,24 @@ impl ShellApp {
                 any_animating = true;
             }
         }
-        gfx.commit()?;
+        if needs_commit {
+            gfx.commit()?;
+            for h in hosts {
+                h.visibility_dirty = false;
+            }
+        }
         Ok(any_animating)
     }
 
     fn next_wait_ms(&self, now: Instant) -> u32 {
         let mut wait = ms_until_next_clock_tick(self.config.bar.clock_show_seconds);
-        if let Some(deadline) = self.appbar_check {
+        for deadline in [self.appbar_check, self.fullscreen_recheck_at, self.device_recovery_retry_at]
+            .into_iter().flatten()
+        {
             wait = wait.min((deadline.saturating_duration_since(now).as_millis() as u32).max(1));
+        }
+        if self.device_recovery_retry_at.is_some() {
+            return wait;
         }
         for h in &self.hosts {
             if h.is_animating(self.media.playing) {
@@ -2136,15 +2426,22 @@ impl ShellApp {
             }
         }
         // Drain UI WndProc messages
-        let ui_msgs: Vec<UiMsg> = UI_QUEUE.with(|q| q.borrow_mut().drain(..).collect());
-        // WM_DISPLAYCHANGE is broadcast to every input and visual window.
-        let mut rebuilt = false;
-        for m in ui_msgs {
-            if matches!(m, UiMsg::DisplayChanged) {
-                if rebuilt { continue; }
-                rebuilt = true;
+        let ui_msgs: Vec<QueuedUiMsg> = UI_QUEUE.with(|q| q.borrow_mut().drain(..).collect());
+        // One probe covers the whole batch, including every HWND's display broadcast.
+        if ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::DisplayChanged)) {
+            self.handle_ui_msg(UiMsg::DisplayChanged);
+        } else if ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::FullscreenProbe)) {
+            self.handle_ui_msg(UiMsg::FullscreenProbe);
+        }
+        let generation = UI_TOPOLOGY_GENERATION.load(Ordering::Acquire);
+        for queued in ui_msgs {
+            if matches!(queued.msg, UiMsg::DisplayChanged | UiMsg::FullscreenProbe) {
+                continue;
             }
-            self.handle_ui_msg(m);
+            if queued.generation < generation && queued.msg.is_host_input() {
+                continue;
+            }
+            self.handle_ui_msg(queued.msg);
         }
         // Drain background service events
         events.clear();
@@ -2181,14 +2478,22 @@ impl ShellApp {
                 raw_dt.clamp(0.001, 0.05)
             };
 
-            let animating = match self.render_dirty(dt) {
-                Ok(a) => a,
-                Err(e) if is_device_lost_err(&e) || self.gfx.is_device_lost() => {
-                    self.recover_graphics_device()?;
-                    self.hosts.iter().any(|h| h.is_animating(self.media.playing))
+            let mut animating = false;
+            if self.device_recovery_retry_at.is_none() {
+                match self.render_dirty(dt) {
+                    Ok(a) => animating = a,
+                    Err(e) if is_device_lost_err(&e) || self.gfx.is_device_lost() => {
+                        self.device_recovery_retry_at = Some(now);
+                    }
+                    Err(_) => animating = self.hosts.iter().any(|h| h.is_animating(self.media.playing)),
                 }
-                Err(_) => self.hosts.iter().any(|h| h.is_animating(self.media.playing)),
-            };
+            }
+            if self.device_recovery_retry_at.is_some_and(|deadline| now >= deadline) {
+                self.device_recovery_retry_at = None;
+                if let Err(err) = self.recover_graphics_device() {
+                    self.retry_device_recovery(err);
+                }
+            }
 
             // Dispatch any messages that arrived while submitting the batch.
             unsafe {
@@ -2197,6 +2502,10 @@ impl ShellApp {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+            }
+
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                continue;
             }
 
             if animating {
@@ -2231,11 +2540,7 @@ impl ShellApp {
             }
         }
 
-        stop_tray_service();
-        for h in self.hosts.drain(..) {
-            hotkeys::unregister_all(h.visual_hwnd);
-            h.destroy();
-        }
+        self.destroy_hosts();
         Ok(())
     }
 
@@ -2507,27 +2812,31 @@ impl ShellApp {
         ));
 
         // 4. Fullscreen toggle check
+        let monitor_device = self.hosts.first().map(|h| h.desc.device_name.clone()).unwrap_or_default();
         self.handle_shell_event(ShellEvent::FullscreenChanged {
-            monitor_device: "\\\\.\\DISPLAY1".into(),
+            monitor_device: monitor_device.clone(),
             is_fullscreen: true,
         });
-        let fs_hidden = self.hosts.first().map(|h| h.is_fullscreen).unwrap_or(false);
-        self.handle_shell_event(ShellEvent::FullscreenChanged {
-            monitor_device: "\\\\.\\DISPLAY1".into(),
-            is_fullscreen: false,
+        let expected_hidden = self.config.interaction.hide_on_fullscreen;
+        let fs_hidden = self.hosts.first().is_some_and(|h| h.is_fullscreen == expected_hidden);
+        let visual_hidden = self.hosts.first().is_some_and(|h| unsafe {
+            !IsWindowVisible(h.visual_hwnd).as_bool() == expected_hidden
         });
-        let fs_restored = self.hosts.first().map(|h| !h.is_fullscreen).unwrap_or(false);
-        log(format!("FULLSCREEN_TOGGLE: hidden={} restored={}", fs_hidden, fs_restored));
+        self.handle_shell_event(ShellEvent::FullscreenChanged { monitor_device, is_fullscreen: false });
+        let fs_restored = self.hosts.first().is_some_and(|h| !h.is_fullscreen);
+        let visual_restored = self.hosts.first().is_some_and(|h| unsafe {
+            IsWindowVisible(h.visual_hwnd).as_bool()
+        });
+        log(format!("FULLSCREEN_TOGGLE: expected_hidden={expected_hidden} hidden={fs_hidden} restored={fs_restored} visual_hidden={visual_hidden} visual_restored={visual_restored}"));
 
         // Write verification report to out_dir (outside git repo)
         let report_path = out_dir.join("verify_report.txt");
         let _ = std::fs::write(&report_path, &report);
 
-        // Clean shutdown: stop tray proxy FIRST so ABM_REMOVE talks straight to real explorer.exe!
-        stop_tray_service();
-        for h in self.hosts.drain(..) {
-            hotkeys::unregister_all(h.visual_hwnd);
-            h.destroy();
+        self.destroy_hosts();
+        if !(fs_hidden && fs_restored && visual_hidden && visual_restored) {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL,
+                "Fullscreen toggle did not match the configured visibility and restore the visual window"));
         }
         Ok(())
     }
@@ -2783,8 +3092,11 @@ fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
 // ============================================================================
 
 fn main() -> Result<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--media-worker")) {
+        services::media::run_worker();
+        return Ok(());
+    }
     install_safety_hooks();
-
     let args: Vec<String> = env::args().collect();
     let verify_dir = args
         .iter()
@@ -2835,10 +3147,74 @@ fn main() -> Result<()> {
     unsafe { RegisterClassW(&wc) };
 
     let app = ShellApp::new(hinst, !no_appbar)?;
+    set_shutdown_wake_handle(app.bus.wake_handle());
 
     if let Some(dir) = verify_dir {
         app.run_verification_suite(dir, idle_secs, cycles)
     } else {
         app.run_forever()
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
+
+    #[test]
+    fn either_source_keeps_the_host_hidden_until_both_clear() {
+        let mut sources = FullscreenSources::default();
+        assert!(!sources.active(true));
+        sources.shell = true;
+        assert!(sources.active(true));
+        sources.glaze = true;
+        sources.shell = false;
+        assert!(sources.active(true));
+        sources.shell = true;
+        sources.glaze = false;
+        assert!(sources.active(true));
+        assert!(!sources.active(false));
+        sources.shell = false;
+        assert!(!sources.active(true));
+    }
+
+    #[test]
+    fn native_mode_switch_ignores_work_area_and_handle_changes() {
+        let mut desc = MonitorDesc {
+            device_name: "primary".into(), hmon: 1, primary: true, dpi: 144,
+            rect: RECT { left: 0, top: 0, right: 2880, bottom: 1800 },
+            work: RECT::default(),
+        };
+        let original = [MonitorTopologyKey::from(&desc)];
+        desc.work = desc.rect;
+        desc.hmon = 2;
+        assert!(!topology_changed(&original, &[MonitorTopologyKey::from(&desc)]));
+    }
+
+    #[test]
+    fn resolution_dpi_primary_device_or_monitor_count_changes_require_rebuild() {
+        let key = MonitorTopologyKey {
+            device_name: "primary".into(), primary: true, dpi: 144,
+            rect: RECT { left: 0, top: 0, right: 2880, bottom: 1800 },
+        };
+        let current = std::slice::from_ref(&key);
+        for next in [
+            MonitorTopologyKey { rect: RECT { right: 1920, ..key.rect }, ..key.clone() },
+            MonitorTopologyKey { dpi: 96, ..key.clone() },
+            MonitorTopologyKey { primary: false, ..key.clone() },
+            MonitorTopologyKey { device_name: "secondary".into(), ..key.clone() },
+        ] {
+            assert!(topology_changed(current, &[next]));
+        }
+        assert!(topology_changed(current, &[]));
+        assert!(topology_changed(&[], current));
+    }
+
+    #[test]
+    fn deferred_work_rechecks_topology_before_repairing_appbars() {
+        assert_eq!(monitor_work(true, true, true), MonitorWork::Wait);
+        assert_eq!(monitor_work(true, false, true), MonitorWork::Wait);
+        assert_eq!(monitor_work(false, true, true), MonitorWork::Rebuild);
+        assert_eq!(monitor_work(false, false, true), MonitorWork::CheckAppbars);
+        assert_eq!(monitor_work(false, false, false), MonitorWork::Wait);
     }
 }

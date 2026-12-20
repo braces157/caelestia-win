@@ -74,7 +74,7 @@ fn visible_motion() -> Result<()> {
             },
         );
         hosts.push(MonitorHost::create(
-            i, desc, hinst, &gfx, &config, &palette,
+            i, desc, hinst, &gfx, &config, &palette, false,
         )?);
     }
     let index = std::env::var("CAELESTIA_MOTION_MONITOR")
@@ -345,6 +345,9 @@ fn visible_motion() -> Result<()> {
                 },
             })?;
             ShellApp::render_hosts(&mut hosts, &gfx, &fonts, &snap, dt)?;
+            // The marker is owned by this test caller, so commit it even when
+            // production render dirtiness is otherwise idle.
+            gfx.commit()?;
             if hosts[index].dashboard.active() && hosts[index].dash_open {
                 assert_eq!(hosts[index].panel_hits.len(), 4);
             }
