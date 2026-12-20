@@ -68,7 +68,9 @@ use crate::event_bus::EventBus;
 use crate::platform::appbar::{init_appbar_class, FrameAppBars};
 use crate::platform::fullscreen::{detect_fullscreen_monitors, FullscreenWatcher};
 use crate::platform::hotkeys;
-use crate::platform::instance::{install_safety_hooks, SingleInstanceGuard, SHUTDOWN_REQUESTED};
+use crate::platform::instance::{
+    install_safety_hooks, set_shutdown_wake_handle, SingleInstanceGuard, SHUTDOWN_REQUESTED,
+};
 use crate::platform::monitors::{enumerate_monitors, MonitorDesc};
 use crate::render::compositor::{is_device_lost_err, GraphicsEngine, MonitorVisualTree};
 use crate::render::dashboard::Dashboard;
@@ -115,12 +117,39 @@ enum UiMsg {
     Hotkey(i32),
 }
 
-thread_local! {
-    static UI_QUEUE: RefCell<Vec<UiMsg>> = const { RefCell::new(Vec::new()) };
+impl UiMsg {
+    fn is_host_input(&self) -> bool {
+        matches!(
+            self,
+            Self::BarMouseMove { .. }
+                | Self::BarMouseLeave { .. }
+                | Self::BarClick { .. }
+                | Self::BarWheel { .. }
+                | Self::PanelWheel { .. }
+                | Self::TopTriggerEnter { .. }
+                | Self::PanelMouseMove { .. }
+                | Self::PanelMouseLeave { .. }
+                | Self::PanelClick { .. }
+                | Self::BrightnessChanged { .. }
+        )
+    }
 }
 
+struct QueuedUiMsg {
+    generation: u64,
+    msg: UiMsg,
+}
+
+thread_local! {
+    static UI_QUEUE: RefCell<Vec<QueuedUiMsg>> = const { RefCell::new(Vec::new()) };
+}
+
+static UI_TOPOLOGY_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn push_ui(msg: UiMsg) {
-    UI_QUEUE.with(|q| q.borrow_mut().push(msg));
+    let generation = UI_TOPOLOGY_GENERATION.load(Ordering::Acquire);
+    UI_QUEUE.with(|q| q.borrow_mut().push(QueuedUiMsg { generation, msg }));
 }
 
 #[derive(Clone, Copy)]
@@ -1125,7 +1154,11 @@ impl ShellApp {
 
     fn rebuild_monitors(&mut self) -> Result<()> {
         self.destroy_hosts();
-        self.create_hosts()
+        let result = self.create_hosts();
+        if result.is_ok() {
+            UI_TOPOLOGY_GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
+        result
     }
 
     fn create_hosts(&mut self) -> Result<()> {
@@ -1159,8 +1192,16 @@ impl ShellApp {
         self.appbar_retry_delay = APPBAR_SETTLE;
         if self.register_appbars && !self.hosts.is_empty() {
             self.ensure_appbars();
+            // Fullscreen defers work-area registration, but tray capture remains
+            // useful while the bar is visible and must start independently.
+            if self.any_fullscreen() {
+                spawn_tray_service(self.bus.sender());
+            }
         } else {
             spawn_tray_service(self.bus.sender());
+        }
+        if self.any_fullscreen() {
+            self.fullscreen_recheck_at = Some(Instant::now() + FULLSCREEN_SETTLE);
         }
         self.render_dirty(0.0)?;
         Ok(())
@@ -2008,6 +2049,9 @@ impl ShellApp {
         if self.fullscreen_recheck_at.is_some_and(|deadline| now >= deadline) {
             self.fullscreen_recheck_at = None;
             self.refresh_fullscreen(false);
+            if self.any_fullscreen() {
+                self.fullscreen_recheck_at = Some(now + FULLSCREEN_SETTLE);
+            }
         }
         if self.appbar_check.is_some_and(|deadline| now >= deadline) {
             self.ensure_appbars();
@@ -2382,17 +2426,22 @@ impl ShellApp {
             }
         }
         // Drain UI WndProc messages
-        let ui_msgs: Vec<UiMsg> = UI_QUEUE.with(|q| q.borrow_mut().drain(..).collect());
+        let ui_msgs: Vec<QueuedUiMsg> = UI_QUEUE.with(|q| q.borrow_mut().drain(..).collect());
         // One probe covers the whole batch, including every HWND's display broadcast.
-        if ui_msgs.iter().any(|m| matches!(m, UiMsg::DisplayChanged)) {
+        if ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::DisplayChanged)) {
             self.handle_ui_msg(UiMsg::DisplayChanged);
-        } else if ui_msgs.iter().any(|m| matches!(m, UiMsg::FullscreenProbe)) {
+        } else if ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::FullscreenProbe)) {
             self.handle_ui_msg(UiMsg::FullscreenProbe);
         }
-        for m in ui_msgs {
-            if !matches!(m, UiMsg::DisplayChanged | UiMsg::FullscreenProbe) {
-                self.handle_ui_msg(m);
+        let generation = UI_TOPOLOGY_GENERATION.load(Ordering::Acquire);
+        for queued in ui_msgs {
+            if matches!(queued.msg, UiMsg::DisplayChanged | UiMsg::FullscreenProbe) {
+                continue;
             }
+            if queued.generation < generation && queued.msg.is_host_input() {
+                continue;
+            }
+            self.handle_ui_msg(queued.msg);
         }
         // Drain background service events
         events.clear();
@@ -2453,6 +2502,10 @@ impl ShellApp {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+            }
+
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                continue;
             }
 
             if animating {
@@ -2764,16 +2817,17 @@ impl ShellApp {
             monitor_device: monitor_device.clone(),
             is_fullscreen: true,
         });
-        let fs_hidden = self.hosts.first().is_some_and(|h| h.is_fullscreen);
+        let expected_hidden = self.config.interaction.hide_on_fullscreen;
+        let fs_hidden = self.hosts.first().is_some_and(|h| h.is_fullscreen == expected_hidden);
         let visual_hidden = self.hosts.first().is_some_and(|h| unsafe {
-            !IsWindowVisible(h.visual_hwnd).as_bool()
+            !IsWindowVisible(h.visual_hwnd).as_bool() == expected_hidden
         });
         self.handle_shell_event(ShellEvent::FullscreenChanged { monitor_device, is_fullscreen: false });
         let fs_restored = self.hosts.first().is_some_and(|h| !h.is_fullscreen);
         let visual_restored = self.hosts.first().is_some_and(|h| unsafe {
             IsWindowVisible(h.visual_hwnd).as_bool()
         });
-        log(format!("FULLSCREEN_TOGGLE: hidden={fs_hidden} restored={fs_restored} visual_hidden={visual_hidden} visual_restored={visual_restored}"));
+        log(format!("FULLSCREEN_TOGGLE: expected_hidden={expected_hidden} hidden={fs_hidden} restored={fs_restored} visual_hidden={visual_hidden} visual_restored={visual_restored}"));
 
         // Write verification report to out_dir (outside git repo)
         let report_path = out_dir.join("verify_report.txt");
@@ -2782,7 +2836,7 @@ impl ShellApp {
         self.destroy_hosts();
         if !(fs_hidden && fs_restored && visual_hidden && visual_restored) {
             return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL,
-                "Fullscreen toggle did not hide and restore the visual window"));
+                "Fullscreen toggle did not match the configured visibility and restore the visual window"));
         }
         Ok(())
     }
@@ -3043,7 +3097,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
     install_safety_hooks();
-
     let args: Vec<String> = env::args().collect();
     let verify_dir = args
         .iter()
@@ -3094,6 +3147,7 @@ fn main() -> Result<()> {
     unsafe { RegisterClassW(&wc) };
 
     let app = ShellApp::new(hinst, !no_appbar)?;
+    set_shutdown_wake_handle(app.bus.wake_handle());
 
     if let Some(dir) = verify_dir {
         app.run_verification_suite(dir, idle_secs, cycles)
