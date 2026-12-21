@@ -7,9 +7,10 @@
 //! - On-demand System Gauges (CPU/RAM/Disk/Uptime — sampled ONLY while dashboard is open!)
 //! - Free Weather via Open-Meteo over native WinHTTP (zero external TLS crate bloat!)
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -347,9 +348,57 @@ mod brightness_tests {
         assert_eq!(read(GUID::default(), 4, 75), None);
         assert_eq!(unsafe { brightness_level(std::ptr::null()) }, None);
     }
+
+    #[test]
+    fn brightness_steps_preserve_clamping_and_rounding_in_order() {
+        // At ceiling 100, +5 clamps to 100, then -5 reaches 95 (must not cancel to 100).
+        assert_eq!(apply_brightness_steps(0, 100, 100, &[5, -5]), Some(95));
+        // At floor 0, -5 clamps to 0, then +5 reaches 5.
+        assert_eq!(apply_brightness_steps(0, 0, 100, &[-5, 5]), Some(5));
+        // Non-100 span preserves per-step integer truncation.
+        assert_eq!(apply_brightness_steps(0, 10, 50, &[5, 5]), Some(14));
+        assert_eq!(apply_brightness_steps(10, 10, 10, &[5]), None);
+        assert_eq!(apply_brightness_steps(0, 50, 100, &[]), None);
+    }
+
+    #[test]
+    fn brightness_queue_preserves_all_steps_past_64_and_across_monitors() {
+        let mut queue = VecDeque::new();
+        enqueue_brightness_step(&mut queue, 1, 5);
+        for _ in 0..32 {
+            enqueue_brightness_step(&mut queue, 1, -5);
+            enqueue_brightness_step(&mut queue, 1, 5);
+        }
+        enqueue_brightness_step(&mut queue, 2, -5);
+
+        let (hmon1, deltas1) = queue.pop_front().unwrap();
+        assert_eq!(hmon1, 1);
+        assert_eq!(deltas1.len(), 65);
+        assert_eq!(apply_brightness_steps(0, 50, 100, &deltas1), Some(55));
+
+        let (hmon2, deltas2) = queue.pop_front().unwrap();
+        assert_eq!(hmon2, 2);
+        assert_eq!(deltas2, vec![-5]);
+    }
 }
 
-pub fn adjust_monitor_brightness(hmon: isize, delta_pct: i32) -> Option<f32> {
+fn apply_brightness_steps(min_b: u32, cur_b: u32, max_b: u32, deltas: &[i32]) -> Option<u32> {
+    if max_b <= min_b || deltas.is_empty() {
+        return None;
+    }
+    let span = (max_b - min_b) as i64;
+    let mut cur = cur_b.clamp(min_b, max_b) as i64;
+    for &delta_pct in deltas {
+        let step = (span * delta_pct as i64) / 100;
+        cur = (cur + step).clamp(min_b as i64, max_b as i64);
+    }
+    Some(cur as u32)
+}
+
+fn adjust_monitor_brightness_steps(hmon: isize, deltas: &[i32]) -> Option<f32> {
+    if deltas.is_empty() {
+        return None;
+    }
     unsafe {
         let mut count = 0u32;
         if GetNumberOfPhysicalMonitorsFromHMONITOR(HMONITOR(hmon as *mut _), &mut count).is_err()
@@ -364,17 +413,67 @@ pub fn adjust_monitor_brightness(hmon: isize, delta_pct: i32) -> Option<f32> {
         let mut result_pct = None;
         let h_phys = mons[0].hPhysicalMonitor;
         let (mut min_b, mut cur_b, mut max_b) = (0u32, 0u32, 100u32);
-        if GetMonitorBrightness(h_phys, &mut min_b, &mut cur_b, &mut max_b) != 0 && max_b > min_b {
-            let span = (max_b - min_b) as i32;
-            let step = (span * delta_pct) / 100;
-            let next = (cur_b as i32 + step).clamp(min_b as i32, max_b as i32) as u32;
-            if SetMonitorBrightness(h_phys, next) != 0 {
-                result_pct = Some((next - min_b) as f32 / (max_b - min_b) as f32);
-            }
+        if GetMonitorBrightness(h_phys, &mut min_b, &mut cur_b, &mut max_b) != 0
+            && let Some(next) = apply_brightness_steps(min_b, cur_b, max_b, deltas)
+            && SetMonitorBrightness(h_phys, next) != 0
+        {
+            result_pct = Some((next - min_b) as f32 / (max_b - min_b) as f32);
         }
         let _ = DestroyPhysicalMonitors(&mons);
         result_pct
     }
+}
+
+fn enqueue_brightness_step(pending: &mut VecDeque<(isize, Vec<i32>)>, hmon: isize, delta_pct: i32) {
+    if let Some((_, queued_deltas)) = pending.iter_mut().find(|(m, _)| *m == hmon) {
+        queued_deltas.push(delta_pct);
+    } else {
+        pending.push_back((hmon, vec![delta_pct]));
+    }
+}
+
+#[derive(Clone)]
+pub struct BrightnessController {
+    pending: Arc<(Mutex<VecDeque<(isize, Vec<i32>)>>, Condvar)>,
+}
+
+impl BrightnessController {
+    pub fn adjust(&self, hmon: isize, delta_pct: i32) {
+        let (lock, cvar) = &*self.pending;
+        {
+            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+            enqueue_brightness_step(&mut pending, hmon, delta_pct);
+        }
+        cvar.notify_one();
+    }
+}
+
+pub fn spawn_brightness_service(sender: EventSender) -> BrightnessController {
+    let pending = Arc::new((Mutex::new(VecDeque::<(isize, Vec<i32>)>::new()), Condvar::new()));
+    let worker_pending = pending.clone();
+    let _ = thread::Builder::new()
+        .name("brightness-ddc".into())
+        .spawn(move || {
+            let (lock, cvar) = &*worker_pending;
+            loop {
+                let (hmon, deltas) = {
+                    let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(job) = queue.pop_front() {
+                            break job;
+                        }
+                        queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                if let Some(percent) = adjust_monitor_brightness_steps(hmon, &deltas) {
+                    sender.send(ShellEvent::BrightnessUpdated {
+                        percent,
+                        show_osd: true,
+                    });
+                }
+            }
+        });
+    BrightnessController { pending }
 }
 
 // ============================================================================
@@ -768,7 +867,16 @@ pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<W
             return None;
         }
         let src_dc = CreateCompatibleDC(Some(screen_dc));
+        if src_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let src_bmp = CreateCompatibleBitmap(screen_dc, sw as i32, sh as i32);
+        if src_bmp.is_invalid() {
+            let _ = DeleteDC(src_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let old_src = SelectObject(src_dc, src_bmp.into());
 
         // PW_RENDERFULLCONTENT (2) captures DirectComposition/Electron/Chromium GPU windows on Win11!
@@ -782,7 +890,22 @@ pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<W
         }
 
         let dst_dc = CreateCompatibleDC(Some(screen_dc));
+        if dst_dc.is_invalid() {
+            let _ = SelectObject(src_dc, old_src);
+            let _ = DeleteObject(src_bmp.into());
+            let _ = DeleteDC(src_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let dst_bmp = CreateCompatibleBitmap(screen_dc, dw as i32, dh as i32);
+        if dst_bmp.is_invalid() {
+            let _ = DeleteDC(dst_dc);
+            let _ = SelectObject(src_dc, old_src);
+            let _ = DeleteObject(src_bmp.into());
+            let _ = DeleteDC(src_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let old_dst = SelectObject(dst_dc, dst_bmp.into());
         let _ = SetStretchBltMode(dst_dc, HALFTONE);
         let _ = SetBrushOrgEx(dst_dc, 0, 0, None);
@@ -801,9 +924,9 @@ pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<W
         bi.bmiHeader.biCompression = BI_RGB.0;
 
         let mut bgra = vec![0u8; (dw * dh * 4) as usize];
+        let _ = SelectObject(dst_dc, old_dst);
         let lines = GetDIBits(dst_dc, dst_bmp, 0, dh, Some(bgra.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
 
-        let _ = SelectObject(dst_dc, old_dst);
         let _ = DeleteObject(dst_bmp.into());
         let _ = DeleteDC(dst_dc);
         let _ = SelectObject(src_dc, old_src);
@@ -903,7 +1026,7 @@ pub fn spawn_weather_service(cfg: WeatherConfig, sender: EventSender) {
     thread::Builder::new()
         .name("open-meteo".into())
         .spawn(move || {
-            let interval = Duration::from_secs(cfg.refresh_minutes.max(10) * 60);
+            let interval = Duration::from_secs(cfg.refresh_minutes.max(10).saturating_mul(60));
             let mut has_weather = false;
             loop {
                 if let Some(w) = fetch_open_meteo(&cfg) {

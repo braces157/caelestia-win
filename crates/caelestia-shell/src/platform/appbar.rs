@@ -17,8 +17,9 @@ use windows::Win32::UI::Shell::{
     ABM_SETPOS, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
-    WM_APP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SendMessageTimeoutW,
+    CS_HREDRAW, CS_VREDRAW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_APP, WM_NULL, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::platform::monitors::MonitorDesc;
@@ -26,6 +27,26 @@ use crate::platform::monitors::MonitorDesc;
 pub const WM_APPBAR_CALLBACK: u32 = WM_APP + 201;
 
 static ACTIVE_APPBARS: Mutex<Vec<(isize, bool)>> = Mutex::new(Vec::new());
+
+/// Explorer owns the AppBar service. A hung tray window would otherwise block
+/// `SHAppBarMessage` on the UI thread for several seconds.
+fn explorer_shell_responsive() -> bool {
+    let Some(tray_hwnd) = crate::services::tray::find_explorer_tray(HWND::default()) else {
+        return false;
+    };
+    unsafe {
+        SendMessageTimeoutW(
+            tray_hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            250,
+            None,
+        )
+        .0 != 0
+    }
+}
 
 pub fn init_appbar_class(hinst: HINSTANCE) {
     let wc = WNDCLASSW {
@@ -99,6 +120,12 @@ impl EdgeAppBar {
         abd.cbSize = size_of::<APPBARDATA>() as u32;
         abd.hWnd = hwnd;
         abd.uCallbackMessage = WM_APPBAR_CALLBACK;
+        if !explorer_shell_responsive() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(Error::new(E_FAIL, "Explorer Shell_TrayWnd unresponsive"));
+        }
         if unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } == 0 {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -148,17 +175,25 @@ impl EdgeAppBar {
             },
             _ => mon.rect,
         };
+        if !explorer_shell_responsive() {
+            return Err(Error::new(E_FAIL, "Explorer Shell_TrayWnd unresponsive"));
+        }
         unsafe {
             if SHAppBarMessage(ABM_QUERYPOS, &mut abd) == 0 {
                 return Err(Error::new(E_FAIL, "Explorer rejected ABM_QUERYPOS"));
             }
-            match self.edge {
-                ABE_LEFT => abd.rc.right = abd.rc.left + thickness,
-                ABE_TOP => abd.rc.bottom = abd.rc.top + thickness,
-                ABE_RIGHT => abd.rc.left = abd.rc.right - thickness,
-                ABE_BOTTOM => abd.rc.top = abd.rc.bottom - thickness,
-                _ => {}
-            }
+        }
+        match self.edge {
+            ABE_LEFT => abd.rc.right = abd.rc.left + thickness,
+            ABE_TOP => abd.rc.bottom = abd.rc.top + thickness,
+            ABE_RIGHT => abd.rc.left = abd.rc.right - thickness,
+            ABE_BOTTOM => abd.rc.top = abd.rc.bottom - thickness,
+            _ => {}
+        }
+        if !explorer_shell_responsive() {
+            return Err(Error::new(E_FAIL, "Explorer Shell_TrayWnd unresponsive"));
+        }
+        unsafe {
             if SHAppBarMessage(ABM_SETPOS, &mut abd) == 0 {
                 return Err(Error::new(E_FAIL, "Explorer rejected ABM_SETPOS"));
             }
@@ -228,6 +263,9 @@ fn edge_reserved(monitor: RECT, work: RECT, edge: u32, thickness: i32) -> bool {
 }
 
 fn remove_appbar_hwnd(hwnd: HWND) {
+    if !explorer_shell_responsive() {
+        return;
+    }
     let mut abd: APPBARDATA = unsafe { zeroed() };
     abd.cbSize = size_of::<APPBARDATA>() as u32;
     abd.hWnd = hwnd;

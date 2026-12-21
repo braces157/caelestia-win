@@ -73,12 +73,32 @@ impl<'de> serde::Deserialize<'de> for MediaTimeline {
     {
         let wire: MediaTimelineWire = serde::Deserialize::deserialize(deserializer)?;
         let sampled_at = std::time::Instant::now();
-        let position = (wire.position + wire.rate * wire.sampled_age_secs.max(0.0))
-            .clamp(0.0, wire.duration);
+        let duration = if wire.duration.is_finite() && wire.duration > 0.0 {
+            wire.duration
+        } else {
+            0.0
+        };
+        let rate = if wire.rate.is_finite() { wire.rate } else { 0.0 };
+        let position = if wire.position.is_finite() { wire.position } else { 0.0 };
+        let age = if wire.sampled_age_secs.is_finite() {
+            wire.sampled_age_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let position = if duration > 0.0 {
+            let advanced = position + rate * age;
+            if advanced.is_nan() {
+                0.0
+            } else {
+                advanced.clamp(0.0, duration)
+            }
+        } else {
+            0.0
+        };
         Ok(Self {
             position,
-            duration: wire.duration,
-            rate: wire.rate,
+            duration,
+            rate,
             sampled_at,
         })
     }
@@ -86,7 +106,17 @@ impl<'de> serde::Deserialize<'de> for MediaTimeline {
 
 impl MediaTimeline {
     pub fn elapsed(&self) -> f64 {
-        (self.position + self.rate * self.sampled_at.elapsed().as_secs_f64()).clamp(0., self.duration)
+        if !self.duration.is_finite() || self.duration <= 0.0 {
+            return 0.0;
+        }
+        let position = if self.position.is_finite() { self.position } else { 0.0 };
+        let rate = if self.rate.is_finite() { self.rate } else { 0.0 };
+        let advanced = position + rate * self.sampled_at.elapsed().as_secs_f64();
+        if advanced.is_nan() {
+            0.0
+        } else {
+            advanced.clamp(0.0, self.duration)
+        }
     }
 }
 
@@ -227,7 +257,7 @@ pub enum PopoutKind {
 
 #[derive(Clone, Debug)]
 pub enum ShellEvent {
-    PaletteUpdated { palette: M3DarkPalette, wall_luminance: f32 },
+    PaletteUpdated { generation: u64, palette: M3DarkPalette, wall_luminance: f32 },
     ConfigReloaded(Box<ShellConfig>),
     GlazeUpdated(GlazeState),
     AudioUpdated { state: AudioState, show_osd: Option<OsdKind> },
@@ -269,5 +299,90 @@ mod tests {
         let decoded: MediaTimeline = serde_json::from_slice(&encoded).unwrap();
         assert!(decoded.position >= 2.0);
         assert!(decoded.sampled_at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn timeline_elapsed_handles_zero_negative_and_non_finite_values() {
+        let zero = MediaTimeline {
+            position: 5.0,
+            duration: 0.0,
+            rate: 1.0,
+            sampled_at: Instant::now(),
+        };
+        assert_eq!(zero.elapsed(), 0.0);
+
+        let negative = MediaTimeline {
+            position: 5.0,
+            duration: -5.0,
+            rate: 1.0,
+            sampled_at: Instant::now(),
+        };
+        assert_eq!(negative.elapsed(), 0.0);
+
+        let all_nan = MediaTimeline {
+            position: f64::NAN,
+            duration: f64::NAN,
+            rate: f64::NAN,
+            sampled_at: Instant::now(),
+        };
+        assert_eq!(all_nan.elapsed(), 0.0);
+
+        let nan_position = MediaTimeline {
+            position: f64::NAN,
+            duration: 10.0,
+            rate: 1.0,
+            sampled_at: Instant::now(),
+        };
+        assert!(nan_position.elapsed().is_finite());
+
+        let nan_rate = MediaTimeline {
+            position: 1.0,
+            duration: 10.0,
+            rate: f64::NAN,
+            sampled_at: Instant::now(),
+        };
+        assert!(nan_rate.elapsed().is_finite());
+
+        let infinite_duration = MediaTimeline {
+            position: 1.0,
+            duration: f64::INFINITY,
+            rate: 1.0,
+            sampled_at: Instant::now(),
+        };
+        assert_eq!(infinite_duration.elapsed(), 0.0);
+    }
+
+    #[test]
+    fn timeline_deserialize_sanitizes_invalid_numbers() {
+        let zero: MediaTimeline = serde_json::from_str(
+            r#"{"position":3.0,"duration":0.0,"rate":1.0,"sampled_age_secs":2.0}"#,
+        )
+        .unwrap();
+        assert_eq!(zero.duration, 0.0);
+        assert_eq!(zero.position, 0.0);
+        assert_eq!(zero.elapsed(), 0.0);
+
+        let negative: MediaTimeline = serde_json::from_str(
+            r#"{"position":3.0,"duration":-5.0,"rate":1.0,"sampled_age_secs":2.0}"#,
+        )
+        .unwrap();
+        assert_eq!(negative.duration, 0.0);
+        assert_eq!(negative.position, 0.0);
+        assert_eq!(negative.elapsed(), 0.0);
+
+        let all_nan: MediaTimeline =
+            toml::from_str("position = nan\nduration = nan\nrate = inf\nsampled_age_secs = -inf\n")
+                .unwrap();
+        assert_eq!(all_nan.duration, 0.0);
+        assert_eq!(all_nan.position, 0.0);
+        assert_eq!(all_nan.rate, 0.0);
+        assert_eq!(all_nan.elapsed(), 0.0);
+
+        let bad_rate: MediaTimeline =
+            toml::from_str("position = 4.0\nduration = 10.0\nrate = nan\nsampled_age_secs = inf\n")
+                .unwrap();
+        assert_eq!(bad_rate.rate, 0.0);
+        assert_eq!(bad_rate.position, 4.0);
+        assert!((bad_rate.elapsed() - 4.0).abs() < 0.5);
     }
 }

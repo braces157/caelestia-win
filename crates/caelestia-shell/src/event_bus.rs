@@ -1,13 +1,30 @@
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::Arc;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use caelestia_core::state::ShellEvent;
 
+pub(crate) struct WakeHandle(isize);
+
+impl WakeHandle {
+    pub(crate) fn raw(&self) -> isize {
+        self.0
+    }
+}
+
+impl Drop for WakeHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(HANDLE(self.0 as *mut _));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EventSender {
     tx: SyncSender<ShellEvent>,
-    wake_event: isize,
+    wake_event: Arc<WakeHandle>,
 }
 
 impl EventSender {
@@ -18,7 +35,16 @@ impl EventSender {
     pub fn try_send(&self, ev: ShellEvent) -> bool {
         let sent = self.tx.try_send(ev).is_ok();
         unsafe {
-            let _ = SetEvent(HANDLE(self.wake_event as *mut _));
+            let _ = SetEvent(HANDLE(self.wake_event.0 as *mut _));
+        }
+        sent
+    }
+
+    /// Blocking send for off-thread workers whose result must not be dropped if the queue is full.
+    pub fn send_blocking(&self, ev: ShellEvent) -> bool {
+        let sent = self.tx.send(ev).is_ok();
+        unsafe {
+            let _ = SetEvent(HANDLE(self.wake_event.0 as *mut _));
         }
         sent
     }
@@ -35,7 +61,7 @@ impl EventBus {
         let h = unsafe { CreateEventW(None, true, false, None)? };
         Ok(Self {
             rx,
-            sender: EventSender { tx, wake_event: h.0 as isize },
+            sender: EventSender { tx, wake_event: Arc::new(WakeHandle(h.0 as isize)) },
         })
     }
 
@@ -44,7 +70,11 @@ impl EventBus {
     }
 
     pub fn wake_handle(&self) -> HANDLE {
-        HANDLE(self.sender.wake_event as *mut _)
+        HANDLE(self.sender.wake_event.0 as *mut _)
+    }
+
+    pub(crate) fn wake_handle_ref(&self) -> Arc<WakeHandle> {
+        Arc::clone(&self.sender.wake_event)
     }
 
     pub fn drain(&self, out: &mut Vec<ShellEvent>) {
@@ -56,14 +86,6 @@ impl EventBus {
                 Ok(ev) => out.push(ev),
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
-        }
-    }
-}
-
-impl Drop for EventBus {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.wake_handle());
         }
     }
 }
