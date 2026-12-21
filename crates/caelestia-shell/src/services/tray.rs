@@ -28,8 +28,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     DrawIconEx, FindWindowExW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    IsWindow, PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
-    SetCursorPos, SetForegroundWindow, SetWindowPos, TranslateMessage, ASFW_ANY, CS_HREDRAW,
+    IsHungAppWindow, IsWindow, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetWindowPos, TranslateMessage, ASFW_ANY, CS_HREDRAW,
     CS_VREDRAW, DI_NORMAL, HICON, HWND_BROADCAST, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW,
@@ -94,7 +94,7 @@ fn map() -> &'static Mutex<HashMap<(usize, u32), TrayIconInfo>> {
     TRAY_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn find_explorer_tray(exclude: HWND) -> Option<HWND> {
+pub(crate) fn find_explorer_tray(exclude: HWND) -> Option<HWND> {
     let mut explorer_pids = Vec::new();
     unsafe {
         if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
@@ -338,12 +338,15 @@ unsafe extern "system" fn tray_wnd_proc(
 
     if msg == WM_COPYDATA {
         TRAY_COPYDATA_COUNT.fetch_add(1, Ordering::Relaxed);
-        let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+        if lparam.0 == 0 {
+            return LRESULT(0);
+        }
+        let cds = unsafe { std::ptr::read_unaligned(lparam.0 as *const COPYDATASTRUCT) };
         if cds.dwData == 1
             && !cds.lpData.is_null()
             && cds.cbData as usize >= size_of::<ShellTrayDataHeader>() + 24
         {
-            let hdr = unsafe { *(cds.lpData as *const ShellTrayDataHeader) };
+            let hdr = unsafe { std::ptr::read_unaligned(cds.lpData as *const ShellTrayDataHeader) };
             if hdr.dwSignature == SHELL_TRAY_SIGNATURE {
                 let mut nid: NotifyIconData32W = unsafe { zeroed() };
                 let avail = cds.cbData as usize - size_of::<ShellTrayDataHeader>();
@@ -618,7 +621,7 @@ pub fn dispatch_tray_click(icon: &TrayIconInfo, screen_pt: POINT, right_click: b
         let _ = AllowSetForegroundWindow(icon.pid);
         let fg = GetForegroundWindow();
         let cur_tid = windows::Win32::System::Threading::GetCurrentThreadId();
-        let fg_tid = if !fg.is_invalid() {
+        let fg_tid = if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
             GetWindowThreadProcessId(fg, None)
         } else {
             0

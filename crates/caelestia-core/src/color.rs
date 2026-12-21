@@ -17,6 +17,15 @@ pub struct Rgba {
     pub a: u8,
 }
 
+#[inline]
+fn finite_unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 impl Rgba {
     pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
@@ -41,7 +50,7 @@ impl Rgba {
 
     pub fn with_alpha(self, alpha_f: f32) -> Self {
         Self {
-            a: (alpha_f.clamp(0.0, 1.0) * 255.0).round() as u8,
+            a: (finite_unit(alpha_f) * 255.0).round() as u8,
             ..self
         }
     }
@@ -692,14 +701,17 @@ impl M3DarkPalette {
         let r = base.r as f32 / 255.0;
         let g = base.g as f32 / 255.0;
         let b = base.b as f32 / 255.0;
+        let surface_opacity = if surface_opacity.is_finite() { surface_opacity } else { 0.0 };
+        let layer_opacity = finite_unit(layer_opacity);
+        let wall_lum = if wall_lum.is_finite() { wall_lum } else { 0.0 };
         let lum = (0.299 * r * r + 0.587 * g * g + 0.114 * b * b).sqrt().max(0.01);
         let offset = 0.14 * (1.0 - surface_opacity) * (1.0 + wall_lum * 1.2);
         let scale = if lum > 0.7 { 1.0 } else { (lum + offset) / lum };
         Rgba::new(
-            ((r * scale).clamp(0.0, 1.0) * 255.0).round() as u8,
-            ((g * scale).clamp(0.0, 1.0) * 255.0).round() as u8,
-            ((b * scale).clamp(0.0, 1.0) * 255.0).round() as u8,
-            (layer_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (finite_unit(r * scale) * 255.0).round() as u8,
+            (finite_unit(g * scale) * 255.0).round() as u8,
+            (finite_unit(b * scale) * 255.0).round() as u8,
+            (layer_opacity * 255.0).round() as u8,
         )
     }
 }
@@ -848,5 +860,22 @@ mod tests {
         let (seed, lum) = extract_seed_from_rgba(&img);
         assert!(seed.b > 180 && seed.b > seed.r, "expected blue seed, got {:?}", seed);
         assert!(lum > 0.05 && lum < 0.5);
+    }
+
+    #[test]
+    fn non_finite_alpha_and_surface_inputs_are_safe() {
+        let base = Rgba::from_rgb(10, 20, 30);
+        assert_eq!(base.with_alpha(f32::NAN).a, 0);
+        assert_eq!(base.with_alpha(f32::INFINITY).a, 0);
+        assert_eq!(base.with_alpha(f32::NEG_INFINITY).a, 0);
+        assert_eq!(base.with_alpha(0.5).a, 128);
+        assert_eq!(base.with_alpha(2.0).a, 255);
+        assert_eq!(base.with_alpha(-1.0).a, 0);
+
+        let pal = M3DarkPalette::from_seed(Rgba::from_rgb(0x42, 0x85, 0xF4));
+        let nan_layer = pal.layer_surface(base, f32::NAN, f32::NAN, f32::NAN);
+        assert_eq!(nan_layer.a, 0);
+        let inf_layer = pal.layer_surface(base, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+        assert_eq!(inf_layer.a, 0);
     }
 }

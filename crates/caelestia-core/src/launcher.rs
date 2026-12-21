@@ -15,7 +15,14 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     }
     let q_chars: Vec<char> = q.to_lowercase().chars().collect();
     let c_orig: Vec<char> = candidate.chars().collect();
-    let c_low: Vec<char> = candidate.to_lowercase().chars().collect();
+    let mut c_low: Vec<char> = Vec::new();
+    let mut c_meta: Vec<(usize, char)> = Vec::new();
+    for (orig_idx, orig_ch) in c_orig.iter().copied().enumerate() {
+        for lower_ch in orig_ch.to_lowercase() {
+            c_low.push(lower_ch);
+            c_meta.push((orig_idx, orig_ch));
+        }
+    }
 
     let mut qi = 0usize;
     let mut score = 0i32;
@@ -29,9 +36,12 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
             } else if prev_match == Some(ci - 1) {
                 pts += 15;
             } else {
-                let prev = c_orig[ci - 1];
-                if prev == ' ' || prev == '-' || prev == '_' || (c_orig[ci].is_uppercase() && prev.is_lowercase()) {
-                    pts += 18;
+                let (orig_idx, orig_ch) = c_meta[ci];
+                if orig_idx > 0 {
+                    let prev = c_orig[orig_idx - 1];
+                    if prev == ' ' || prev == '-' || prev == '_' || (orig_ch.is_uppercase() && prev.is_lowercase()) {
+                        pts += 18;
+                    }
                 }
             }
             score += pts;
@@ -80,5 +90,18 @@ mod tests {
 
         let res2 = rank_apps("vlc", &apps, 5);
         assert_eq!(res2[0].0.name, "VLC Media Player");
+    }
+
+    #[test]
+    fn fuzzy_score_handles_unicode_case_expansion() {
+        // 'İ' lowercases to two chars ("i\u{307}"), so the lowercased index
+        // diverges from the original char index.
+        assert!(fuzzy_score("ix", "\u{0130}x").is_some());
+        assert!(fuzzy_score("\u{0130}", "\u{0130}x").is_some());
+        assert_eq!(fuzzy_score("", "\u{0130}x"), Some(0));
+
+        assert!(fuzzy_score("straße", "Straße").is_some());
+        assert!(fuzzy_score("str", "Straße").is_some());
+        assert!(fuzzy_score("strasse", "Straße").is_none());
     }
 }

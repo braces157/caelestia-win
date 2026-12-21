@@ -71,6 +71,9 @@ impl Slide {
         ) -> Result<()>,
     ) -> Result<()> {
         let (w, h) = dashboard.size();
+        if !w.is_finite() || !h.is_finite() || w < 1.0 || h < 1.0 {
+            return Ok(());
+        }
         let split = dashboard.body_top();
         let selected = dashboard.tab() as usize;
         let frame = dashboard.frame();
@@ -97,7 +100,7 @@ impl Slide {
                 brush.SetHorizontalAlignmentRatio(0.)?;
                 brush.SetVerticalAlignmentRatio(0.)?;
                 let body = c.CreateSpriteVisual()?;
-                body.SetSize(Vector2::new(w, h - split))?;
+                body.SetSize(Vector2::new(w, (h - split).max(1.0)))?;
                 let body_brush = c.CreateSurfaceBrushWithSurface(&surface)?;
                 body_brush.SetStretch(CompositionStretch::None)?;
                 body_brush.SetHorizontalAlignmentRatio(0.)?;

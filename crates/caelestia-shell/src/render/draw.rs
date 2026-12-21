@@ -37,7 +37,7 @@ use caelestia_core::config::ShellConfig;
 use caelestia_core::geometry::RectF;
 use caelestia_core::glazewm::{app_category_icon, GlazeMonitorState, GlazeState};
 use caelestia_core::state::{
-    AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, NetworkState,
+    AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, MediaTimeline, NetworkState,
     NotificationItem, OsdKind, PopoutKind, SysGaugesState, TrayIconInfo, WeatherState,
     SharedBitmap, WindowPreview,
 };
@@ -812,8 +812,8 @@ pub fn draw_dashboard_panel(
                     scale, false, hovered_panel_idx, out_hits)?;
 
                 if let Some(timeline) = &snap.media.timeline {
-                    let elapsed = timeline.elapsed();
-                    let ratio = (elapsed / timeline.duration) as f32;
+                    let elapsed = media_timeline_elapsed(timeline);
+                    let ratio = media_progress_frac(elapsed, timeline.duration);
                     let y = card_r.y + inner_h * 0.415;
                     let track = RectF::new(rx + dp(24.), y, rw - dp(48.), dp(6.));
                     let rail = brush(dc, pal.surface_container_highest)?;
@@ -963,7 +963,9 @@ pub fn draw_dashboard_panel(
         let art_cy = media_rect.y + dp(36.0) + art_r;
 
         let arc_r = art_r + dp(7.5);
-        let prog_frac = snap.media.timeline.as_ref().map_or(0., |t| (t.elapsed() / t.duration) as f32);
+        let prog_frac = snap.media.timeline.as_ref().map_or(0., |t| {
+            media_progress_frac(media_timeline_elapsed(t), t.duration)
+        });
         let style = cache.round_stroke(dc)?;
         draw_wavy_top_arc(
             dc, style, mcx, art_cy, arc_r, dp(4.5), prog_frac, viz_phase, snap.media.playing,
@@ -1201,6 +1203,22 @@ fn draw_scalloped_bgra_bitmap(
     res
 }
 
+fn media_timeline_elapsed(timeline: &MediaTimeline) -> f64 {
+    if timeline.duration.is_finite() && timeline.duration > 0.0 {
+        timeline.elapsed()
+    } else {
+        0.0
+    }
+}
+
+fn media_progress_frac(elapsed: f64, duration: f64) -> f32 {
+    if !elapsed.is_finite() || !duration.is_finite() || duration <= 0.0 {
+        return 0.0;
+    }
+    let frac = (elapsed / duration) as f32;
+    if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 }
+}
+
 /// Exact upstream `CircularProgress.qml`: active arc + expressive gap + `secondaryContainer` remaining track!
 fn draw_m3_segmented_arc(
     dc: &ID2D1DeviceContext,
@@ -1216,7 +1234,7 @@ fn draw_m3_segmented_arc(
     bg_col: Rgba,
 ) -> Result<()> {
     let factory = unsafe { dc.GetFactory()? };
-    let frac = frac.clamp(0., 1.);
+    let frac = if frac.is_finite() { frac.clamp(0., 1.) } else { 0. };
     let gap_deg = ((stroke * 1.9) / radius.max(1.0)).to_degrees();
     let active_sweep = sweep_deg * frac;
     let gap_deg = if active_sweep > 1. { gap_deg } else { 0. };
@@ -1273,7 +1291,7 @@ fn draw_wavy_top_arc(
     bg_col: Rgba,
 ) -> Result<()> {
     let factory = unsafe { dc.GetFactory()? };
-    let frac = frac.clamp(0.0, 1.0);
+    let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
     let gap_rad = (stroke * 1.9) / radius.max(1.0);
     let a_start = -std::f32::consts::PI;
     let a_active_end = a_start + std::f32::consts::PI * frac;

@@ -284,15 +284,60 @@ impl Default for GlazeWmConfig {
     }
 }
 
+fn finite_f32(value: f32, default: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        default
+    }
+}
+
 impl ShellConfig {
     /// Parses TOML or JSON config cleanly, falling back to defaults for any missing fields.
     pub fn parse_str(input: &str) -> Result<Self, String> {
         let trimmed = input.trim_start();
-        if trimmed.starts_with('{') {
-            serde_json::from_str(trimmed).map_err(|e| format!("JSON config error: {e}"))
+        let mut cfg: Self = if trimmed.starts_with('{') {
+            serde_json::from_str(trimmed).map_err(|e| format!("JSON config error: {e}"))?
         } else {
-            toml::from_str(input).map_err(|e| format!("TOML config error: {e}"))
+            toml::from_str(input).map_err(|e| format!("TOML config error: {e}"))?
+        };
+        cfg.sanitize();
+        Ok(cfg)
+    }
+
+    fn sanitize(&mut self) {
+        let appearance_default = AppearanceConfig::default();
+        let appearance = &mut self.appearance;
+        appearance.blur_sigma_dp = finite_f32(appearance.blur_sigma_dp, appearance_default.blur_sigma_dp);
+        appearance.surface_opacity =
+            finite_f32(appearance.surface_opacity, appearance_default.surface_opacity).clamp(0.0, 1.0);
+        appearance.layer_opacity =
+            finite_f32(appearance.layer_opacity, appearance_default.layer_opacity).clamp(0.0, 1.0);
+        appearance.border_thickness_dp =
+            finite_f32(appearance.border_thickness_dp, appearance_default.border_thickness_dp);
+        appearance.border_rounding_dp =
+            finite_f32(appearance.border_rounding_dp, appearance_default.border_rounding_dp);
+        appearance.border_smoothing_dp =
+            finite_f32(appearance.border_smoothing_dp, appearance_default.border_smoothing_dp);
+        appearance.panel_rounding_dp =
+            finite_f32(appearance.panel_rounding_dp, appearance_default.panel_rounding_dp);
+
+        let bar_default = BarConfig::default();
+        let bar = &mut self.bar;
+        bar.width_dp = finite_f32(bar.width_dp, bar_default.width_dp);
+        bar.compact_width_dp = finite_f32(bar.compact_width_dp, bar_default.compact_width_dp);
+
+        for monitor in self.monitors.values_mut() {
+            monitor.bar_width_dp = monitor.bar_width_dp.filter(|v| v.is_finite());
+            monitor.border_thickness_dp = monitor.border_thickness_dp.filter(|v| v.is_finite());
         }
+
+        self.weather.latitude = self.weather.latitude.filter(|v| v.is_finite());
+        self.weather.longitude = self.weather.longitude.filter(|v| v.is_finite());
+
+        let glazewm_default = GlazeWmConfig::default();
+        self.glazewm.outer_gap_compensation_dp =
+            finite_f32(self.glazewm.outer_gap_compensation_dp, glazewm_default.outer_gap_compensation_dp);
     }
 
     pub fn to_pretty_toml(&self) -> String {
@@ -359,5 +404,60 @@ mod tests {
         let jcfg = ShellConfig::parse_str(json).unwrap();
         assert_eq!(jcfg.appearance.blur_sigma_dp, 24.0);
         assert_eq!(jcfg.bar.modules, vec!["workspaces", "clock"]);
+    }
+
+    #[test]
+    fn parse_str_sanitizes_non_finite_floats_and_clamps_opacity() {
+        let toml = r#"
+[appearance]
+surface_opacity = nan
+layer_opacity = inf
+blur_sigma_dp = nan
+border_thickness_dp = -inf
+
+[bar]
+width_dp = nan
+compact_width_dp = inf
+
+[weather]
+latitude = nan
+longitude = inf
+
+[glazewm]
+outer_gap_compensation_dp = nan
+
+[monitors."\\\\.\\DISPLAY1"]
+bar_width_dp = nan
+border_thickness_dp = inf
+"#;
+        let cfg = ShellConfig::parse_str(toml).unwrap();
+        assert_eq!(cfg.appearance.surface_opacity, AppearanceConfig::default().surface_opacity);
+        assert_eq!(cfg.appearance.layer_opacity, AppearanceConfig::default().layer_opacity);
+        assert!(cfg.appearance.surface_opacity.is_finite());
+        assert!(cfg.appearance.layer_opacity.is_finite());
+        assert!((0.0..=1.0).contains(&cfg.appearance.surface_opacity));
+        assert!((0.0..=1.0).contains(&cfg.appearance.layer_opacity));
+        assert_eq!(cfg.appearance.blur_sigma_dp, AppearanceConfig::default().blur_sigma_dp);
+        assert_eq!(
+            cfg.appearance.border_thickness_dp,
+            AppearanceConfig::default().border_thickness_dp
+        );
+        assert_eq!(cfg.bar.width_dp, BarConfig::default().width_dp);
+        assert_eq!(cfg.bar.compact_width_dp, BarConfig::default().compact_width_dp);
+        assert!(cfg.weather.latitude.is_none());
+        assert!(cfg.weather.longitude.is_none());
+        assert_eq!(
+            cfg.glazewm.outer_gap_compensation_dp,
+            GlazeWmConfig::default().outer_gap_compensation_dp
+        );
+        let monitor = cfg.monitors.get("\\\\.\\DISPLAY1").unwrap();
+        assert!(monitor.bar_width_dp.is_none());
+        assert!(monitor.border_thickness_dp.is_none());
+
+        let clamped =
+            ShellConfig::parse_str("[appearance]\nsurface_opacity = 5.0\nlayer_opacity = -1.0\n")
+                .unwrap();
+        assert_eq!(clamped.appearance.surface_opacity, 1.0);
+        assert_eq!(clamped.appearance.layer_opacity, 0.0);
     }
 }

@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use caelestia_core::anim::{step_all, AnimCurve, TimedAnim, WorkspaceTrailAnim};
 use caelestia_core::color::M3DarkPalette;
-use caelestia_core::config::ShellConfig;
+use caelestia_core::config::{AppearanceConfig, ShellConfig};
 use caelestia_core::geometry::{FrameGeometrySpec, PanelProtrusion, RectF};
 use caelestia_core::glazewm::GlazeState;
 use caelestia_core::state::{
@@ -64,12 +64,13 @@ use caelestia_core::state::{
     WindowIcon, WindowPreview,
 };
 
-use crate::event_bus::EventBus;
+use crate::event_bus::{EventBus, EventSender};
 use crate::platform::appbar::{init_appbar_class, FrameAppBars};
 use crate::platform::fullscreen::{detect_fullscreen_monitors, FullscreenWatcher};
 use crate::platform::hotkeys;
 use crate::platform::instance::{
-    install_safety_hooks, set_shutdown_wake_handle, SingleInstanceGuard, SHUTDOWN_REQUESTED,
+    install_safety_hooks, log_fatal_error, set_shutdown_wake_handle, SingleInstanceGuard,
+    SHUTDOWN_REQUESTED,
 };
 use crate::platform::monitors::{enumerate_monitors, MonitorDesc};
 use crate::render::compositor::{is_device_lost_err, GraphicsEngine, MonitorVisualTree};
@@ -85,10 +86,11 @@ use crate::services::glazewm::{spawn_glazewm_service, GlazeController};
 use crate::services::media::{spawn_media_service, MediaController};
 use crate::services::notifications::{spawn_notification_service, NotificationController};
 use crate::services::system::{
-    adjust_monitor_brightness, brightness_level, BrightnessNotifications, capture_window_preview,
-    open_windows_settings, perform_session_action, prime_cpu_tracker, read_battery_state, read_lock_keys,
-    sample_sys_gauges, set_detected_gpu_name, set_power_profile,
-    spawn_network_and_bluetooth_services, spawn_weather_service, spawn_window_icons,
+    brightness_level, BrightnessController, BrightnessNotifications, capture_window_preview,
+    open_windows_settings, perform_session_action, prime_cpu_tracker, read_battery_state,
+    read_lock_keys, sample_sys_gauges, set_detected_gpu_name, set_power_profile,
+    spawn_brightness_service, spawn_network_and_bluetooth_services, spawn_weather_service,
+    spawn_window_icons,
 };
 use crate::services::tray::{dispatch_tray_click, explorer_tray_ready, spawn_tray_service, stop_tray_service};
 use crate::services::wallpaper::resolve_palette;
@@ -946,6 +948,7 @@ struct ShellApp {
     config: ShellConfig,
     palette: M3DarkPalette,
     wall_luminance: f32,
+    palette_generation: u64,
     glaze: GlazeState,
     audio: AudioState,
     media: MediaState,
@@ -966,6 +969,7 @@ struct ShellApp {
     audio_ctl: AudioController,
     media_ctl: MediaController,
     notif_ctl: NotificationController,
+    brightness_ctl: BrightnessController,
     // Per-monitor hosts
     hosts: Vec<MonitorHost>,
     _fullscreen_watcher: FullscreenWatcher,
@@ -994,19 +998,9 @@ impl ShellApp {
         } else {
             (M3DarkPalette::caelestia_default(), 0.18)
         };
+        let palette_generation = 1u64;
         if config.appearance.dynamic_wallpaper {
-            let app_cfg = config.appearance.clone();
-            let pal_tx = sender.clone();
-            std::thread::Builder::new()
-                .name("wallpaper-palette".into())
-                .spawn(move || {
-                    unsafe {
-                        let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-                    }
-                    let (pal, lum) = resolve_palette(&app_cfg);
-                    pal_tx.send(ShellEvent::PaletteUpdated { palette: pal, wall_luminance: lum });
-                })
-                .ok();
+            spawn_wallpaper_palette_resolve(config.appearance.clone(), sender.clone(), palette_generation);
         }
 
         let gfx = GraphicsEngine::new()?;
@@ -1021,6 +1015,7 @@ impl ShellApp {
         let audio_ctl = spawn_audio_service(sender.clone());
         let media_ctl = spawn_media_service(sender.clone());
         let notif_ctl = spawn_notification_service(sender.clone());
+        let brightness_ctl = spawn_brightness_service(sender.clone());
         spawn_network_and_bluetooth_services(sender.clone());
         spawn_weather_service(config.weather.clone(), sender.clone());
 
@@ -1049,6 +1044,7 @@ impl ShellApp {
             config,
             palette,
             wall_luminance,
+            palette_generation,
             glaze: GlazeState::default(),
             audio: AudioState::default(),
             media: MediaState::default(),
@@ -1068,6 +1064,7 @@ impl ShellApp {
             audio_ctl,
             media_ctl,
             notif_ctl,
+            brightness_ctl,
             hosts: Vec::new(),
             _fullscreen_watcher: FullscreenWatcher::new(),
             pending_monitor_rebuild: false,
@@ -1154,11 +1151,8 @@ impl ShellApp {
 
     fn rebuild_monitors(&mut self) -> Result<()> {
         self.destroy_hosts();
-        let result = self.create_hosts();
-        if result.is_ok() {
-            UI_TOPOLOGY_GENERATION.fetch_add(1, Ordering::AcqRel);
-        }
-        result
+        UI_TOPOLOGY_GENERATION.fetch_add(1, Ordering::AcqRel);
+        self.create_hosts()
     }
 
     fn create_hosts(&mut self) -> Result<()> {
@@ -1430,7 +1424,10 @@ impl ShellApp {
 
     fn handle_shell_event(&mut self, ev: ShellEvent) {
         match ev {
-            ShellEvent::PaletteUpdated { palette, wall_luminance } => {
+            ShellEvent::PaletteUpdated { generation, palette, wall_luminance } => {
+                if generation != self.palette_generation {
+                    return;
+                }
                 self.palette = palette;
                 self.wall_luminance = wall_luminance;
                 let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
@@ -1442,10 +1439,21 @@ impl ShellApp {
             }
             ShellEvent::ConfigReloaded(new_cfg) => {
                 self.config = *new_cfg;
-                let (pal, lum) = resolve_palette(&self.config.appearance);
-                self.palette = pal;
-                self.wall_luminance = lum;
-                let _ = self.rebuild_monitors();
+                self.palette_generation = self.palette_generation.wrapping_add(1);
+                if self.config.appearance.dynamic_wallpaper {
+                    spawn_wallpaper_palette_resolve(
+                        self.config.appearance.clone(),
+                        self.bus.sender(),
+                        self.palette_generation,
+                    );
+                } else {
+                    let (pal, lum) = resolve_palette(&self.config.appearance);
+                    self.palette = pal;
+                    self.wall_luminance = lum;
+                }
+                if let Err(err) = self.rebuild_monitors() {
+                    self.retry_device_recovery(err);
+                }
             }
             ShellEvent::GlazeUpdated(st) => {
                 let was_fullscreen = self.any_fullscreen();
@@ -1696,18 +1704,14 @@ impl ShellApp {
             }
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
             UiMsg::WallpaperChanged => {
-                let app_cfg = self.config.appearance.clone();
-                let pal_tx = self.bus.sender();
-                std::thread::Builder::new()
-                    .name("wallpaper-palette".into())
-                    .spawn(move || {
-                        unsafe {
-                            let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-                        }
-                        let (pal, lum) = resolve_palette(&app_cfg);
-                        pal_tx.send(ShellEvent::PaletteUpdated { palette: pal, wall_luminance: lum });
-                    })
-                    .ok();
+                if self.config.appearance.dynamic_wallpaper {
+                    self.palette_generation = self.palette_generation.wrapping_add(1);
+                    spawn_wallpaper_palette_resolve(
+                        self.config.appearance.clone(),
+                        self.bus.sender(),
+                        self.palette_generation,
+                    );
+                }
             }
             UiMsg::BrightnessChanged { hwnd, level } => {
                 let event = self.hosts.first_mut()
@@ -1956,8 +1960,8 @@ impl ShellApp {
                     }
                 } else if local_y < mon_h * 0.5 {
                     self.audio_ctl.delta_volume(if delta > 0 { 0.05 } else { -0.05 });
-                } else if let Some(pct) = adjust_monitor_brightness(hmon, if delta > 0 { 5 } else { -5 }) {
-                    self.handle_shell_event(ShellEvent::BrightnessUpdated { percent: pct, show_osd: true });
+                } else {
+                    self.brightness_ctl.adjust(hmon, if delta > 0 { 5 } else { -5 });
                 }
             }
             UiMsg::PanelClick { mon_idx, x, y, right, double_click } => {
@@ -2918,12 +2922,25 @@ fn ms_until_next_clock_tick(show_seconds: bool) -> u32 {
     }
 }
 
+fn spawn_wallpaper_palette_resolve(app_cfg: AppearanceConfig, pal_tx: EventSender, generation: u64) {
+    std::thread::Builder::new()
+        .name("wallpaper-palette".into())
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            let (pal, lum) = resolve_palette(&app_cfg);
+            pal_tx.send(ShellEvent::PaletteUpdated { generation, palette: pal, wall_luminance: lum });
+        })
+        .ok();
+}
+
 // Windows 11 provides a compositor clock independent of a particular swap chain.
 fn wait_for_frame() {
     use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
     unsafe {
         if DCompositionWaitForCompositorClock(None, 50) == u32::MAX {
-            let _ = DwmFlush();
+            std::thread::sleep(Duration::from_millis(16));
         }
     }
 }
@@ -3005,11 +3022,50 @@ fn capture_rect_png(rc: RECT, path: &PathBuf) -> Result<()> {
     if w <= 0 || h <= 0 {
         return Ok(());
     }
+    let Some(buf_len) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_OUTOFMEMORY,
+            "capture rectangle size overflow",
+        ));
+    };
     unsafe {
         let hdc_screen = GetDC(None);
+        if hdc_screen.is_invalid() {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "GetDC failed",
+            ));
+        }
         let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        if hdc_mem.is_invalid() {
+            ReleaseDC(None, hdc_screen);
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "CreateCompatibleDC failed",
+            ));
+        }
         let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
+        if hbm.is_invalid() {
+            let _ = DeleteDC(hdc_mem);
+            ReleaseDC(None, hdc_screen);
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "CreateCompatibleBitmap failed",
+            ));
+        }
         let old = SelectObject(hdc_mem, hbm.into());
+        if old.is_invalid() {
+            let _ = DeleteObject(hbm.into());
+            let _ = DeleteDC(hdc_mem);
+            ReleaseDC(None, hdc_screen);
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "SelectObject failed",
+            ));
+        }
         let _ = BitBlt(hdc_mem, 0, 0, w, h, Some(hdc_screen), rc.left, rc.top, SRCCOPY);
         let mut bmi: BITMAPINFO = zeroed();
         bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -3018,9 +3074,10 @@ fn capture_rect_png(rc: RECT, path: &PathBuf) -> Result<()> {
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB.0;
-        let mut pixels = vec![0u8; (w * h * 4) as usize];
-        GetDIBits(hdc_mem, hbm, 0, h as u32, Some(pixels.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
+        let mut pixels = vec![0u8; buf_len];
+        // GetDIBits requires the bitmap not be selected into a device context.
         SelectObject(hdc_mem, old);
+        GetDIBits(hdc_mem, hbm, 0, h as u32, Some(pixels.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
         let _ = DeleteObject(hbm.into());
         let _ = DeleteDC(hdc_mem);
         ReleaseDC(None, hdc_screen);
@@ -3097,6 +3154,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     install_safety_hooks();
+    if let Err(err) = run_main() {
+        log_fatal_error("main", &err);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run_main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     let verify_dir = args
         .iter()
@@ -3147,7 +3212,7 @@ fn main() -> Result<()> {
     unsafe { RegisterClassW(&wc) };
 
     let app = ShellApp::new(hinst, !no_appbar)?;
-    set_shutdown_wake_handle(app.bus.wake_handle());
+    set_shutdown_wake_handle(app.bus.wake_handle_ref());
 
     if let Some(dir) = verify_dir {
         app.run_verification_suite(dir, idle_secs, cycles)

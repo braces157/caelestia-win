@@ -7,9 +7,10 @@
 //! - On-demand System Gauges (CPU/RAM/Disk/Uptime — sampled ONLY while dashboard is open!)
 //! - Free Weather via Open-Meteo over native WinHTTP (zero external TLS crate bloat!)
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -375,6 +376,54 @@ pub fn adjust_monitor_brightness(hmon: isize, delta_pct: i32) -> Option<f32> {
         let _ = DestroyPhysicalMonitors(&mons);
         result_pct
     }
+}
+
+#[derive(Clone)]
+pub struct BrightnessController {
+    pending: Arc<(Mutex<VecDeque<(isize, i32)>>, Condvar)>,
+}
+
+impl BrightnessController {
+    pub fn adjust(&self, hmon: isize, delta_pct: i32) {
+        let (lock, cvar) = &*self.pending;
+        {
+            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, queued_delta)) = pending.iter_mut().find(|(m, _)| *m == hmon) {
+                *queued_delta = queued_delta.saturating_add(delta_pct);
+            } else {
+                pending.push_back((hmon, delta_pct));
+            }
+        }
+        cvar.notify_one();
+    }
+}
+
+pub fn spawn_brightness_service(sender: EventSender) -> BrightnessController {
+    let pending = Arc::new((Mutex::new(VecDeque::<(isize, i32)>::new()), Condvar::new()));
+    let worker_pending = pending.clone();
+    let _ = thread::Builder::new()
+        .name("brightness-ddc".into())
+        .spawn(move || {
+            let (lock, cvar) = &*worker_pending;
+            loop {
+                let (hmon, delta_pct) = {
+                    let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(job) = queue.pop_front() {
+                            break job;
+                        }
+                        queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                if let Some(percent) = adjust_monitor_brightness(hmon, delta_pct) {
+                    sender.send(ShellEvent::BrightnessUpdated {
+                        percent,
+                        show_osd: true,
+                    });
+                }
+            }
+        });
+    BrightnessController { pending }
 }
 
 // ============================================================================
@@ -768,7 +817,16 @@ pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<W
             return None;
         }
         let src_dc = CreateCompatibleDC(Some(screen_dc));
+        if src_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let src_bmp = CreateCompatibleBitmap(screen_dc, sw as i32, sh as i32);
+        if src_bmp.is_invalid() {
+            let _ = DeleteDC(src_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let old_src = SelectObject(src_dc, src_bmp.into());
 
         // PW_RENDERFULLCONTENT (2) captures DirectComposition/Electron/Chromium GPU windows on Win11!
@@ -782,7 +840,22 @@ pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<W
         }
 
         let dst_dc = CreateCompatibleDC(Some(screen_dc));
+        if dst_dc.is_invalid() {
+            let _ = SelectObject(src_dc, old_src);
+            let _ = DeleteObject(src_bmp.into());
+            let _ = DeleteDC(src_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let dst_bmp = CreateCompatibleBitmap(screen_dc, dw as i32, dh as i32);
+        if dst_bmp.is_invalid() {
+            let _ = DeleteDC(dst_dc);
+            let _ = SelectObject(src_dc, old_src);
+            let _ = DeleteObject(src_bmp.into());
+            let _ = DeleteDC(src_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let old_dst = SelectObject(dst_dc, dst_bmp.into());
         let _ = SetStretchBltMode(dst_dc, HALFTONE);
         let _ = SetBrushOrgEx(dst_dc, 0, 0, None);
@@ -801,9 +874,9 @@ pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<W
         bi.bmiHeader.biCompression = BI_RGB.0;
 
         let mut bgra = vec![0u8; (dw * dh * 4) as usize];
+        let _ = SelectObject(dst_dc, old_dst);
         let lines = GetDIBits(dst_dc, dst_bmp, 0, dh, Some(bgra.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
 
-        let _ = SelectObject(dst_dc, old_dst);
         let _ = DeleteObject(dst_bmp.into());
         let _ = DeleteDC(dst_dc);
         let _ = SelectObject(src_dc, old_src);
@@ -903,7 +976,7 @@ pub fn spawn_weather_service(cfg: WeatherConfig, sender: EventSender) {
     thread::Builder::new()
         .name("open-meteo".into())
         .spawn(move || {
-            let interval = Duration::from_secs(cfg.refresh_minutes.max(10) * 60);
+            let interval = Duration::from_secs(cfg.refresh_minutes.max(10).saturating_mul(60));
             let mut has_weather = false;
             loop {
                 if let Some(w) = fetch_open_meteo(&cfg) {

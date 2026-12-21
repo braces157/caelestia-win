@@ -30,7 +30,7 @@ use windows::UI::Composition::{
     CompositionPath, CompositionPathGeometry, CompositionStretch, CompositionSurfaceBrush,
     Compositor, ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE, D2D_SIZE_F,
 };
@@ -332,7 +332,9 @@ impl GraphicsEngine {
 
 pub fn is_device_lost_err(err: &windows::core::Error) -> bool {
     let code = err.code();
-    code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET
+    code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
+        || code == D2DERR_RECREATE_TARGET
 }
 
 struct Capsule {
