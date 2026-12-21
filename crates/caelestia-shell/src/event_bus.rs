@@ -39,6 +39,15 @@ impl EventSender {
         }
         sent
     }
+
+    /// Blocking send for off-thread workers whose result must not be dropped if the queue is full.
+    pub fn send_blocking(&self, ev: ShellEvent) -> bool {
+        let sent = self.tx.send(ev).is_ok();
+        unsafe {
+            let _ = SetEvent(HANDLE(self.wake_event.0 as *mut _));
+        }
+        sent
+    }
 }
 
 pub struct EventBus {

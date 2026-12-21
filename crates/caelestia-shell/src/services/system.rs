@@ -348,9 +348,37 @@ mod brightness_tests {
         assert_eq!(read(GUID::default(), 4, 75), None);
         assert_eq!(unsafe { brightness_level(std::ptr::null()) }, None);
     }
+
+    #[test]
+    fn brightness_steps_preserve_clamping_and_rounding_in_order() {
+        // At ceiling 100, +5 clamps to 100, then -5 reaches 95 (must not cancel to 100).
+        assert_eq!(apply_brightness_steps(0, 100, 100, &[5, -5]), Some(95));
+        // At floor 0, -5 clamps to 0, then +5 reaches 5.
+        assert_eq!(apply_brightness_steps(0, 0, 100, &[-5, 5]), Some(5));
+        // Non-100 span preserves per-step integer truncation.
+        assert_eq!(apply_brightness_steps(0, 10, 50, &[5, 5]), Some(14));
+        assert_eq!(apply_brightness_steps(10, 10, 10, &[5]), None);
+        assert_eq!(apply_brightness_steps(0, 50, 100, &[]), None);
+    }
 }
 
-pub fn adjust_monitor_brightness(hmon: isize, delta_pct: i32) -> Option<f32> {
+fn apply_brightness_steps(min_b: u32, cur_b: u32, max_b: u32, deltas: &[i32]) -> Option<u32> {
+    if max_b <= min_b || deltas.is_empty() {
+        return None;
+    }
+    let span = (max_b - min_b) as i64;
+    let mut cur = cur_b.clamp(min_b, max_b) as i64;
+    for &delta_pct in deltas {
+        let step = (span * delta_pct as i64) / 100;
+        cur = (cur + step).clamp(min_b as i64, max_b as i64);
+    }
+    Some(cur as u32)
+}
+
+fn adjust_monitor_brightness_steps(hmon: isize, deltas: &[i32]) -> Option<f32> {
+    if deltas.is_empty() {
+        return None;
+    }
     unsafe {
         let mut count = 0u32;
         if GetNumberOfPhysicalMonitorsFromHMONITOR(HMONITOR(hmon as *mut _), &mut count).is_err()
@@ -365,13 +393,11 @@ pub fn adjust_monitor_brightness(hmon: isize, delta_pct: i32) -> Option<f32> {
         let mut result_pct = None;
         let h_phys = mons[0].hPhysicalMonitor;
         let (mut min_b, mut cur_b, mut max_b) = (0u32, 0u32, 100u32);
-        if GetMonitorBrightness(h_phys, &mut min_b, &mut cur_b, &mut max_b) != 0 && max_b > min_b {
-            let span = (max_b - min_b) as i32;
-            let step = (span * delta_pct) / 100;
-            let next = (cur_b as i32 + step).clamp(min_b as i32, max_b as i32) as u32;
-            if SetMonitorBrightness(h_phys, next) != 0 {
-                result_pct = Some((next - min_b) as f32 / (max_b - min_b) as f32);
-            }
+        if GetMonitorBrightness(h_phys, &mut min_b, &mut cur_b, &mut max_b) != 0
+            && let Some(next) = apply_brightness_steps(min_b, cur_b, max_b, deltas)
+            && SetMonitorBrightness(h_phys, next) != 0
+        {
+            result_pct = Some((next - min_b) as f32 / (max_b - min_b) as f32);
         }
         let _ = DestroyPhysicalMonitors(&mons);
         result_pct
@@ -380,18 +406,22 @@ pub fn adjust_monitor_brightness(hmon: isize, delta_pct: i32) -> Option<f32> {
 
 #[derive(Clone)]
 pub struct BrightnessController {
-    pending: Arc<(Mutex<VecDeque<(isize, i32)>>, Condvar)>,
+    pending: Arc<(Mutex<VecDeque<(isize, Vec<i32>)>>, Condvar)>,
 }
 
 impl BrightnessController {
     pub fn adjust(&self, hmon: isize, delta_pct: i32) {
+        const MAX_PENDING_STEPS: usize = 64;
         let (lock, cvar) = &*self.pending;
         {
             let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, queued_delta)) = pending.iter_mut().find(|(m, _)| *m == hmon) {
-                *queued_delta = queued_delta.saturating_add(delta_pct);
+            if let Some((_, queued_deltas)) = pending.iter_mut().find(|(m, _)| *m == hmon) {
+                if queued_deltas.len() >= MAX_PENDING_STEPS {
+                    queued_deltas.remove(0);
+                }
+                queued_deltas.push(delta_pct);
             } else {
-                pending.push_back((hmon, delta_pct));
+                pending.push_back((hmon, vec![delta_pct]));
             }
         }
         cvar.notify_one();
@@ -399,14 +429,14 @@ impl BrightnessController {
 }
 
 pub fn spawn_brightness_service(sender: EventSender) -> BrightnessController {
-    let pending = Arc::new((Mutex::new(VecDeque::<(isize, i32)>::new()), Condvar::new()));
+    let pending = Arc::new((Mutex::new(VecDeque::<(isize, Vec<i32>)>::new()), Condvar::new()));
     let worker_pending = pending.clone();
     let _ = thread::Builder::new()
         .name("brightness-ddc".into())
         .spawn(move || {
             let (lock, cvar) = &*worker_pending;
             loop {
-                let (hmon, delta_pct) = {
+                let (hmon, deltas) = {
                     let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if let Some(job) = queue.pop_front() {
@@ -415,7 +445,7 @@ pub fn spawn_brightness_service(sender: EventSender) -> BrightnessController {
                         queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                if let Some(percent) = adjust_monitor_brightness(hmon, delta_pct) {
+                if let Some(percent) = adjust_monitor_brightness_steps(hmon, &deltas) {
                     sender.send(ShellEvent::BrightnessUpdated {
                         percent,
                         show_osd: true,

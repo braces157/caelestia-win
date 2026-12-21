@@ -15,11 +15,10 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     }
     let q_chars: Vec<char> = q.to_lowercase().chars().collect();
     let c_orig: Vec<char> = candidate.chars().collect();
-    let mut c_low: Vec<char> = Vec::new();
-    let mut c_meta: Vec<(usize, char)> = Vec::new();
+    let c_low: Vec<char> = candidate.to_lowercase().chars().collect();
+    let mut c_meta: Vec<(usize, char)> = Vec::with_capacity(c_low.len());
     for (orig_idx, orig_ch) in c_orig.iter().copied().enumerate() {
-        for lower_ch in orig_ch.to_lowercase() {
-            c_low.push(lower_ch);
+        for _ in orig_ch.to_lowercase() {
             c_meta.push((orig_idx, orig_ch));
         }
     }
@@ -35,8 +34,7 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
                 pts += 25;
             } else if prev_match == Some(ci - 1) {
                 pts += 15;
-            } else {
-                let (orig_idx, orig_ch) = c_meta[ci];
+            } else if let Some(&(orig_idx, orig_ch)) = c_meta.get(ci) {
                 if orig_idx > 0 {
                     let prev = c_orig[orig_idx - 1];
                     if prev == ' ' || prev == '-' || prev == '_' || (orig_ch.is_uppercase() && prev.is_lowercase()) {
@@ -103,5 +101,9 @@ mod tests {
         assert!(fuzzy_score("straße", "Straße").is_some());
         assert!(fuzzy_score("str", "Straße").is_some());
         assert!(fuzzy_score("strasse", "Straße").is_none());
+
+        // Greek final sigma lowercases contextually ("ΟΣ" -> "ος").
+        assert!(fuzzy_score("ΟΣ", "ΟΣ").is_some());
+        assert!(fuzzy_score("ος", "ΟΣ").is_some());
     }
 }

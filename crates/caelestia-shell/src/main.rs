@@ -2930,7 +2930,7 @@ fn spawn_wallpaper_palette_resolve(app_cfg: AppearanceConfig, pal_tx: EventSende
                 let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
             let (pal, lum) = resolve_palette(&app_cfg);
-            pal_tx.send(ShellEvent::PaletteUpdated { generation, palette: pal, wall_luminance: lum });
+            pal_tx.send_blocking(ShellEvent::PaletteUpdated { generation, palette: pal, wall_luminance: lum });
         })
         .ok();
 }
