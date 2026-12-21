@@ -360,6 +360,26 @@ mod brightness_tests {
         assert_eq!(apply_brightness_steps(10, 10, 10, &[5]), None);
         assert_eq!(apply_brightness_steps(0, 50, 100, &[]), None);
     }
+
+    #[test]
+    fn brightness_queue_preserves_all_steps_past_64_and_across_monitors() {
+        let mut queue = VecDeque::new();
+        enqueue_brightness_step(&mut queue, 1, 5);
+        for _ in 0..32 {
+            enqueue_brightness_step(&mut queue, 1, -5);
+            enqueue_brightness_step(&mut queue, 1, 5);
+        }
+        enqueue_brightness_step(&mut queue, 2, -5);
+
+        let (hmon1, deltas1) = queue.pop_front().unwrap();
+        assert_eq!(hmon1, 1);
+        assert_eq!(deltas1.len(), 65);
+        assert_eq!(apply_brightness_steps(0, 50, 100, &deltas1), Some(55));
+
+        let (hmon2, deltas2) = queue.pop_front().unwrap();
+        assert_eq!(hmon2, 2);
+        assert_eq!(deltas2, vec![-5]);
+    }
 }
 
 fn apply_brightness_steps(min_b: u32, cur_b: u32, max_b: u32, deltas: &[i32]) -> Option<u32> {
@@ -404,6 +424,14 @@ fn adjust_monitor_brightness_steps(hmon: isize, deltas: &[i32]) -> Option<f32> {
     }
 }
 
+fn enqueue_brightness_step(pending: &mut VecDeque<(isize, Vec<i32>)>, hmon: isize, delta_pct: i32) {
+    if let Some((_, queued_deltas)) = pending.iter_mut().find(|(m, _)| *m == hmon) {
+        queued_deltas.push(delta_pct);
+    } else {
+        pending.push_back((hmon, vec![delta_pct]));
+    }
+}
+
 #[derive(Clone)]
 pub struct BrightnessController {
     pending: Arc<(Mutex<VecDeque<(isize, Vec<i32>)>>, Condvar)>,
@@ -411,18 +439,10 @@ pub struct BrightnessController {
 
 impl BrightnessController {
     pub fn adjust(&self, hmon: isize, delta_pct: i32) {
-        const MAX_PENDING_STEPS: usize = 64;
         let (lock, cvar) = &*self.pending;
         {
             let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, queued_deltas)) = pending.iter_mut().find(|(m, _)| *m == hmon) {
-                if queued_deltas.len() >= MAX_PENDING_STEPS {
-                    queued_deltas.remove(0);
-                }
-                queued_deltas.push(delta_pct);
-            } else {
-                pending.push_back((hmon, vec![delta_pct]));
-            }
+            enqueue_brightness_step(&mut pending, hmon, delta_pct);
         }
         cvar.notify_one();
     }
