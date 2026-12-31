@@ -23,6 +23,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
     KEY_READ, REG_SZ,
 };
+use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ActivateKeyboardLayout, GetKeyboardLayout, GetKeyboardLayoutList, HKL, KLF_SETFORPROCESS,
 };
@@ -52,19 +53,29 @@ struct PendingSwitch {
     target_hwnd: usize,
     hkl: usize,
     expires_at: Instant,
+    /// `true` only when a single switch was posted from a different confirmed layout.
+    /// When `false` (multiple switches posted back-to-back), observing `confirmed == hkl`
+    /// may reflect the pre-switch state while earlier messages are still queued, so the
+    /// pending state remains authoritative until `expires_at` or a target window change.
+    unambiguous: bool,
 }
 
 impl PendingSwitch {
-    fn new(target: Option<HWND>, hkl: usize, now: Instant) -> Self {
+    fn new(target: Option<HWND>, hkl: usize, now: Instant, unambiguous: bool) -> Self {
         Self {
             target_hwnd: target.map_or(0, |h| h.0 as usize),
             hkl,
             expires_at: now + PENDING_SWITCH_TTL,
+            unambiguous,
         }
     }
 
     fn matches_target(&self, target: Option<HWND>) -> bool {
         self.target_hwnd == target.map_or(0, |h| h.0 as usize)
+    }
+
+    fn is_live_for(&self, target: Option<HWND>, now: Instant) -> bool {
+        now < self.expires_at && self.matches_target(target)
     }
 }
 
@@ -78,10 +89,8 @@ fn reconcile_pending_active(
     now: Instant,
 ) -> usize {
     if let Some(p) = *pending {
-        let valid = now < p.expires_at
-            && p.matches_target(target)
-            && layouts.iter().any(|e| e.hkl == p.hkl);
-        if !valid || confirmed_hkl == p.hkl {
+        let valid = p.is_live_for(target, now) && layouts.iter().any(|e| e.hkl == p.hkl);
+        if !valid || (p.unambiguous && confirmed_hkl == p.hkl) {
             *pending = None;
             return confirmed_hkl;
         }
@@ -225,7 +234,7 @@ pub fn next_layout_hkl(
 pub fn read_keyboard_layout_state() -> KeyboardLayoutState {
     let mut cache = LayoutMetadataCache::default();
     let mut last_fg = None;
-    sample_state(&mut last_fg, &mut cache)
+    sample_state(&mut last_fg, 0, &mut cache)
 }
 
 /// Spawns the background keyboard layout watcher/switcher thread.
@@ -245,9 +254,13 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
         .spawn(move || {
             let mut cache = LayoutMetadataCache::default();
             let mut last_fg: Option<HWND> = None;
+            let mut last_known_hkl = 0usize;
             let mut last_sent: Option<KeyboardLayoutState> = None;
             let mut pending_switch: Option<PendingSwitch> = None;
-            let initial = sample_state(&mut last_fg, &mut cache);
+            let initial = sample_state(&mut last_fg, last_known_hkl, &mut cache);
+            if initial.active_hkl != 0 {
+                last_known_hkl = initial.active_hkl;
+            }
             if !initial.short_label.is_empty() {
                 deliver_if_changed(&tx, &mut last_sent, initial);
             }
@@ -291,16 +304,21 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
                     match cmd {
                         Command::Refresh => {}
                         Command::Select(hkl) => {
+                            let now = Instant::now();
                             let target = resolve_target_hwnd(&mut last_fg);
+                            let current = sample_state(&mut last_fg, last_known_hkl, &mut cache);
+                            let had_pending = pending_switch.is_some_and(|p| p.is_live_for(target, now));
                             if request_layout_switch(target, Some(hkl), true) {
-                                pending_switch = Some(PendingSwitch::new(target, hkl, Instant::now()));
+                                let unambiguous = !had_pending && hkl != current.active_hkl;
+                                pending_switch = Some(PendingSwitch::new(target, hkl, now, unambiguous));
                                 switched = true;
                             }
                         }
                         Command::Cycle { forward } => {
                             let now = Instant::now();
                             let target = resolve_target_hwnd(&mut last_fg);
-                            let current = sample_state(&mut last_fg, &mut cache);
+                            let current = sample_state(&mut last_fg, last_known_hkl, &mut cache);
+                            let had_pending = pending_switch.is_some_and(|p| p.is_live_for(target, now));
                             let base_hkl = reconcile_pending_active(
                                 &mut pending_switch,
                                 target,
@@ -311,7 +329,8 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
                             let next = next_layout_hkl(&current.layouts, base_hkl, forward);
                             if request_layout_switch(target, next, forward) {
                                 if let Some(hkl) = next {
-                                    pending_switch = Some(PendingSwitch::new(target, hkl, now));
+                                    let unambiguous = !had_pending && hkl != current.active_hkl;
+                                    pending_switch = Some(PendingSwitch::new(target, hkl, now, unambiguous));
                                 }
                                 switched = true;
                             }
@@ -326,7 +345,10 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
                     }
                 }
 
-                let next_state = sample_state(&mut last_fg, &mut cache);
+                let next_state = sample_state(&mut last_fg, last_known_hkl, &mut cache);
+                if next_state.active_hkl != 0 {
+                    last_known_hkl = next_state.active_hkl;
+                }
                 let current_target = resolve_target_hwnd(&mut last_fg);
                 let _ = reconcile_pending_active(
                     &mut pending_switch,
@@ -344,10 +366,11 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
 
 fn sample_state(
     last_fg: &mut Option<HWND>,
+    fallback_hkl: usize,
     cache: &mut LayoutMetadataCache,
 ) -> KeyboardLayoutState {
     let target_hwnd = resolve_target_hwnd(last_fg);
-    let active_hkl = read_active_hkl(target_hwnd);
+    let active_hkl = read_active_hkl(target_hwnd, fallback_hkl);
     let raw_list = read_hkl_list();
 
     let mut layouts = Vec::with_capacity(raw_list.len().max(1));
@@ -422,16 +445,29 @@ fn resolve_target_hwnd(last_fg: &mut Option<HWND>) -> Option<HWND> {
     None
 }
 
-/// Resolves the real input-bearing window and thread ID for `hwnd` (handles UWP `ApplicationFrameWindow`).
+/// Resolves `(message_hwnd, layout_tid)` for `hwnd`.
+///
+/// - For UWP `ApplicationFrameWindow`, redirects both message delivery and layout lookup to
+///   the child `Windows.UI.Core.CoreWindow` thread.
+/// - For classic `ConsoleWindowClass` (conhost), `GetWindowThreadProcessId(hwnd)` reports the
+///   attached client thread instead of conhost's UI thread; read layout from the thread owning
+///   `ImmGetDefaultIMEWnd(hwnd)` while keeping switch messages targeted at `hwnd` itself.
 fn resolve_input_target(hwnd: HWND) -> (HWND, u32) {
     let mut fg_pid = 0u32;
     let fg_tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut fg_pid)) };
+    let class = window_class_name(hwnd);
 
-    // UWP apps are wrapped in `ApplicationFrameWindow` owned by ApplicationFrameHost.exe;
-    // the actual keyboard layout lives on the child `Windows.UI.Core.CoreWindow` thread.
-    if window_class_name(hwnd) == "ApplicationFrameWindow" {
+    if class == "ApplicationFrameWindow" {
         if let Some((child_hwnd, child_tid)) = find_uwp_core_child(hwnd, fg_pid) {
             return (child_hwnd, child_tid);
+        }
+    } else if class == "ConsoleWindowClass" {
+        let ime_hwnd = unsafe { ImmGetDefaultIMEWnd(hwnd) };
+        if !ime_hwnd.is_invalid() {
+            let ime_tid = unsafe { GetWindowThreadProcessId(ime_hwnd, None) };
+            if ime_tid != 0 {
+                return (hwnd, ime_tid);
+            }
         }
     }
 
@@ -496,11 +532,19 @@ fn find_uwp_core_child(parent: HWND, parent_pid: u32) -> Option<(HWND, u32)> {
     search.core_match.or(search.other_pid_match)
 }
 
-fn read_active_hkl(target_hwnd: Option<HWND>) -> usize {
-    let tid = target_hwnd.map(|h| resolve_input_target(h).1).unwrap_or(0);
-    let hkl = unsafe { GetKeyboardLayout(tid) };
-    if !hkl.is_invalid() {
-        return hkl.0 as usize;
+fn read_active_hkl(target_hwnd: Option<HWND>, fallback_hkl: usize) -> usize {
+    if let Some(hwnd) = target_hwnd {
+        let tid = resolve_input_target(hwnd).1;
+        if tid != 0 {
+            let hkl = unsafe { GetKeyboardLayout(tid) };
+            if !hkl.is_invalid() {
+                return hkl.0 as usize;
+            }
+        }
+        // Retain the last known layout rather than substituting our worker thread's HKL.
+        if fallback_hkl != 0 {
+            return fallback_hkl;
+        }
     }
     unsafe { GetKeyboardLayout(0) }.0 as usize
 }
@@ -818,35 +862,71 @@ mod tests {
         let t0 = Instant::now();
         let mut pending = None;
 
-        // First queued forward cycle from confirmed A -> requests B.
+        // First queued forward cycle from confirmed A -> requests B (unambiguous).
         let base1 = reconcile_pending_active(&mut pending, win_a, 0x0409, &list, t0);
         let step1 = next_layout_hkl(&list, base1, true).unwrap();
         assert_eq!(step1, 0x042A);
-        pending = Some(PendingSwitch::new(win_a, step1, t0));
+        pending = Some(PendingSwitch::new(win_a, step1, t0, true));
 
         // Second queued forward cycle before win_a processes B (still reports A) -> requests C.
         let t1 = t0 + Duration::from_millis(20);
+        let had_pending = pending.is_some_and(|p| p.is_live_for(win_a, t1));
         let base2 = reconcile_pending_active(&mut pending, win_a, 0x0409, &list, t1);
         let step2 = next_layout_hkl(&list, base2, true).unwrap();
         assert_eq!(step2, 0x0804);
-        pending = Some(PendingSwitch::new(win_a, step2, t1));
-
-        // Once win_a confirms C, pending state clears.
-        let confirmed = reconcile_pending_active(&mut pending, win_a, 0x0804, &list, t1 + Duration::from_millis(30));
-        assert_eq!(confirmed, 0x0804);
-        assert!(pending.is_none());
+        pending = Some(PendingSwitch::new(win_a, step2, t1, !had_pending));
 
         // Switching to a different target window invalidates stale pending state.
-        pending = Some(PendingSwitch::new(win_a, 0x042A, t1));
         let other = reconcile_pending_active(&mut pending, win_b, 0x0409, &list, t1 + Duration::from_millis(10));
         assert_eq!(other, 0x0409);
         assert!(pending.is_none());
 
+        // Single unambiguous switch clears immediately once confirmed.
+        pending = Some(PendingSwitch::new(win_a, 0x0804, t1, true));
+        let confirmed = reconcile_pending_active(&mut pending, win_a, 0x0804, &list, t1 + Duration::from_millis(30));
+        assert_eq!(confirmed, 0x0804);
+        assert!(pending.is_none());
+
         // Expiring past PENDING_SWITCH_TTL falls back to confirmed HKL.
-        pending = Some(PendingSwitch::new(win_a, 0x042A, t1));
+        pending = Some(PendingSwitch::new(win_a, 0x042A, t1, false));
         let expired = reconcile_pending_active(&mut pending, win_a, 0x0409, &list, t1 + PENDING_SWITCH_TTL);
         assert_eq!(expired, 0x0409);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn rapid_three_forward_cycles_on_two_layouts_finish_on_second_layout() {
+        let list = vec![entry(0x0409, "EN"), entry(0x042A, "VI")];
+        let win_a = Some(HWND(0x1001 as *mut std::ffi::c_void));
+        let t0 = Instant::now();
+        let mut pending = None;
+
+        // 1. Active A -> cycle 1 posts B (unambiguous).
+        let had1 = pending.is_some_and(|p: PendingSwitch| p.is_live_for(win_a, t0));
+        let base1 = reconcile_pending_active(&mut pending, win_a, 0x0409, &list, t0);
+        let step1 = next_layout_hkl(&list, base1, true).unwrap();
+        assert_eq!(step1, 0x042A);
+        pending = Some(PendingSwitch::new(win_a, step1, t0, !had1 && step1 != 0x0409));
+
+        // 2. Cycle 2 before B is processed (still observing A) -> posts A (ambiguous, stays until TTL).
+        let t1 = t0 + Duration::from_millis(10);
+        let had2 = pending.is_some_and(|p| p.is_live_for(win_a, t1));
+        let base2 = reconcile_pending_active(&mut pending, win_a, 0x0409, &list, t1);
+        let step2 = next_layout_hkl(&list, base2, true).unwrap();
+        assert_eq!(step2, 0x0409);
+        pending = Some(PendingSwitch::new(win_a, step2, t1, !had2 && step2 != 0x0409));
+
+        // 3. Post-batch sample still observes A: must NOT clear pending A while B may still be queued.
+        let still_pending = reconcile_pending_active(&mut pending, win_a, 0x0409, &list, t1 + Duration::from_millis(5));
+        assert_eq!(still_pending, 0x0409);
+        assert!(pending.is_some());
+
+        // 4. Target applies B while queued A is still in flight; cycle 3 arrives and sees B.
+        // Because pending A is still authoritative, cycle 3 steps from A -> posts B.
+        let t2 = t1 + Duration::from_millis(20);
+        let base3 = reconcile_pending_active(&mut pending, win_a, 0x042A, &list, t2);
+        let step3 = next_layout_hkl(&list, base3, true).unwrap();
+        assert_eq!(step3, 0x042A);
     }
 
     #[test]
