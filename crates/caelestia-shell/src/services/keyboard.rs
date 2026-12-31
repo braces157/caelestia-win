@@ -234,7 +234,7 @@ pub fn next_layout_hkl(
 pub fn read_keyboard_layout_state() -> KeyboardLayoutState {
     let mut cache = LayoutMetadataCache::default();
     let mut last_fg = None;
-    sample_state(&mut last_fg, 0, &mut cache)
+    sample_state(&mut last_fg, 0, &mut cache).0
 }
 
 /// Spawns the background keyboard layout watcher/switcher thread.
@@ -257,9 +257,9 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
             let mut last_known_hkl = 0usize;
             let mut last_sent: Option<KeyboardLayoutState> = None;
             let mut pending_switch: Option<PendingSwitch> = None;
-            let initial = sample_state(&mut last_fg, last_known_hkl, &mut cache);
-            if initial.active_hkl != 0 {
-                last_known_hkl = initial.active_hkl;
+            let (initial, confirmed_hkl) = sample_state(&mut last_fg, last_known_hkl, &mut cache);
+            if confirmed_hkl != 0 {
+                last_known_hkl = confirmed_hkl;
             }
             if !initial.short_label.is_empty() {
                 deliver_if_changed(&tx, &mut last_sent, initial);
@@ -306,10 +306,15 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
                         Command::Select(hkl) => {
                             let now = Instant::now();
                             let target = resolve_target_hwnd(&mut last_fg);
-                            let current = sample_state(&mut last_fg, last_known_hkl, &mut cache);
+                            let (_, confirmed_hkl) =
+                                sample_state(&mut last_fg, last_known_hkl, &mut cache);
+                            if confirmed_hkl != 0 {
+                                last_known_hkl = confirmed_hkl;
+                            }
                             let had_pending = pending_switch.is_some_and(|p| p.is_live_for(target, now));
                             if request_layout_switch(target, Some(hkl), true) {
-                                let unambiguous = !had_pending && hkl != current.active_hkl;
+                                let unambiguous =
+                                    !had_pending && confirmed_hkl != 0 && hkl != confirmed_hkl;
                                 pending_switch = Some(PendingSwitch::new(target, hkl, now, unambiguous));
                                 switched = true;
                             }
@@ -317,19 +322,25 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
                         Command::Cycle { forward } => {
                             let now = Instant::now();
                             let target = resolve_target_hwnd(&mut last_fg);
-                            let current = sample_state(&mut last_fg, last_known_hkl, &mut cache);
+                            let (current, confirmed_hkl) =
+                                sample_state(&mut last_fg, last_known_hkl, &mut cache);
+                            if confirmed_hkl != 0 {
+                                last_known_hkl = confirmed_hkl;
+                            }
                             let had_pending = pending_switch.is_some_and(|p| p.is_live_for(target, now));
-                            let base_hkl = reconcile_pending_active(
+                            let reconciled = reconcile_pending_active(
                                 &mut pending_switch,
                                 target,
-                                current.active_hkl,
+                                confirmed_hkl,
                                 &current.layouts,
                                 now,
                             );
+                            let base_hkl = if reconciled != 0 { reconciled } else { current.active_hkl };
                             let next = next_layout_hkl(&current.layouts, base_hkl, forward);
                             if request_layout_switch(target, next, forward) {
                                 if let Some(hkl) = next {
-                                    let unambiguous = !had_pending && hkl != current.active_hkl;
+                                    let unambiguous =
+                                        !had_pending && confirmed_hkl != 0 && hkl != confirmed_hkl;
                                     pending_switch = Some(PendingSwitch::new(target, hkl, now, unambiguous));
                                 }
                                 switched = true;
@@ -345,15 +356,16 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
                     }
                 }
 
-                let next_state = sample_state(&mut last_fg, last_known_hkl, &mut cache);
-                if next_state.active_hkl != 0 {
-                    last_known_hkl = next_state.active_hkl;
+                let (next_state, confirmed_hkl) =
+                    sample_state(&mut last_fg, last_known_hkl, &mut cache);
+                if confirmed_hkl != 0 {
+                    last_known_hkl = confirmed_hkl;
                 }
                 let current_target = resolve_target_hwnd(&mut last_fg);
                 let _ = reconcile_pending_active(
                     &mut pending_switch,
                     current_target,
-                    next_state.active_hkl,
+                    confirmed_hkl,
                     &next_state.layouts,
                     Instant::now(),
                 );
@@ -364,15 +376,26 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
     KeyboardLayoutController { inner }
 }
 
+/// Samples the foreground target's layout snapshot, returning `(state, confirmed_hkl)`.
+/// `confirmed_hkl` is `0` when an external target's layout could not be read and no
+/// `fallback_hkl` existed, so callers do not cache a synthetic `layouts.first()` entry.
 fn sample_state(
     last_fg: &mut Option<HWND>,
     fallback_hkl: usize,
     cache: &mut LayoutMetadataCache,
-) -> KeyboardLayoutState {
+) -> (KeyboardLayoutState, usize) {
     let target_hwnd = resolve_target_hwnd(last_fg);
     let active_hkl = read_active_hkl(target_hwnd, fallback_hkl);
     let raw_list = read_hkl_list();
+    let state = build_layout_state(active_hkl, raw_list, cache);
+    (state, active_hkl)
+}
 
+fn build_layout_state(
+    active_hkl: usize,
+    raw_list: Vec<usize>,
+    cache: &mut LayoutMetadataCache,
+) -> KeyboardLayoutState {
     let mut layouts = Vec::with_capacity(raw_list.len().max(1));
     for hkl in raw_list {
         if hkl != 0 && !layouts.iter().any(|e: &KeyboardLayoutEntry| e.hkl == hkl) {
@@ -463,12 +486,14 @@ fn resolve_input_target(hwnd: HWND) -> (HWND, u32) {
         }
     } else if class == "ConsoleWindowClass" {
         let ime_hwnd = unsafe { ImmGetDefaultIMEWnd(hwnd) };
-        if !ime_hwnd.is_invalid() {
-            let ime_tid = unsafe { GetWindowThreadProcessId(ime_hwnd, None) };
-            if ime_tid != 0 {
-                return (hwnd, ime_tid);
-            }
-        }
+        let ime_tid = if !ime_hwnd.is_invalid() {
+            unsafe { GetWindowThreadProcessId(ime_hwnd, None) }
+        } else {
+            0
+        };
+        // Never fall back to the attached console client thread (`fg_tid`), which can
+        // report a stale or zero HKL. Keep switch messages targeted at `hwnd` itself.
+        return resolve_console_input_target(hwnd, ime_tid);
     }
 
     // Check focused child window on the foreground thread if available.
@@ -532,19 +557,23 @@ fn find_uwp_core_child(parent: HWND, parent_pid: u32) -> Option<(HWND, u32)> {
     search.core_match.or(search.other_pid_match)
 }
 
+fn resolve_console_input_target(hwnd: HWND, ime_tid: u32) -> (HWND, u32) {
+    (hwnd, ime_tid)
+}
+
+fn pick_external_hkl(observed_hkl: Option<usize>, fallback_hkl: usize) -> usize {
+    observed_hkl.filter(|&hkl| hkl != 0).unwrap_or(fallback_hkl)
+}
+
 fn read_active_hkl(target_hwnd: Option<HWND>, fallback_hkl: usize) -> usize {
     if let Some(hwnd) = target_hwnd {
         let tid = resolve_input_target(hwnd).1;
-        if tid != 0 {
-            let hkl = unsafe { GetKeyboardLayout(tid) };
-            if !hkl.is_invalid() {
-                return hkl.0 as usize;
-            }
-        }
-        // Retain the last known layout rather than substituting our worker thread's HKL.
-        if fallback_hkl != 0 {
-            return fallback_hkl;
-        }
+        let observed = (tid != 0)
+            .then(|| unsafe { GetKeyboardLayout(tid) })
+            .filter(|hkl| !hkl.is_invalid())
+            .map(|hkl| hkl.0 as usize);
+        // Never substitute our worker thread's own HKL for an external target.
+        return pick_external_hkl(observed, fallback_hkl);
     }
     unsafe { GetKeyboardLayout(0) }.0 as usize
 }
@@ -961,6 +990,29 @@ mod tests {
         bus.drain(&mut drained);
         assert_eq!(drained.len(), 1);
         assert!(matches!(drained[0], ShellEvent::KeyboardLayoutUpdated(ref kb) if kb == &state));
+    }
+
+    #[test]
+    fn console_target_never_falls_back_to_client_thread_or_worker_hkl() {
+        let conhost = HWND(0x3003 as *mut std::ffi::c_void);
+        assert_eq!(resolve_console_input_target(conhost, 4242), (conhost, 4242));
+        // When ImmGetDefaultIMEWnd fails (ime_tid == 0), keep switch target at conhost
+        // and report tid 0 so read_active_hkl does not query the console client thread.
+        assert_eq!(resolve_console_input_target(conhost, 0), (conhost, 0));
+
+        // External target read failure keeps last known non-zero HKL, or 0 if none exists.
+        assert_eq!(pick_external_hkl(Some(0x042A_042A), 0x0409_0409), 0x042A_042A);
+        assert_eq!(pick_external_hkl(None, 0x0409_0409), 0x0409_0409);
+        assert_eq!(pick_external_hkl(Some(0), 0x0409_0409), 0x0409_0409);
+        assert_eq!(pick_external_hkl(None, 0), 0);
+        assert_eq!(pick_external_hkl(Some(0), 0), 0);
+
+        // Building a snapshot when active_hkl == 0 displays the first layout without
+        // mutating the caller's confirmed HKL tracking.
+        let mut cache = LayoutMetadataCache::default();
+        let state = build_layout_state(0, vec![0x0409_0409, 0x042A_042A], &mut cache);
+        assert_eq!(state.active_hkl, 0x0409_0409);
+        assert_eq!(state.layouts.len(), 2);
     }
 
     #[test]
