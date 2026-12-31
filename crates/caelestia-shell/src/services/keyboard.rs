@@ -44,6 +44,66 @@ const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Follow-up confirmation delay after posting `WM_INPUTLANGCHANGEREQUEST`.
 const SWITCH_CONFIRM_DELAY: Duration = Duration::from_millis(75);
 
+/// How long an in-flight layout switch stays pending while the target window processes it.
+const PENDING_SWITCH_TTL: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingSwitch {
+    target_hwnd: usize,
+    hkl: usize,
+    expires_at: Instant,
+}
+
+impl PendingSwitch {
+    fn new(target: Option<HWND>, hkl: usize, now: Instant) -> Self {
+        Self {
+            target_hwnd: target.map_or(0, |h| h.0 as usize),
+            hkl,
+            expires_at: now + PENDING_SWITCH_TTL,
+        }
+    }
+
+    fn matches_target(&self, target: Option<HWND>) -> bool {
+        self.target_hwnd == target.map_or(0, |h| h.0 as usize)
+    }
+}
+
+/// Reconciles an in-flight layout switch against the observed target window and active `HKL`,
+/// returning the effective active `HKL` to step from on successive `Cycle` commands.
+fn reconcile_pending_active(
+    pending: &mut Option<PendingSwitch>,
+    target: Option<HWND>,
+    confirmed_hkl: usize,
+    layouts: &[KeyboardLayoutEntry],
+    now: Instant,
+) -> usize {
+    if let Some(p) = *pending {
+        let valid = now < p.expires_at
+            && p.matches_target(target)
+            && layouts.iter().any(|e| e.hkl == p.hkl);
+        if !valid || confirmed_hkl == p.hkl {
+            *pending = None;
+            return confirmed_hkl;
+        }
+        return p.hkl;
+    }
+    confirmed_hkl
+}
+
+/// Delivers `next_state` only when it differs from `last_sent`, advancing `last_sent`
+/// only if `EventSender::try_send` accepted the event into the queue.
+fn deliver_if_changed(
+    tx: &EventSender,
+    last_sent: &mut Option<KeyboardLayoutState>,
+    next_state: KeyboardLayoutState,
+) {
+    if last_sent.as_ref() != Some(&next_state)
+        && tx.try_send(ShellEvent::KeyboardLayoutUpdated(next_state.clone()))
+    {
+        *last_sent = Some(next_state);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Command {
     Refresh,
@@ -185,9 +245,11 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
         .spawn(move || {
             let mut cache = LayoutMetadataCache::default();
             let mut last_fg: Option<HWND> = None;
-            let mut last_sent = sample_state(&mut last_fg, &mut cache);
-            if !last_sent.short_label.is_empty() {
-                tx.send(ShellEvent::KeyboardLayoutUpdated(last_sent.clone()));
+            let mut last_sent: Option<KeyboardLayoutState> = None;
+            let mut pending_switch: Option<PendingSwitch> = None;
+            let initial = sample_state(&mut last_fg, &mut cache);
+            if !initial.short_label.is_empty() {
+                deliver_if_changed(&tx, &mut last_sent, initial);
             }
 
             let mut cmds = Vec::with_capacity(4);
@@ -231,14 +293,26 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
                         Command::Select(hkl) => {
                             let target = resolve_target_hwnd(&mut last_fg);
                             if request_layout_switch(target, Some(hkl), true) {
+                                pending_switch = Some(PendingSwitch::new(target, hkl, Instant::now()));
                                 switched = true;
                             }
                         }
                         Command::Cycle { forward } => {
-                            let current = sample_state(&mut last_fg, &mut cache);
-                            let next = next_layout_hkl(&current.layouts, current.active_hkl, forward);
+                            let now = Instant::now();
                             let target = resolve_target_hwnd(&mut last_fg);
+                            let current = sample_state(&mut last_fg, &mut cache);
+                            let base_hkl = reconcile_pending_active(
+                                &mut pending_switch,
+                                target,
+                                current.active_hkl,
+                                &current.layouts,
+                                now,
+                            );
+                            let next = next_layout_hkl(&current.layouts, base_hkl, forward);
                             if request_layout_switch(target, next, forward) {
+                                if let Some(hkl) = next {
+                                    pending_switch = Some(PendingSwitch::new(target, hkl, now));
+                                }
                                 switched = true;
                             }
                         }
@@ -253,10 +327,15 @@ pub fn spawn_keyboard_layout_service(tx: EventSender) -> KeyboardLayoutControlle
                 }
 
                 let next_state = sample_state(&mut last_fg, &mut cache);
-                if next_state != last_sent {
-                    last_sent = next_state.clone();
-                    tx.send(ShellEvent::KeyboardLayoutUpdated(next_state));
-                }
+                let current_target = resolve_target_hwnd(&mut last_fg);
+                let _ = reconcile_pending_active(
+                    &mut pending_switch,
+                    current_target,
+                    next_state.active_hkl,
+                    &next_state.layouts,
+                    Instant::now(),
+                );
+                deliver_if_changed(&tx, &mut last_sent, next_state);
             }
         });
 
@@ -729,6 +808,79 @@ mod tests {
         assert_eq!(next_layout_hkl(&list, 0x9999, true), Some(0x0409));
         assert_eq!(next_layout_hkl(&list[..1], 0x0409, true), None);
         assert_eq!(next_layout_hkl(&[], 0x0409, true), None);
+    }
+
+    #[test]
+    fn queued_cycles_advance_through_pending_switch_and_reconcile() {
+        let list = vec![entry(0x0409, "EN"), entry(0x042A, "VI"), entry(0x0804, "ZH")];
+        let win_a = Some(HWND(0x1001 as *mut std::ffi::c_void));
+        let win_b = Some(HWND(0x2002 as *mut std::ffi::c_void));
+        let t0 = Instant::now();
+        let mut pending = None;
+
+        // First queued forward cycle from confirmed A -> requests B.
+        let base1 = reconcile_pending_active(&mut pending, win_a, 0x0409, &list, t0);
+        let step1 = next_layout_hkl(&list, base1, true).unwrap();
+        assert_eq!(step1, 0x042A);
+        pending = Some(PendingSwitch::new(win_a, step1, t0));
+
+        // Second queued forward cycle before win_a processes B (still reports A) -> requests C.
+        let t1 = t0 + Duration::from_millis(20);
+        let base2 = reconcile_pending_active(&mut pending, win_a, 0x0409, &list, t1);
+        let step2 = next_layout_hkl(&list, base2, true).unwrap();
+        assert_eq!(step2, 0x0804);
+        pending = Some(PendingSwitch::new(win_a, step2, t1));
+
+        // Once win_a confirms C, pending state clears.
+        let confirmed = reconcile_pending_active(&mut pending, win_a, 0x0804, &list, t1 + Duration::from_millis(30));
+        assert_eq!(confirmed, 0x0804);
+        assert!(pending.is_none());
+
+        // Switching to a different target window invalidates stale pending state.
+        pending = Some(PendingSwitch::new(win_a, 0x042A, t1));
+        let other = reconcile_pending_active(&mut pending, win_b, 0x0409, &list, t1 + Duration::from_millis(10));
+        assert_eq!(other, 0x0409);
+        assert!(pending.is_none());
+
+        // Expiring past PENDING_SWITCH_TTL falls back to confirmed HKL.
+        pending = Some(PendingSwitch::new(win_a, 0x042A, t1));
+        let expired = reconcile_pending_active(&mut pending, win_a, 0x0409, &list, t1 + PENDING_SWITCH_TTL);
+        assert_eq!(expired, 0x0409);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn deliver_if_changed_retries_when_event_bus_is_full() {
+        let bus = crate::event_bus::EventBus::new(1).expect("create test EventBus");
+        let tx = bus.sender();
+        // Saturate the 1-slot queue.
+        assert!(tx.try_send(ShellEvent::ClockTick));
+
+        let state = KeyboardLayoutState {
+            active_hkl: 0x042A,
+            short_label: "VI".into(),
+            language_name: "Vietnamese".into(),
+            layout_name: "Vietnamese".into(),
+            layouts: vec![entry(0x042A, "VI")],
+        };
+        let mut last_sent = None;
+
+        // Queue is full: delivery fails and last_sent must remain unset.
+        deliver_if_changed(&tx, &mut last_sent, state.clone());
+        assert!(last_sent.is_none());
+
+        // Drain the queue: subsequent retry succeeds and records last_sent.
+        let mut drained = Vec::new();
+        bus.drain(&mut drained);
+        assert_eq!(drained.len(), 1);
+
+        deliver_if_changed(&tx, &mut last_sent, state.clone());
+        assert_eq!(last_sent.as_ref(), Some(&state));
+
+        drained.clear();
+        bus.drain(&mut drained);
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(drained[0], ShellEvent::KeyboardLayoutUpdated(ref kb) if kb == &state));
     }
 
     #[test]
