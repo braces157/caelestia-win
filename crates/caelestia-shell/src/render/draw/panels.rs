@@ -42,6 +42,14 @@ const TRAY_ICON: f32 = 16.;
 const OUTPUT_ROWS: usize = 6;
 const OUTPUT_ROW: f32 = 42.;
 
+/// Keyboard layouts listed in the layout picker popup.
+const LAYOUT_ROWS: usize = 6;
+const LAYOUT_ROW: f32 = 46.;
+const LAYOUT_ROW_H: f32 = 42.;
+const LAYOUT_LIST_TOP: f32 = 98.;
+const LAYOUT_BOTTOM_GAP: f32 = 10.;
+const LAYOUT_SETTINGS_BLOCK: f32 = 55.;
+
 /// What decides a popout's height.
 #[derive(Clone, Copy, Default)]
 pub struct PopoutContent {
@@ -53,6 +61,8 @@ pub struct PopoutContent {
     pub wifi_rows: usize,
     /// Rows in the Bluetooth popup's device list.
     pub bluetooth_rows: usize,
+    /// Rows in the keyboard layout popup's list.
+    pub keyboard_layouts: usize,
     /// Logical height of the notifications popout when anchored to the bar.
     pub notification_height: f32,
 }
@@ -73,6 +83,11 @@ pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
         PopoutKind::Network => (308., devices::network_height(content)),
         PopoutKind::Bluetooth => (308., devices::bluetooth_height(content)),
         PopoutKind::Battery => (324., 206.),
+        PopoutKind::KeyboardLayout => {
+            let rows = content.keyboard_layouts.clamp(1, LAYOUT_ROWS);
+            let list_h = rows as f32 * LAYOUT_ROW - (LAYOUT_ROW - LAYOUT_ROW_H);
+            (328., LAYOUT_LIST_TOP + list_h + LAYOUT_BOTTOM_GAP + LAYOUT_SETTINGS_BLOCK)
+        }
         PopoutKind::TrayOverflow => (
             TRAY_PAD * 2. + TRAY_COLUMNS as f32 * TRAY_CELL,
             TRAY_TOP + content.tray_icons.div_ceil(TRAY_COLUMNS).max(1) as f32 * TRAY_CELL + TRAY_PAD,
@@ -246,12 +261,16 @@ impl<'a> Panel<'a> {
         Ok(())
     }
     fn summary(&self, glyph: &str, title: &str, detail: &str, active: bool) -> Result<()> {
+        self.summary_inset(glyph, title, detail, active, 20.)
+    }
+    fn summary_inset(&self, glyph: &str, title: &str, detail: &str, active: bool, right_inset: f32) -> Result<()> {
         let circle = r(20., 17., 44., 44.);
         let p = self.p;
         self.fill(circle, 22., if active { p.primary_container } else { p.surface_container_high })?;
         self.icon(circle, glyph, 23., if active { p.on_primary_container } else { p.on_surface_variant })?;
-        self.title(r(78., 16., self.width() - 98., 23.), title)?;
-        self.sub(r(78., 39., self.width() - 98., 20.), detail)
+        let text_w = (self.width() - 78. - right_inset).max(0.);
+        self.title(r(78., 16., text_w, 23.), title)?;
+        self.sub(r(78., 39., text_w, 20.), detail)
     }
     fn slider(
         &self,
@@ -471,6 +490,102 @@ pub fn draw_popout_panel(
                 hits.push(PanelHitRegion { rect: ui.px(tile), action: PanelClickAction::PowerProfile(i as u8) });
             }
             ui.settings("Power settings", "ms-settings:powersleep", hover, hits)?;
+        }
+        PopoutKind::KeyboardLayout => {
+            let kb = snap.keyboard_layout;
+            let active_lang = if kb.language_name.is_empty() {
+                "Keyboard layout"
+            } else {
+                kb.language_name.as_str()
+            };
+            let active_sub = if !kb.layout_name.is_empty() && kb.layout_name != active_lang {
+                format!("{}  ·  Win + Space", kb.layout_name)
+            } else {
+                "Win + Space".into()
+            };
+            let badge_inset = if !kb.short_label.is_empty() {
+                let pill_w = (ui.text_width_with(&kb.short_label, 11.5, true)? + 18.).clamp(38., 64.);
+                let pill = r(w - 18. - pill_w, 26., pill_w, 26.);
+                ui.fill(pill, 13., p.primary_container)?;
+                ui.text(pill, &kb.short_label, 11.5, p.on_primary_container, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+                pill_w + 28.
+            } else {
+                20.
+            };
+            ui.summary_inset("language", active_lang, &active_sub, true, badge_inset)?;
+
+            ui.line(18., 70., w - 36.)?;
+            ui.text(
+                r(20., 76., w - 40., 18.),
+                "Input languages",
+                12.,
+                p.on_surface_variant,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            )?;
+
+            let settings_y = h - LAYOUT_SETTINGS_BLOCK;
+            if kb.layouts.is_empty() {
+                ui.text(
+                    r(18., LAYOUT_LIST_TOP, w - 36., LAYOUT_ROW_H),
+                    "No additional keyboard layouts",
+                    12.5,
+                    p.on_surface_variant,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                )?;
+            } else {
+                for (i, entry) in kb.layouts.iter().take(LAYOUT_ROWS).enumerate() {
+                    let y = LAYOUT_LIST_TOP + i as f32 * LAYOUT_ROW;
+                    if y + LAYOUT_ROW_H > settings_y {
+                        break;
+                    }
+                    let row = r(14., y, w - 28., LAYOUT_ROW_H);
+                    let hot = hover.at(hits.len());
+                    let is_active = entry.hkl == kb.active_hkl;
+                    ui.row_bg(row, is_active, hot)?;
+
+                    let badge = r(row.x + 10., row.y + (row.h - 26.) * 0.5, 34., 26.);
+                    let (badge_fill, badge_fg) = if is_active {
+                        (p.primary, p.on_primary)
+                    } else {
+                        (p.surface_container_high, p.on_surface_variant)
+                    };
+                    ui.fill(badge, 8., badge_fill)?;
+                    ui.text(badge, &entry.short_label, 11., badge_fg, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+
+                    let text_x = row.x + 54.;
+                    let right_edge = if is_active { row.right() - 36. } else { row.right() - 12. };
+                    let text_w = (right_edge - text_x).max(0.);
+                    let name_color = if is_active { p.on_primary_container } else { p.on_surface };
+                    let sub_color = if is_active {
+                        p.on_primary_container.with_alpha(0.78)
+                    } else {
+                        p.on_surface_variant
+                    };
+                    let sub = if !entry.layout_name.is_empty() && entry.layout_name != entry.language_name {
+                        entry.layout_name.as_str()
+                    } else {
+                        entry.locale_tag.as_str()
+                    };
+                    if sub.is_empty() {
+                        ui.text(r(text_x, row.y, text_w, row.h), &entry.language_name, 12.5, name_color, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+                    } else {
+                        ui.text(r(text_x, row.y + 4., text_w, 18.), &entry.language_name, 12.5, name_color, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+                        ui.text(r(text_x, row.y + 22., text_w, 16.), sub, 10.5, sub_color, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+                    }
+
+                    if is_active {
+                        ui.icon(r(row.right() - 32., row.y, 22., row.h), "check", 17., p.primary)?;
+                    }
+                    hits.push(PanelHitRegion {
+                        rect: ui.px(row),
+                        action: PanelClickAction::SelectKeyboardLayout(entry.hkl),
+                    });
+                }
+            }
+
+            ui.settings("Language settings", "ms-settings:regionlanguage", hover, hits)?;
         }
         PopoutKind::TrayOverflow => {
             let mut tip = String::new();

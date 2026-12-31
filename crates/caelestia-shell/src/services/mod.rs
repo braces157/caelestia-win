@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod config_watch;
+pub mod keyboard;
 pub mod motionwm;
 pub mod media;
 pub mod device_lists;

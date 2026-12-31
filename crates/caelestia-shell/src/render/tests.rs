@@ -36,6 +36,7 @@ fn render_shell() -> Result<()> {
         bluetooth: &Default::default(),
         battery: &Default::default(),
         lock_keys: &Default::default(),
+        keyboard_layout: &KeyboardLayoutState::default(),
         weather: &WeatherState {
             loaded: true,
             temp_c: 24.0,
@@ -927,6 +928,7 @@ fn workspaces_pill_hides_when_empty_and_snaps_on_reopen() -> Result<()> {
                 bluetooth: &Default::default(),
                 battery: &Default::default(),
                 lock_keys: &Default::default(),
+                keyboard_layout: &KeyboardLayoutState::default(),
                 weather: &Default::default(),
                 gauges: &Default::default(),
                 notifications: &[],
@@ -1064,7 +1066,7 @@ fn hidden_compositor_reveal() -> Result<()> {
                 palette: &M3DarkPalette::caelestia_default(), wall_luminance: 0.18,
                 config: &ShellConfig::default(), motionwm: &motionwm, audio: &Default::default(),
                 media: &Default::default(), network: &Default::default(), bluetooth: &Default::default(),
-                battery: &Default::default(), lock_keys: &Default::default(), weather: &Default::default(),
+                battery: &Default::default(), lock_keys: &Default::default(), keyboard_layout: &KeyboardLayoutState::default(), weather: &Default::default(),
                 gauges: &Default::default(), notifications: &[], tray_icons: &[],
                 active_icon: None, active_preview: None, brightness_pct: 0.5, wifi_radio: None, keep_awake: false, startup_enabled: false,
                 wifi: &Default::default(), bluetooth_devices: &[], lyrics: None, spectrum: &[],
@@ -1284,6 +1286,7 @@ fn island_bar_renders_floating_capsule_with_clock_weather_and_battery() -> Resul
         bluetooth: &BluetoothState { powered: true, ..Default::default() },
         battery: &battery,
         lock_keys: &Default::default(),
+        keyboard_layout: &KeyboardLayoutState::default(),
         weather: &weather,
         gauges: &Default::default(),
         notifications: &[],
@@ -1347,6 +1350,253 @@ fn island_bar_renders_floating_capsule_with_clock_weather_and_battery() -> Resul
             frame.WriteSource(&bitmap, std::ptr::null())?;
             frame.Commit()?;
             encoder.Commit()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyboard_layout_badge_and_popout_render_with_bounded_hits() -> Result<()> {
+    let palette = M3DarkPalette::caelestia_default();
+    let keyboard_layout = KeyboardLayoutState {
+        active_hkl: 0x042A_042A,
+        short_label: "VI".into(),
+        language_name: "Vietnamese".into(),
+        layout_name: "Vietnamese".into(),
+        layouts: vec![
+            KeyboardLayoutEntry {
+                hkl: 0x0409_0409,
+                short_label: "EN".into(),
+                language_name: "English (United States)".into(),
+                layout_name: "US".into(),
+                locale_tag: "en-US".into(),
+            },
+            KeyboardLayoutEntry {
+                hkl: 0x042A_042A,
+                short_label: "VI".into(),
+                language_name: "Vietnamese".into(),
+                layout_name: "Vietnamese".into(),
+                locale_tag: "vi-VN".into(),
+            },
+            KeyboardLayoutEntry {
+                hkl: 0x0804_0804,
+                short_label: "ZH".into(),
+                language_name: "Chinese (Simplified)".into(),
+                layout_name: "Microsoft Pinyin".into(),
+                locale_tag: "zh-CN".into(),
+            },
+        ],
+    };
+    let motionwm = caelestia_core::motionwm::MotionWmState::default();
+    let audio = AudioState { volume: 0.6, ..Default::default() };
+    let media = MediaState::default();
+    let network = NetworkState { connected: true, signal_pct: 80, ..Default::default() };
+    let bluetooth = BluetoothState { powered: true, ..Default::default() };
+    let battery = BatteryState { present: true, percent: 72, ..Default::default() };
+    let lock_keys = LockKeysState::default();
+    let weather = WeatherState::default();
+    let gauges = SysGaugesState::default();
+    let wifi = caelestia_core::devices::WifiList::default();
+    macro_rules! make_snap {
+        ($config:expr) => {
+            RenderSnapshot {
+                palette: &palette,
+                wall_luminance: 0.18,
+                config: $config,
+                motionwm: &motionwm,
+                audio: &audio,
+                media: &media,
+                network: &network,
+                bluetooth: &bluetooth,
+                battery: &battery,
+                lock_keys: &lock_keys,
+                keyboard_layout: &keyboard_layout,
+                weather: &weather,
+                gauges: &gauges,
+                notifications: &[],
+                tray_icons: &[],
+                active_icon: None,
+                active_preview: None,
+                brightness_pct: 0.5,
+                wifi_radio: Some(true),
+                keep_awake: false,
+                startup_enabled: false,
+                wifi: &wifi,
+                bluetooth_devices: &[],
+                lyrics: None,
+                spectrum: &[],
+            }
+        };
+    }
+    let is_kb = |hit: &&HitRegion| matches!(hit.action, BarHitAction::Status(PopoutKind::KeyboardLayout));
+
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let fonts = FontEngine::new()?;
+        let cache = RenderCache::default();
+
+        let (bar_w, bar_h) = (60u32, 1080u32);
+        let bar_bmp = wic.CreateBitmap(bar_w, bar_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+        let bar_rt = factory.CreateWicBitmapRenderTarget(&bar_bmp, &D2D1_RENDER_TARGET_PROPERTIES::default())?;
+        let bar_dc: ID2D1DeviceContext = bar_rt.cast()?;
+
+        let render_bar = |config: &ShellConfig, modules: &[String]| -> Result<Vec<HitRegion>> {
+            let snap = make_snap!(config);
+            let mut hits = Vec::new();
+            bar_dc.BeginDraw();
+            let res = draw_bar(
+                &bar_dc,
+                POINT::default(),
+                &fonts,
+                &cache,
+                &snap,
+                "mon0",
+                bar_w as f32,
+                bar_h as f32,
+                1.,
+                false,
+                modules,
+                &mut WorkspaceTrailAnim::new(),
+                None,
+                &mut hits,
+            );
+            bar_dc.EndDraw(None, None)?;
+            res?;
+            assert!(
+                hits.iter().all(|h| h.rect.x >= 0.0
+                    && h.rect.y >= 0.0
+                    && h.rect.right() <= bar_w as f32 + 0.5
+                    && h.rect.bottom() <= bar_h as f32 + 0.5),
+                "bar hit out of bounds: {hits:?}"
+            );
+            Ok(hits)
+        };
+
+        // 1. Default config (show_keyboard_layout == true): exactly 1 hit inside status_icons.
+        let default_cfg = ShellConfig::default();
+        assert!(default_cfg.bar.show_keyboard_layout);
+        let default_hits = render_bar(&default_cfg, &default_cfg.bar.modules)?;
+        let kb_default: Vec<_> = default_hits.iter().filter(is_kb).collect();
+        assert_eq!(kb_default.len(), 1, "expected 1 keyboard_layout hit with default config");
+
+        // 2. Legacy status_icons list lacking "keyboard_layout" still renders it when show_keyboard_layout == true.
+        let mut legacy_cfg = ShellConfig::default();
+        legacy_cfg.bar.status_icons = ["lock_status", "audio", "microphone", "network", "bluetooth", "battery"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        legacy_cfg.bar.show_keyboard_layout = true;
+        let legacy_hits = render_bar(&legacy_cfg, &legacy_cfg.bar.modules)?;
+        let kb_legacy: Vec<_> = legacy_hits.iter().filter(is_kb).collect();
+        assert_eq!(kb_legacy.len(), 1, "expected 1 keyboard_layout hit with legacy status_icons");
+        let audio_legacy = legacy_hits
+            .iter()
+            .find(|h| matches!(h.action, BarHitAction::Status(PopoutKind::Audio)))
+            .expect("audio hit present in status_icons");
+        assert!(
+            kb_legacy[0].rect.bottom() <= audio_legacy.rect.y + 0.5,
+            "legacy injected keyboard_layout should sit inside status_icons ahead of audio"
+        );
+
+        // 3. show_keyboard_layout == false hides it from status_icons (both default and legacy lists).
+        let mut hidden_cfg = ShellConfig::default();
+        hidden_cfg.bar.show_keyboard_layout = false;
+        let hidden_hits = render_bar(&hidden_cfg, &hidden_cfg.bar.modules)?;
+        assert_eq!(hidden_hits.iter().filter(is_kb).count(), 0, "show_keyboard_layout=false must hide status icon");
+        let mut hidden_legacy_cfg = legacy_cfg.clone();
+        hidden_legacy_cfg.bar.show_keyboard_layout = false;
+        let hidden_legacy_hits = render_bar(&hidden_legacy_cfg, &hidden_legacy_cfg.bar.modules)?;
+        assert_eq!(
+            hidden_legacy_hits.iter().filter(is_kb).count(),
+            0,
+            "show_keyboard_layout=false must hide legacy status icon"
+        );
+
+        // 4. Standalone "keyboard_layout" in bar.modules emits exactly 1 hit and suppresses status_icons copy.
+        let mut standalone_cfg = ShellConfig::default();
+        standalone_cfg.bar.show_keyboard_layout = true;
+        let clock_idx = standalone_cfg
+            .bar
+            .modules
+            .iter()
+            .position(|m| m == "clock")
+            .expect("default modules contain clock");
+        standalone_cfg.bar.modules.insert(clock_idx, "keyboard_layout".into());
+        let standalone_hits = render_bar(&standalone_cfg, &standalone_cfg.bar.modules)?;
+        let kb_standalone: Vec<_> = standalone_hits.iter().filter(is_kb).collect();
+        assert_eq!(kb_standalone.len(), 1, "standalone keyboard_layout must not duplicate inside status_icons");
+        let clock_hit = standalone_hits
+            .iter()
+            .find(|h| matches!(h.action, BarHitAction::Clock))
+            .expect("clock hit present");
+        assert!(
+            kb_standalone[0].rect.bottom() <= clock_hit.rect.y + 0.5,
+            "standalone keyboard_layout placed before clock should render above clock"
+        );
+
+        // 5. PopoutKind::KeyboardLayout renders with bounded, non-overlapping hit regions and expected actions.
+        let (pw, ph) = popout_size(
+            PopoutKind::KeyboardLayout,
+            PopoutContent { keyboard_layouts: 3, ..Default::default() },
+        );
+        assert!(pw > 0.0 && ph > 0.0, "KeyboardLayout popout must have positive size, got {pw}x{ph}");
+        let pop_bmp = wic.CreateBitmap(
+            pw.ceil() as u32,
+            ph.ceil() as u32,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad,
+        )?;
+        let pop_rt = factory.CreateWicBitmapRenderTarget(&pop_bmp, &D2D1_RENDER_TARGET_PROPERTIES::default())?;
+        let pop_dc: ID2D1DeviceContext = pop_rt.cast()?;
+        let pop_snap = make_snap!(&default_cfg);
+        let mut pop_hits = Vec::new();
+        pop_dc.BeginDraw();
+        let pop_res = draw_popout_panel(
+            &pop_dc,
+            POINT::default(),
+            &fonts,
+            &cache,
+            &pop_snap,
+            PopoutKind::KeyboardLayout,
+            pw,
+            ph,
+            1.,
+            None,
+            0.,
+            Hover::default(),
+            &mut pop_hits,
+        );
+        pop_dc.EndDraw(None, None)?;
+        pop_res?;
+
+        for (i, a) in pop_hits.iter().enumerate() {
+            assert!(
+                a.rect.x >= 0.0
+                    && a.rect.y >= 0.0
+                    && a.rect.right() <= pw + 0.5
+                    && a.rect.bottom() <= ph + 0.5,
+                "KeyboardLayout popout hit out of bounds ({pw}x{ph}): {a:?}"
+            );
+            for b in &pop_hits[i + 1..] {
+                let vertical_overlap = a.rect.y < b.rect.bottom() && b.rect.y < a.rect.bottom();
+                assert!(
+                    !vertical_overlap,
+                    "KeyboardLayout popout hits overlap vertically: {a:?} vs {b:?}"
+                );
+            }
+        }
+        for expected in [
+            PanelClickAction::SelectKeyboardLayout(0x0409_0409),
+            PanelClickAction::SelectKeyboardLayout(0x042A_042A),
+            PanelClickAction::SelectKeyboardLayout(0x0804_0804),
+            PanelClickAction::OpenSettings("ms-settings:regionlanguage"),
+        ] {
+            assert!(
+                pop_hits.iter().any(|h| h.action == expected),
+                "KeyboardLayout popout missing expected hit {expected:?}; got {pop_hits:?}"
+            );
         }
     }
     Ok(())

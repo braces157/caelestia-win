@@ -47,9 +47,9 @@ use caelestia_core::motionwm::{
     app_category_icon, window_category_icon, MotionWmMonitorState, MotionWmState,
 };
 use caelestia_core::state::{
-    AudioOutput, AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, MediaTimeline, NetworkState,
-    NotificationItem, OsdKind, PopoutKind, SysGaugesState, TrayIconInfo, WeatherState,
-    SharedBitmap, WindowPreview,
+    AudioOutput, AudioState, BatteryState, BluetoothState, KeyboardLayoutState, LockKeysState,
+    MediaState, MediaTimeline, NetworkState, NotificationItem, OsdKind, PopoutKind, SharedBitmap,
+    SysGaugesState, TrayIconInfo, WeatherState, WindowPreview,
 };
 
 use crate::render::fonts::{FontEngine, FAMILY_ICONS, FAMILY_RUBIK, FAMILY_SANS};
@@ -156,6 +156,8 @@ pub enum PanelClickAction {
     ExitShell,
     /// Re-syncs Windows system tray icons on the bar.
     RefreshTray,
+    /// Switches the active foreground window to a specific keyboard layout (`HKL`).
+    SelectKeyboardLayout(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -199,6 +201,7 @@ pub struct RenderSnapshot<'a> {
     pub bluetooth: &'a BluetoothState,
     pub battery: &'a BatteryState,
     pub lock_keys: &'a LockKeysState,
+    pub keyboard_layout: &'a KeyboardLayoutState,
     pub weather: &'a WeatherState,
     pub gauges: &'a SysGaugesState,
     pub notifications: &'a [NotificationItem],
@@ -519,26 +522,77 @@ fn ram_pct(g: &SysGaugesState) -> f32 {
     if g.ram_total_gb > 0.01 { (g.ram_used_gb / g.ram_total_gb * 100.0).clamp(0.0, 100.0) } else { 0.0 }
 }
 
-fn collect_visible_status(snap: &RenderSnapshot<'_>, out: &mut [&'static str; 8]) -> usize {
+pub(crate) const MAX_STATUS_ICONS: usize = 10;
+
+pub(crate) fn collect_visible_status(
+    snap: &RenderSnapshot<'_>,
+    has_standalone_kb_layout: bool,
+    out: &mut [&'static str; MAX_STATUS_ICONS],
+) -> usize {
     let mut n = 0usize;
     if snap.keep_awake && n < out.len() {
         out[n] = "keep_awake";
         n += 1;
     }
+    let show_kb = !has_standalone_kb_layout
+        && snap.config.bar.show_keyboard_layout
+        && !snap.keyboard_layout.short_label.is_empty();
+    let kb_listed = snap.config.bar.status_icons.iter().any(|s| s == "keyboard_layout");
+    let mut kb_emitted = false;
+    let kb_fallback_idx = n;
+
     for s in &snap.config.bar.status_icons {
         if n >= out.len() {
             break;
         }
-        let id = match s.as_str() {
-            "lock_status" if snap.lock_keys.caps_lock || snap.lock_keys.num_lock => "lock_status",
-            "audio" => "audio",
-            "microphone" => "microphone",
-            "network" => "network",
-            "bluetooth" => "bluetooth",
-            "battery" if snap.battery.present => "battery",
+        match s.as_str() {
+            "lock_status" => {
+                if snap.lock_keys.caps_lock || snap.lock_keys.num_lock {
+                    out[n] = "lock_status";
+                    n += 1;
+                }
+                if show_kb && !kb_listed && !kb_emitted && n < out.len() {
+                    out[n] = "keyboard_layout";
+                    n += 1;
+                    kb_emitted = true;
+                }
+            }
+            "keyboard_layout" => {
+                if show_kb && !kb_emitted {
+                    out[n] = "keyboard_layout";
+                    n += 1;
+                    kb_emitted = true;
+                }
+            }
+            "audio" => {
+                out[n] = "audio";
+                n += 1;
+            }
+            "microphone" => {
+                out[n] = "microphone";
+                n += 1;
+            }
+            "network" => {
+                out[n] = "network";
+                n += 1;
+            }
+            "bluetooth" => {
+                out[n] = "bluetooth";
+                n += 1;
+            }
+            "battery" if snap.battery.present => {
+                out[n] = "battery";
+                n += 1;
+            }
             _ => continue,
-        };
-        out[n] = id;
+        }
+    }
+
+    if show_kb && !kb_listed && !kb_emitted && n < out.len() {
+        for i in (kb_fallback_idx..n).rev() {
+            out[i + 1] = out[i];
+        }
+        out[kb_fallback_idx] = "keyboard_layout";
         n += 1;
     }
     n
@@ -548,6 +602,7 @@ fn status_icon_meta(id: &str, snap: &RenderSnapshot<'_>, island_tone: bool) -> (
     let pal = snap.palette;
     let (glyph, pop) = match id {
         "lock_status" => ("keyboard_capslock", PopoutKind::None),
+        "keyboard_layout" => ("language", PopoutKind::KeyboardLayout),
         "keep_awake" => ("coffee", PopoutKind::None),
         "audio" => (volume_icon(snap.audio.volume, snap.audio.muted), PopoutKind::Audio),
         "microphone" => (if snap.audio.mic_muted { "mic_off" } else { "mic" }, PopoutKind::Audio),
@@ -1105,8 +1160,10 @@ fn draw_bar_inner(
     let mut visualizer_rect: Option<RectF> = None;
 
     // Status icons enabled count (zero-alloc stack buffer)
-    let mut status_buf = [""; 8];
-    let status_len = collect_visible_status(snap, &mut status_buf);
+    let has_standalone_kb = modules.iter().any(|m| m == "keyboard_layout");
+    let kb_h = if !snap.keyboard_layout.short_label.is_empty() { dp(26.0) } else { 0.0 };
+    let mut status_buf = [""; MAX_STATUS_ICONS];
+    let status_len = collect_visible_status(snap, has_standalone_kb, &mut status_buf);
     let visible_status = &status_buf[..status_len];
     let show_batt_pct = snap.config.bar.show_battery_pct || is_island;
     let st_item_h = dp(if island_tone { 22.0 } else { 23.0 });
@@ -1189,6 +1246,7 @@ fn draw_bar_inner(
             "notifications" => notif_h,
             "media" => media_h,
             "visualizer" => viz_h,
+            "keyboard_layout" => kb_h,
             "status_icons" => status_h,
             "power" => dp(32.0),
             _ => return None,
@@ -1589,6 +1647,22 @@ fn draw_bar_inner(
                     y += slot_h + mod_spacing;
                 }
             }
+            "keyboard_layout" if kb_h > 0.0 => {
+                let (slot_h, r) = slot_for(kb_h);
+                highlight(r, pal.primary);
+                bar_marks::draw_keyboard_layout_badge(
+                    dc,
+                    fonts,
+                    r,
+                    scale,
+                    &snap.keyboard_layout.short_label,
+                    pal,
+                    island_tone,
+                    false,
+                )?;
+                push_hit(y, slot_h, BarHitAction::Status(PopoutKind::KeyboardLayout));
+                y += slot_h + mod_spacing;
+            }
             "status_icons" if status_h > 0.0 => {
                 let (slot_h, pill_r) = slot_for(status_h);
                 if use_tonal_groups {
@@ -1604,6 +1678,8 @@ fn draw_bar_inner(
                         bar_marks::draw_battery_gauge(dc, cache, fonts, ir, scale, false, snap.battery.percent, snap.battery.charging, show_batt_pct, pal, island_tone)?;
                     } else if id == "network" && (snap.config.bar.show_signal_bars || is_island) && !snap.network.is_ethernet {
                         bar_marks::draw_signal_bars(dc, ir, scale, snap.network.connected, snap.network.signal_pct, if island_tone { pal.on_surface } else { pal.secondary }, pal.on_surface.with_alpha(0.24))?;
+                    } else if id == "keyboard_layout" {
+                        bar_marks::draw_keyboard_layout_badge(dc, fonts, ir, scale, &snap.keyboard_layout.short_label, pal, island_tone, false)?;
                     } else {
                         draw_icon(dc, fonts, glyph, dp(if island_tone { 17.0 } else { 18.0 }), ir, ic_col)?;
                     }

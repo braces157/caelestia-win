@@ -156,7 +156,7 @@ const WS_ANIMS: [Choice<WorkspaceAnimStyle>; 3] = [
     Choice { val: WorkspaceAnimStyle::Snappy, label: "Snappy", desc: "Instant snap" },
 ];
 
-const ALL_MODULES: [Choice<&'static str>; 11] = [
+const ALL_MODULES: [Choice<&'static str>; 12] = [
     Choice { val: "logo", label: "Logo", desc: "auto_awesome" },
     Choice { val: "workspaces", label: "Workspaces", desc: "grid_view" },
     Choice { val: "active_window", label: "Window", desc: "desktop_windows" },
@@ -168,6 +168,7 @@ const ALL_MODULES: [Choice<&'static str>; 11] = [
     Choice { val: "notifications", label: "Notifications", desc: "notifications" },
     Choice { val: "status_icons", label: "Status icons", desc: "network_wifi" },
     Choice { val: "power", label: "Power", desc: "power_settings_new" },
+    Choice { val: "keyboard_layout", label: "Keyboard", desc: "language" },
 ];
 
 const VIZ_STYLES: [Choice<VisualizerStyle>; 8] = [
@@ -766,8 +767,8 @@ fn page_content_height(section: usize) -> f32 {
         1 => 42.0 + 3.0 * 114.0 + 2.0 * 12.0 + 18.0 + 118.0 + 14.0 + 128.0,
         // Visualizer: hero (96) + gap (16) + heading (42) + 2 rows*(104+12) - 12 + gap (16) + color (120) + gap (14) + react (112) + gap (14) + tuning (260)
         2 => 96.0 + 16.0 + 42.0 + 2.0 * 104.0 + 12.0 + 16.0 + 120.0 + 14.0 + 112.0 + 14.0 + 260.0,
-        // Modules & Bar: modules card (234) + gap (14) + logo card (214) + gap (14) + clock & status card (356)
-        3 => 234.0 + 14.0 + 214.0 + 14.0 + 356.0,
+        // Modules & Bar: modules card (234) + gap (14) + logo card (214) + gap (14) + clock & status card (397)
+        3 => 234.0 + 14.0 + 214.0 + 14.0 + 397.0,
         // Theme & Glass: theme card (202) + gap (14) + glass card (260) + gap (14) + geometry card (218)
         4 => 202.0 + 14.0 + 260.0 + 14.0 + 218.0,
         // Behavior: bar card (166) + gap (14) + interaction card (244) + gap (14) + media card (108) + gap (14) + utility card (106)
@@ -1741,7 +1742,7 @@ fn draw_page_modules(
 ) -> Result<()> {
     let p = ctx.p;
 
-    // 1. All 11 Bar Modules toggle chip grid (3 cols x 4 rows).
+    // 1. All 12 Bar Modules toggle chip grid (3 cols x 4 rows).
     let mod_card = r(x, y, w, 234.0);
     ctx.card(mod_card, 18.0)?;
     let my = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "grid_view", "Bar Modules", Some("Toggle which modules appear on your primary monitor"))?;
@@ -1800,17 +1801,18 @@ fn draw_page_modules(
     y += logo_card.h + 14.0;
 
     // 3. Clock & Status toggles card.
-    let cs_card = r(x, y, w, 356.0);
+    let cs_card = r(x, y, w, 397.0);
     ctx.card(cs_card, 18.0)?;
     let cy = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "schedule", "Clock & Status", Some("Time formatting, date display, and status indicators"))?;
     let compact_status = cfg.bar.compact_modules.iter().any(|m| m == "status_icons");
-    let rows: [(&str, &str, bool, PanelClickAction); 7] = [
+    let rows: [(&str, &str, bool, PanelClickAction); 8] = [
         ("Lavender time pill", "Wrap the clock time in a primary accent pill", cfg.bar.clock_pill, PanelClickAction::Setting(Setting::ClockPill(!cfg.bar.clock_pill))),
         ("Show date", "Display compact date beside or above the time", cfg.bar.show_date, PanelClickAction::Setting(Setting::ShowDate(!cfg.bar.show_date))),
         ("24-hour clock", "Use 00:00–23:59 instead of AM/PM", cfg.bar.clock_24h, PanelClickAction::Setting(Setting::Clock24h(!cfg.bar.clock_24h))),
         ("Show seconds", "Include ticking seconds on the clock", cfg.bar.clock_show_seconds, PanelClickAction::Setting(Setting::ClockSeconds(!cfg.bar.clock_show_seconds))),
         ("Battery %", "Show numeric battery percentage next to the icon", cfg.bar.show_battery_pct, PanelClickAction::Setting(Setting::ShowBatteryPct(!cfg.bar.show_battery_pct))),
         ("Signal bars", "Render Wi-Fi as 4 ascending strength bars", cfg.bar.show_signal_bars, PanelClickAction::Setting(Setting::ShowSignalBars(!cfg.bar.show_signal_bars))),
+        ("Keyboard layout", "Show input language badge in status icons", cfg.bar.show_keyboard_layout, PanelClickAction::Setting(Setting::ShowKeyboardLayout(!cfg.bar.show_keyboard_layout))),
         ("2nd screen status", "Show status icons on compact portrait monitors", compact_status, PanelClickAction::Setting(Setting::CompactStatus(!compact_status))),
     ];
     ctx.toggle_list(x + 18.0, cy, w - 36.0, 41.0, &rows, hits)?;
@@ -2106,6 +2108,7 @@ fn draw_page_about(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caelestia_core::state::KeyboardLayoutState;
     use windows::Win32::{
         Graphics::{Direct2D::*, Imaging::*},
         System::Com::*,
@@ -2160,6 +2163,7 @@ mod tests {
             bluetooth: &Default::default(),
             battery: &Default::default(),
             lock_keys: &Default::default(),
+            keyboard_layout: &KeyboardLayoutState::default(),
             weather: &Default::default(),
             gauges: &gauges,
             notifications: &[],

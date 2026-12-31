@@ -350,6 +350,7 @@ pub(super) fn bluetooth(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caelestia_core::state::KeyboardLayoutState;
     use windows::Win32::{Graphics::{Direct2D::*, Imaging::*}, System::Com::*};
     use windows::core::Interface;
 
@@ -504,6 +505,7 @@ mod tests {
             bluetooth: &bt_on,
             battery: &Default::default(),
             lock_keys: &Default::default(),
+            keyboard_layout: &KeyboardLayoutState::default(),
             weather: &Default::default(),
             gauges: &Default::default(),
             notifications: &[],

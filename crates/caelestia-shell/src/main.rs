@@ -47,7 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MWMO_INPUTAVAILABLE, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, SPI_SETDESKWALLPAPER,
     SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_INPUTLANGCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETTINGCHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -59,9 +60,9 @@ use caelestia_core::config::{AppearanceConfig, BarPosition, ShellConfig};
 use caelestia_core::geometry::{FrameGeometrySpec, PanelProtrusion, RectF};
 use caelestia_core::motionwm::MotionWmState;
 use caelestia_core::state::{
-    AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, NetworkState,
-    NotificationItem, OsdKind, PopoutKind, ShellControlCommand, ShellEvent, SysGaugesState,
-    TrayIconInfo, WeatherState, WindowIcon, WindowPreview,
+    AudioState, BatteryState, BluetoothState, KeyboardLayoutState, LockKeysState, MediaState,
+    NetworkState, NotificationItem, OsdKind, PopoutKind, ShellControlCommand, ShellEvent,
+    SysGaugesState, TrayIconInfo, WeatherState, WindowIcon, WindowPreview,
 };
 
 use crate::event_bus::{EventBus, EventSender};
@@ -94,6 +95,9 @@ use caelestia_core::settings::Setting;
 use crate::services::audio::{sample_output_peak, spawn_audio_service, AudioController};
 use crate::services::config_watch::{config_file_path, load_or_create_config, save_fields, spawn_config_watcher};
 use crate::services::device_lists::{spawn_device_lists, DeviceListController};
+use crate::services::keyboard::{
+    read_keyboard_layout_state, spawn_keyboard_layout_service, KeyboardLayoutController,
+};
 use crate::services::lyrics::{spawn_lyrics_service, LyricsController};
 use crate::services::spectrum::Spectrum;
 use crate::services::motionwm::{spawn_motionwm_service, MotionWmController};
@@ -130,6 +134,7 @@ enum UiMsg {
     SettingsWake,
     DisplayChanged,
     FullscreenProbe,
+    ForegroundChanged,
     WorkAreaChanged,
     WallpaperChanged,
     BrightnessChanged { hwnd: HWND, level: u8 },
@@ -363,6 +368,9 @@ unsafe extern "system" fn shell_wnd_proc(
         }
         WM_HOTKEY => {
             push_ui(UiMsg::Hotkey(wparam.0 as i32));
+        }
+        WM_INPUTLANGCHANGE => {
+            push_ui(UiMsg::ForegroundChanged);
         }
         WM_MOUSEMOVE => {
             if is_monitor_input_hidden(mon_idx) {
@@ -1338,6 +1346,7 @@ struct ShellApp {
     bluetooth: BluetoothState,
     battery: BatteryState,
     lock_keys: LockKeysState,
+    keyboard_layout: KeyboardLayoutState,
     weather: WeatherState,
     /// `None` without a Wi-Fi radio.
     wifi_radio: Option<bool>,
@@ -1383,6 +1392,7 @@ struct ShellApp {
     notif_ctl: NotificationController,
     brightness_ctl: BrightnessController,
     radio_ctl: RadioController,
+    keyboard_ctl: KeyboardLayoutController,
     // Per-monitor hosts
     hosts: Vec<MonitorHost>,
     control_host: ControlHost,
@@ -1447,6 +1457,7 @@ impl ShellApp {
         let notif_ctl = spawn_notification_service(sender.clone());
         let brightness_ctl = spawn_brightness_service(sender.clone());
         let radio_ctl = spawn_network_and_bluetooth_services(sender.clone());
+        let keyboard_ctl = spawn_keyboard_layout_service(sender.clone());
         spawn_weather_service(config.weather.clone(), sender.clone());
         let lyrics_tx = sender.clone();
         let lyrics_ctl = spawn_lyrics_service(config.media.lyrics, move |key, lyrics, failed| {
@@ -1488,6 +1499,7 @@ impl ShellApp {
             bluetooth: BluetoothState::default(),
             battery: read_battery_state(),
             lock_keys: read_lock_keys(),
+            keyboard_layout: read_keyboard_layout_state(),
             weather: WeatherState::default(),
             wifi_radio: None,
             pending_wifi_radio: None,
@@ -1522,6 +1534,7 @@ impl ShellApp {
             notif_ctl,
             brightness_ctl,
             radio_ctl,
+            keyboard_ctl,
             hosts: Vec::new(),
             control_host,
             bar_enabled: true,
@@ -2025,6 +2038,7 @@ impl ShellApp {
         match kind {
             // The mode may have been changed in Windows Settings since the last read.
             PopoutKind::Battery => self.handle_shell_event(ShellEvent::BatteryUpdated(read_battery_state())),
+            PopoutKind::KeyboardLayout => self.keyboard_ctl.refresh_now(),
             PopoutKind::Network if self.wifi_radio.is_some() => self.devices_ctl.refresh_wifi(),
             PopoutKind::Bluetooth => self.devices_ctl.refresh_bluetooth(),
             _ => {}
@@ -2040,6 +2054,7 @@ impl ShellApp {
             wifi_switch: self.wifi_radio.is_some(),
             wifi_rows: wifi_rows(&self.wifi_networks, self.wifi_radio),
             bluetooth_rows: bluetooth_rows(&self.bluetooth_devices, self.bluetooth.powered),
+            keyboard_layouts: self.keyboard_layout.layouts.len(),
             notification_height: 0.0,
         }
     }
@@ -2760,6 +2775,18 @@ impl ShellApp {
                 self.mark_bars_dirty(changed);
                 if let Some(osd) = show_osd { self.open_right_panel(0, RightPanelMode::Osd(osd)); }
             }
+            ShellEvent::KeyboardLayoutUpdated(kb) => {
+                if self.keyboard_layout != kb {
+                    let count_changed = self.keyboard_layout.layouts.len() != kb.layouts.len();
+                    self.keyboard_layout = kb;
+                    self.mark_bars_dirty(true);
+                    if count_changed {
+                        self.refit_popout(PopoutKind::KeyboardLayout);
+                    } else {
+                        self.mark_popout_dirty(PopoutKind::KeyboardLayout);
+                    }
+                }
+            }
             ShellEvent::TimelineUpdated(timeline) => {
                 self.media.timeline = timeline;
                 for h in &mut self.hosts { h.panel_dirty |= h.dash_open && h.dashboard.tab() <= 1; }
@@ -2944,6 +2971,7 @@ impl ShellApp {
                     self.fullscreen_recheck_at = Some(self.fullscreen_recheck_at.map_or(settle, |cur| cur.min(settle)));
                 }
             }
+            UiMsg::ForegroundChanged => self.keyboard_ctl.notify_foreground_changed(),
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
             UiMsg::WallpaperChanged if self.config.appearance.dynamic_wallpaper => {
                 self.palette_generation = self.palette_generation.wrapping_add(1);
@@ -3117,6 +3145,7 @@ impl ShellApp {
             },
             BarHitAction::Clock => self.trigger_action_on(mon_idx, if right { "notifications" } else { "dashboard" }),
             BarHitAction::Status(k) if right && k == PopoutKind::Audio => self.audio_ctl.toggle_mute(),
+            BarHitAction::Status(k) if right && k == PopoutKind::KeyboardLayout => self.keyboard_ctl.cycle_layout(true),
             BarHitAction::Status(k) if k != PopoutKind::None => self.toggle_popout(mon_idx, k, ax, ay),
             BarHitAction::Weather => self.open_dashboard_tab(mon_idx, 3),
             BarHitAction::Sysmon => self.open_dashboard_tab(mon_idx, 2),
@@ -3152,8 +3181,13 @@ impl ShellApp {
         } else {
             ly >= hr.rect.y - 12.0 && ly <= hr.rect.bottom() + 12.0
         });
+        let on_kb = h.bar_hits.iter().any(|hr| {
+            matches!(hr.action, BarHitAction::Status(PopoutKind::KeyboardLayout)) && hr.rect.contains(lx, ly)
+        });
         if on_ws {
             if delta > 0 { self.motionwm_ctl.focus_prev_workspace(); } else { self.motionwm_ctl.focus_next_workspace(); }
+        } else if on_kb {
+            self.keyboard_ctl.cycle_layout(delta < 0);
         } else if (horizontal && lx < mon_w * 0.5) || (!horizontal && ly < mon_h * 0.5) {
             self.audio_ctl.delta_volume(if delta > 0 { 0.05 } else { -0.05 });
         } else {
@@ -3303,6 +3337,7 @@ impl ShellApp {
             }
             PanelClickAction::RestartShell => self.request_restart(),
             PanelClickAction::ExitShell => self.request_exit(),
+            PanelClickAction::SelectKeyboardLayout(hkl) => self.keyboard_ctl.select_layout(hkl),
             PanelClickAction::SettingsNav(_) | PanelClickAction::CloseSettings
             | PanelClickAction::ResetDefaults | PanelClickAction::OpenExternalUrl(_) => {}
         }
@@ -3509,6 +3544,7 @@ impl ShellApp {
             bluetooth: &self.bluetooth,
             battery: &self.battery,
             lock_keys: &self.lock_keys,
+            keyboard_layout: &self.keyboard_layout,
             weather: &self.weather,
             gauges: &self.gauges,
             notifications: &self.notifications,
@@ -3756,6 +3792,7 @@ impl ShellApp {
                     wifi_switch: snap.wifi_radio.is_some(),
                     wifi_rows: wifi_rows(snap.wifi, snap.wifi_radio),
                     bluetooth_rows: bluetooth_rows(snap.bluetooth_devices, snap.bluetooth.powered),
+                    keyboard_layouts: snap.keyboard_layout.layouts.len(),
                     notification_height: h.notification_height,
                 };
                 let FrameLayout {
@@ -3972,9 +4009,15 @@ impl ShellApp {
         } else if ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::FullscreenProbe)) {
             self.handle_ui_msg(UiMsg::FullscreenProbe);
         }
+        if ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::ForegroundChanged)) {
+            self.handle_ui_msg(UiMsg::ForegroundChanged);
+        }
         let generation = UI_TOPOLOGY_GENERATION.load(Ordering::Acquire);
         for queued in ui_msgs {
-            if matches!(queued.msg, UiMsg::DisplayChanged | UiMsg::FullscreenProbe) {
+            if matches!(
+                queued.msg,
+                UiMsg::DisplayChanged | UiMsg::FullscreenProbe | UiMsg::ForegroundChanged
+            ) {
                 continue;
             }
             if queued.generation < generation && queued.msg.is_host_input() {
