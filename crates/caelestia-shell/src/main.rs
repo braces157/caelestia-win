@@ -4164,12 +4164,30 @@ fn spawn_wallpaper_palette_resolve(app_cfg: AppearanceConfig, pal_tx: EventSende
 }
 
 // Windows 11 provides a compositor clock independent of a particular swap chain.
+// Resolve dynamically so Windows 10 (pre-22000) loads cleanly and falls back to DwmFlush.
 fn wait_for_frame() {
-    use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
-    unsafe {
-        if DCompositionWaitForCompositorClock(None, 50) == u32::MAX {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    use windows::core::{s, w};
+
+    type WaitFn = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
+    static WAIT_FN: OnceLock<Option<WaitFn>> = OnceLock::new();
+    let func = *WAIT_FN.get_or_init(|| unsafe {
+        let module = LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let proc = GetProcAddress(module, s!("DCompositionWaitForCompositorClock"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitFn>(proc))
+    });
+
+    if let Some(wait) = func {
+        if unsafe { wait(0, std::ptr::null(), 50) } == u32::MAX {
             std::thread::sleep(Duration::from_millis(16));
         }
+    } else if unsafe { DwmFlush() }.is_err() {
+        std::thread::sleep(Duration::from_millis(16));
     }
 }
 
