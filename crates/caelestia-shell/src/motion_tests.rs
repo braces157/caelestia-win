@@ -2,7 +2,7 @@
 //! Never switches real workspaces, registers hotkeys, reserves work areas or reads desktop content.
 use super::*;
 use caelestia_core::motionwm::{MotionWmMonitorState, MotionWmWindow, MotionWmWorkspace};
-use caelestia_core::state::{MediaTimeline, SharedBitmap};
+use caelestia_core::state::{KeyboardLayoutState, MediaTimeline, SharedBitmap};
 use windows::UI::Color;
 use windows_numerics::Vector2;
 
@@ -324,6 +324,7 @@ fn visible_motion() -> Result<()> {
                 bluetooth: &BluetoothState::default(),
                 battery: &BatteryState::default(),
                 lock_keys: &LockKeysState::default(),
+                keyboard_layout: &KeyboardLayoutState::default(),
                 weather: &WeatherState {
                     loaded: true,
                     city: "Sample".into(),

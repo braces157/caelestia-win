@@ -186,7 +186,7 @@ pub const DEFAULT_MODULES: &[&str] = &[
 pub const DEFAULT_COMPACT_MODULES: &[&str] = &["workspaces", "spacer", "clock", "power"];
 
 pub const DEFAULT_STATUS_ICONS: &[&str] =
-    &["lock_status", "audio", "microphone", "network", "bluetooth", "battery"];
+    &["lock_status", "keyboard_layout", "audio", "microphone", "network", "bluetooth", "battery"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -203,12 +203,12 @@ pub struct BarConfig {
     pub pill_gap_dp: f32,
     /// Ordered list of modules for full monitors.
     /// Supported: "logo", "workspaces", "spacer", "active_window", "media", "visualizer",
-    /// "weather", "sysmon", "tray", "clock", "notifications", "status_icons", "power"
+    /// "weather", "sysmon", "tray", "clock", "notifications", "keyboard_layout", "status_icons", "power"
     pub modules: Vec<String>,
     /// Ordered list of modules for compact monitors.
     pub compact_modules: Vec<String>,
     /// Ordered list of status icons inside the status pill.
-    /// Supported: "lock_status", "audio", "microphone", "network", "bluetooth", "battery"
+    /// Supported: "lock_status", "keyboard_layout", "audio", "microphone", "network", "bluetooth", "battery"
     pub status_icons: Vec<String>,
     /// Workspace indicator style: "apps" | "single" | "dots" | "numbers" | "letters" | "pacman" | "lines".
     pub workspace_style: String,
@@ -229,6 +229,8 @@ pub struct BarConfig {
     pub show_battery_pct: bool,
     /// Render Wi-Fi as 4 ascending signal bars instead of the arc icon.
     pub show_signal_bars: bool,
+    /// Show active input language / keyboard layout badge in `status_icons`.
+    pub show_keyboard_layout: bool,
     pub clock_show_icon: bool,
     pub clock_24h: bool,
     pub clock_show_seconds: bool,
@@ -434,6 +436,7 @@ impl Default for BarConfig {
             show_date: true,
             show_battery_pct: true,
             show_signal_bars: false,
+            show_keyboard_layout: true,
             clock_show_icon: true,
             clock_24h: true,
             clock_show_seconds: false,

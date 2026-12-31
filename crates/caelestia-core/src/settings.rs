@@ -34,6 +34,7 @@ pub enum Setting {
     ShowDate(bool),
     ShowBatteryPct(bool),
     ShowSignalBars(bool),
+    ShowKeyboardLayout(bool),
     Clock24h(bool),
     ClockSeconds(bool),
     HoverDashboard(bool),
@@ -175,7 +176,8 @@ const RESET_DEFAULTS_FIELDS: &[Field] = &[
     ("bar", "workspace_anim"), ("bar", "workspace_max_icons"), ("bar", "logo_style"),
     ("bar", "logo_color"), ("bar", "clock_show_icon"), ("bar", "clock_24h"),
     ("bar", "clock_show_seconds"), ("bar", "clock_pill"), ("bar", "show_date"),
-    ("bar", "show_battery_pct"), ("bar", "show_signal_bars"), ("bar", "viz_style"),
+    ("bar", "show_battery_pct"), ("bar", "show_signal_bars"), ("bar", "show_keyboard_layout"),
+    ("bar", "viz_style"),
     ("bar", "viz_color"), ("bar", "viz_reactivity"), ("bar", "viz_bars"),
     ("bar", "viz_width_dp"), ("bar", "viz_sensitivity"), ("bar", "viz_peak_hold"),
     ("bar", "viz_glow"), ("bar", "viz_hide_when_silent"),
@@ -196,6 +198,10 @@ impl Setting {
     pub fn apply_fields(self, cfg: &mut ShellConfig) -> Vec<Field> {
         match self {
             Self::ApplyPreset(name) => apply_preset(cfg, name).to_vec(),
+            Self::ShowKeyboardLayout(on) => {
+                apply_show_keyboard_layout(cfg, on);
+                vec![("bar", "show_keyboard_layout"), ("bar", "status_icons")]
+            }
             other => vec![other.apply(cfg)],
         }
     }
@@ -259,6 +265,10 @@ impl Setting {
             Self::ShowDate(on) => set!(cfg.bar.show_date, on, ("bar", "show_date")),
             Self::ShowBatteryPct(on) => set!(cfg.bar.show_battery_pct, on, ("bar", "show_battery_pct")),
             Self::ShowSignalBars(on) => set!(cfg.bar.show_signal_bars, on, ("bar", "show_signal_bars")),
+            Self::ShowKeyboardLayout(on) => {
+                apply_show_keyboard_layout(cfg, on);
+                ("bar", "show_keyboard_layout")
+            }
             Self::Clock24h(on) => set!(cfg.bar.clock_24h, on, ("bar", "clock_24h")),
             Self::ClockSeconds(on) => set!(cfg.bar.clock_show_seconds, on, ("bar", "clock_show_seconds")),
             Self::HoverDashboard(on) => set!(cfg.interaction.hover_dashboard, on, ("interaction", "hover_dashboard")),
@@ -378,6 +388,19 @@ pub fn reset_defaults_fields() -> &'static [Field] {
     RESET_DEFAULTS_FIELDS
 }
 
+fn apply_show_keyboard_layout(cfg: &mut ShellConfig, on: bool) {
+    cfg.bar.show_keyboard_layout = on;
+    if on && !cfg.bar.status_icons.iter().any(|s| s == "keyboard_layout") {
+        let pos = cfg
+            .bar
+            .status_icons
+            .iter()
+            .position(|s| s == "lock_status")
+            .map_or(0, |i| i + 1);
+        cfg.bar.status_icons.insert(pos, "keyboard_layout".into());
+    }
+}
+
 /// Adds or removes a bar module, putting it back where the default layout has it.
 fn show_module(list: &mut Vec<String>, name: &str, show: bool) {
     if !show {
@@ -386,6 +409,12 @@ fn show_module(list: &mut Vec<String>, name: &str, show: bool) {
     }
     if list.iter().any(|module| module == name) {
         return;
+    }
+    if name == "keyboard_layout" {
+        if let Some(pos) = list.iter().position(|module| module == "status_icons") {
+            list.insert(pos, name.into());
+            return;
+        }
     }
     let at = DEFAULT_MODULES.iter().position(|&module| module == name).unwrap_or(DEFAULT_MODULES.len());
     // Just after the nearest default neighbour above it that is still listed.
@@ -863,5 +892,39 @@ hover_close_delay_ms = 9223372036854775807
             let want_pos = if p == "caelestia" { "left" } else { "top" };
             assert_eq!(bar.position, want_pos, "preset {p} position mismatch");
         }
+    }
+
+    #[test]
+    fn show_keyboard_layout_updates_legacy_status_icons_and_persists_cleanly() {
+        let mut cfg = ShellConfig::default();
+        cfg.bar.status_icons = vec![
+            "lock_status".into(),
+            "audio".into(),
+            "microphone".into(),
+            "network".into(),
+            "bluetooth".into(),
+            "battery".into(),
+        ];
+        cfg.bar.show_keyboard_layout = false;
+
+        let fields = Setting::ShowKeyboardLayout(true).apply_fields(&mut cfg);
+        assert!(cfg.bar.show_keyboard_layout);
+        assert_eq!(cfg.bar.status_icons[1], "keyboard_layout");
+        assert!(fields.contains(&("bar", "show_keyboard_layout")));
+        assert!(fields.contains(&("bar", "status_icons")));
+
+        let text = cfg.to_pretty_toml();
+        let written = write_fields(&text, false, &cfg, &fields).unwrap();
+        let reloaded = ShellConfig::parse_str(&written).unwrap();
+        assert!(reloaded.bar.show_keyboard_layout);
+        assert_eq!(reloaded.bar.status_icons[1], "keyboard_layout");
+
+        // Standalone module inserts directly before status_icons when enabled.
+        Setting::Module("keyboard_layout", true).apply(&mut cfg);
+        let kb_idx = cfg.bar.modules.iter().position(|m| m == "keyboard_layout").unwrap();
+        let st_idx = cfg.bar.modules.iter().position(|m| m == "status_icons").unwrap();
+        assert_eq!(kb_idx + 1, st_idx);
+        Setting::Module("keyboard_layout", false).apply(&mut cfg);
+        assert!(!cfg.bar.modules.iter().any(|m| m == "keyboard_layout"));
     }
 }

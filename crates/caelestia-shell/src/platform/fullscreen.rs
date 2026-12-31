@@ -108,9 +108,11 @@ impl FullscreenWatcher {
             _: u32,
         ) {
             match event {
-                EVENT_SYSTEM_FOREGROUND
-                | EVENT_SYSTEM_MINIMIZESTART
-                | EVENT_SYSTEM_MINIMIZEEND => {
+                EVENT_SYSTEM_FOREGROUND => {
+                    crate::push_ui(crate::UiMsg::FullscreenProbe);
+                    crate::push_ui(crate::UiMsg::ForegroundChanged);
+                }
+                EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => {
                     crate::push_ui(crate::UiMsg::FullscreenProbe);
                 }
                 EVENT_OBJECT_LOCATIONCHANGE
@@ -126,6 +128,19 @@ impl FullscreenWatcher {
                     }
                     if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
                         return;
+                    }
+                    if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE) {
+                        let mut class = [0u16; 64];
+                        let len = unsafe { GetClassNameW(hwnd, &mut class) };
+                        if len > 0 {
+                            const SWITCHER: &str = "Shell_InputSwitchTopLevelWindow";
+                            let slice = &class[..len as usize];
+                            if slice.len() == SWITCHER.len()
+                                && slice.iter().zip(SWITCHER.bytes()).all(|(&w, b)| w == u16::from(b))
+                            {
+                                crate::push_ui(crate::UiMsg::ForegroundChanged);
+                            }
+                        }
                     }
                     match event {
                         EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {

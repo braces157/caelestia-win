@@ -69,7 +69,8 @@ enum ModKind<'a> {
     Sysmon,
     Notifications { unread_count: usize },
     Tray { inline: usize, overflow: bool },
-    StatusIcons { ids: [&'static str; 8], widths: [f32; 8], len: u8 },
+    KeyboardLayout,
+    StatusIcons { ids: [&'static str; MAX_STATUS_ICONS], widths: [f32; MAX_STATUS_ICONS], len: u8 },
     Power,
 }
 
@@ -144,6 +145,7 @@ fn measure_module<'a>(
     compact: bool,
     content_h: f32,
     has_standalone_viz: bool,
+    has_standalone_kb_layout: bool,
     local_time: &windows::Win32::Foundation::SYSTEMTIME,
 ) -> Option<MeasuredMod<'a>> {
     let dp = |v: f32| v * scale;
@@ -352,9 +354,27 @@ fn measure_module<'a>(
                 tonal_group: true,
             })
         }
+        "keyboard_layout" => {
+            if snap.keyboard_layout.short_label.is_empty() {
+                return None;
+            }
+            let badge_w = dp(if snap.keyboard_layout.short_label.len() >= 3 { 32.0 } else { 28.0 });
+            let pad = dp(match style {
+                BarStyle::Island | BarStyle::Pills => 1.0,
+                BarStyle::Islands | BarStyle::Notch => 2.0,
+                _ => 3.0,
+            });
+            let w = badge_w + pad * 2.0;
+            Some(MeasuredMod {
+                kind: ModKind::KeyboardLayout,
+                width: w,
+                min_width: badge_w,
+                tonal_group: false,
+            })
+        }
         "status_icons" => {
-            let mut ids = [""; 8];
-            let len = collect_visible_status(snap, &mut ids);
+            let mut ids = [""; MAX_STATUS_ICONS];
+            let len = collect_visible_status(snap, has_standalone_kb_layout, &mut ids);
             if len == 0 {
                 return None;
             }
@@ -365,7 +385,7 @@ fn measure_module<'a>(
             } else {
                 0.0
             };
-            let mut widths = [0.0f32; 8];
+            let mut widths = [0.0f32; MAX_STATUS_ICONS];
             let mut sum_w = 0.0f32;
             for i in 0..len {
                 let sw = match ids[i] {
@@ -378,6 +398,9 @@ fn measure_module<'a>(
                     }
                     "network" if snap.config.bar.show_signal_bars && !snap.network.is_ethernet => {
                         dp(19.0)
+                    }
+                    "keyboard_layout" => {
+                        dp(if snap.keyboard_layout.short_label.len() >= 3 { 30.0 } else { 25.0 })
                     }
                     _ => dp(if compact { 18.0 } else { 20.0 }),
                 };
@@ -587,6 +610,12 @@ fn draw_module<'a>(
                 push_hit(tx, item_sz, BarHitAction::TrayOverflow);
             }
         }
+        ModKind::KeyboardLayout => {
+            let island_tone = matches!(style, BarStyle::Island | BarStyle::Islands | BarStyle::Pills | BarStyle::Notch);
+            highlights.push((hov_pill(x, w, dp(2.0)), pal.primary));
+            bar_marks::draw_keyboard_layout_badge(dc, fonts, rect, scale, &snap.keyboard_layout.short_label, pal, island_tone, false)?;
+            push_hit(x, w, BarHitAction::Status(PopoutKind::KeyboardLayout));
+        }
         ModKind::StatusIcons { ids, widths, len } => {
             let pad = dp(match style { BarStyle::Island | BarStyle::Pills => 1.0, BarStyle::Islands | BarStyle::Notch => 4.0, _ => 8.0 });
             let (gap, mut sx) = (dp(if compact { 5.0 } else { 6.5 }), x + pad);
@@ -599,6 +628,8 @@ fn draw_module<'a>(
                     bar_marks::draw_battery_gauge(dc, cache, fonts, ir, scale, true, snap.battery.percent, snap.battery.charging, snap.config.bar.show_battery_pct || matches!(style, BarStyle::Island), pal, island_tone)?;
                 } else if sid == "network" && snap.config.bar.show_signal_bars && !snap.network.is_ethernet {
                     bar_marks::draw_signal_bars(dc, ir, scale, snap.network.connected, snap.network.signal_pct, if island_tone { pal.on_surface } else { pal.secondary }, pal.on_surface.with_alpha(0.24))?;
+                } else if sid == "keyboard_layout" {
+                    bar_marks::draw_keyboard_layout_badge(dc, fonts, ir, scale, &snap.keyboard_layout.short_label, pal, island_tone, false)?;
                 } else {
                     draw_icon(dc, fonts, glyph, dp(if compact { 15.0 } else { 16.5 }), ir, ic_col)?;
                 }
@@ -682,11 +713,12 @@ fn measure_zone<'a>(
     compact: bool,
     content_h: f32,
     has_standalone_viz: bool,
+    has_standalone_kb_layout: bool,
     local_time: &windows::Win32::Foundation::SYSTEMTIME,
 ) -> ZoneMods<'a> {
     let mut out = ZoneMods::new();
     for id in zone {
-        if let Some(m) = measure_module(id, fonts, snap, monitor, workspace, style, scale, compact, content_h, has_standalone_viz, local_time) {
+        if let Some(m) = measure_module(id, fonts, snap, monitor, workspace, style, scale, compact, content_h, has_standalone_viz, has_standalone_kb_layout, local_time) {
             out.push(m);
         }
     }
@@ -706,13 +738,14 @@ fn measure_three_zones<'a>(
     side_h: f32,
     center_h: f32,
     has_standalone_viz: bool,
+    has_standalone_kb_layout: bool,
     local_time: &windows::Win32::Foundation::SYSTEMTIME,
 ) -> [ZoneMods<'a>; 3] {
     let z = split_zones(modules);
     [
-        measure_zone(&z.buf[0][..z.lens[0]], fonts, snap, monitor, workspace, style, scale, compact, side_h, has_standalone_viz, local_time),
-        measure_zone(&z.buf[1][..z.lens[1]], fonts, snap, monitor, workspace, style, scale, compact, center_h, has_standalone_viz, local_time),
-        measure_zone(&z.buf[2][..z.lens[2]], fonts, snap, monitor, workspace, style, scale, compact, side_h, has_standalone_viz, local_time),
+        measure_zone(&z.buf[0][..z.lens[0]], fonts, snap, monitor, workspace, style, scale, compact, side_h, has_standalone_viz, has_standalone_kb_layout, local_time),
+        measure_zone(&z.buf[1][..z.lens[1]], fonts, snap, monitor, workspace, style, scale, compact, center_h, has_standalone_viz, has_standalone_kb_layout, local_time),
+        measure_zone(&z.buf[2][..z.lens[2]], fonts, snap, monitor, workspace, style, scale, compact, side_h, has_standalone_viz, has_standalone_kb_layout, local_time),
     ]
 }
 
@@ -990,6 +1023,7 @@ fn draw_bar_horizontal_inner(
     let mut workspace: Option<WorkspaceInk> = None;
     let mut visualizer_rect: Option<RectF> = None;
     let has_standalone_viz = modules.iter().any(|m| m == "visualizer");
+    let has_standalone_kb_layout = modules.iter().any(|m| m == "keyboard_layout");
 
     let _brushes = BrushScope::enter(dc);
     unsafe {
@@ -1020,7 +1054,7 @@ fn draw_bar_horizontal_inner(
                     flat_len += 1;
                 }
             }
-            let mut mods = measure_zone(&flat[..flat_len], fonts, snap, monitor, &mut workspace, style, scale, compact, float_h, has_standalone_viz, &local_time);
+            let mut mods = measure_zone(&flat[..flat_len], fonts, snap, monitor, &mut workspace, style, scale, compact, float_h, has_standalone_viz, has_standalone_kb_layout, &local_time);
             let mut h_pad = dp(if compact { 9.0 } else { 12.0 });
             let mut mod_gap = dp(if compact { 6.0 } else { 9.0 });
             let mut div_gap = dp(if compact { 5.0 } else { 7.0 });
@@ -1031,8 +1065,8 @@ fn draw_bar_horizontal_inner(
                 matches!(
                     (prev, next),
                     (ModKind::Workspaces, ModKind::Clock { .. } | ModKind::Weather { .. } | ModKind::Media { .. } | ModKind::Visualizer { .. })
-                        | (ModKind::Clock { .. } | ModKind::Weather { .. }, ModKind::StatusIcons { .. } | ModKind::Media { .. } | ModKind::Visualizer { .. } | ModKind::Sysmon | ModKind::Tray { .. } | ModKind::Notifications { .. })
-                        | (ModKind::Media { .. } | ModKind::Visualizer { .. } | ModKind::Sysmon | ModKind::Notifications { .. } | ModKind::Tray { .. }, ModKind::StatusIcons { .. })
+                        | (ModKind::Clock { .. } | ModKind::Weather { .. }, ModKind::KeyboardLayout | ModKind::StatusIcons { .. } | ModKind::Media { .. } | ModKind::Visualizer { .. } | ModKind::Sysmon | ModKind::Tray { .. } | ModKind::Notifications { .. })
+                        | (ModKind::Media { .. } | ModKind::Visualizer { .. } | ModKind::Sysmon | ModKind::Notifications { .. } | ModKind::Tray { .. }, ModKind::KeyboardLayout | ModKind::StatusIcons { .. })
                         | (ModKind::Media { .. } | ModKind::Visualizer { .. }, ModKind::Power)
                 )
             };
@@ -1175,7 +1209,7 @@ fn draw_bar_horizontal_inner(
             let is_notch = matches!(style, BarStyle::Notch);
             let mut zones = measure_three_zones(
                 modules, fonts, snap, monitor, &mut workspace, style, scale, compact,
-                float_h, if is_notch { bar_h_px } else { float_h }, has_standalone_viz, &local_time,
+                float_h, if is_notch { bar_h_px } else { float_h }, has_standalone_viz, has_standalone_kb_layout, &local_time,
             );
             let (mod_gap, z_pad, zone_gap) = (dp(if compact { 5.0 } else { 7.0 }), dp(if compact { 7.0 } else { 9.0 }), dp(8.0));
             let pads = [z_pad, if is_notch { dp(if compact { 12.0 } else { 16.0 }) } else { z_pad }, z_pad];
@@ -1229,7 +1263,7 @@ fn draw_bar_horizontal_inner(
             }
         }
         BarStyle::Pills => {
-            let mut zones = measure_three_zones(modules, fonts, snap, monitor, &mut workspace, style, scale, compact, float_h, float_h, has_standalone_viz, &local_time);
+            let mut zones = measure_three_zones(modules, fonts, snap, monitor, &mut workspace, style, scale, compact, float_h, float_h, has_standalone_viz, has_standalone_kb_layout, &local_time);
             let (pill_pad, pill_gap) = (dp(if compact { 6.0 } else { 7.5 }), dp(if compact { 4.5 } else { 6.0 }));
             let (min_x, max_r) = (gap_x, (mon_w_px - gap_x).max(gap_x));
             let avail_w = max_r - min_x;
@@ -1310,7 +1344,7 @@ fn draw_bar_horizontal_inner(
                 glass_pills.push((bar_rect, 0.0));
             }
 
-            let mut zones = measure_three_zones(modules, fonts, snap, monitor, &mut workspace, style, scale, compact, bar_rect.h, bar_rect.h, has_standalone_viz, &local_time);
+            let mut zones = measure_three_zones(modules, fonts, snap, monitor, &mut workspace, style, scale, compact, bar_rect.h, bar_rect.h, has_standalone_viz, has_standalone_kb_layout, &local_time);
             let (h_pad, mod_gap) = (dp(if compact { 10.0 } else { 14.0 }), dp(if compact { 6.0 } else { 10.0 }));
             let (inner_l, inner_r) = (bar_rect.x + h_pad, (bar_rect.right() - h_pad).max(bar_rect.x + h_pad));
             let total_w = zones[0].width(mod_gap) + zones[1].width(mod_gap) + zones[2].width(mod_gap) + mod_gap * 2.0;
@@ -1555,6 +1589,7 @@ mod tests {
 
             let (pal, mut cfg, mwm, audio, media, network, bt, battery, locks, weather, gauges, notifs, tray, wifi) =
                 make_state();
+            let kb = KeyboardLayoutState::default();
             let modules = sample_modules();
             let mon_w = 1920.0_f32;
             let bar_h = 52.0_f32;
@@ -1576,6 +1611,7 @@ mod tests {
                     bluetooth: &bt,
                     battery: &battery,
                     lock_keys: &locks,
+                    keyboard_layout: &kb,
                     weather: &weather,
                     gauges: &gauges,
                     notifications: &notifs,
@@ -1732,6 +1768,7 @@ mod tests {
 
             let (pal, mut cfg, mwm, audio, media, network, bt, battery, locks, weather, gauges, notifs, tray, wifi) =
                 make_state();
+            let kb = KeyboardLayoutState::default();
             let modules = sample_modules();
             let bar_w = 56.0_f32;
             let mon_h = 900.0_f32;
@@ -1763,6 +1800,7 @@ mod tests {
                     bluetooth: &bt,
                     battery: &battery,
                     lock_keys: &locks,
+                    keyboard_layout: &kb,
                     weather: &weather,
                     gauges: &gauges,
                     notifications: &notifs,
@@ -1839,6 +1877,7 @@ mod tests {
                 bluetooth: &bt,
                 battery: &battery,
                 lock_keys: &locks,
+                keyboard_layout: &kb,
                 weather: &weather,
                 gauges: &gauges,
                 notifications: &notifs,
@@ -1943,6 +1982,7 @@ mod tests {
 
             let (pal, mut cfg, mut mwm, audio, media, network, bt, battery, locks, weather, gauges, notifs, tray, wifi) =
                 make_state();
+            let kb = KeyboardLayoutState::default();
             // Wide 8-workspace setup that exceeds zone budgets even at the 0.5 scale floor.
             let mut wide_ws = Vec::new();
             for i in 1..=8 {
@@ -1989,6 +2029,7 @@ mod tests {
                     bluetooth: &bt,
                     battery: &battery,
                     lock_keys: &locks,
+                    keyboard_layout: &kb,
                     weather: &weather,
                     gauges: &gauges,
                     notifications: &notifs,
@@ -2079,6 +2120,7 @@ mod tests {
 
             let (pal, mut cfg, mwm, audio, media, network, bt, battery, locks, weather, gauges, notifs, tray, wifi) =
                 make_state();
+            let kb = KeyboardLayoutState::default();
             let bitmap = wic.CreateBitmap(1920, 52, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
             let target = factory.CreateWicBitmapRenderTarget(&bitmap, &D2D1_RENDER_TARGET_PROPERTIES::default())?;
             let dc: ID2D1DeviceContext = target.cast()?;
@@ -2101,6 +2143,7 @@ mod tests {
                     bluetooth: &bt,
                     battery: &battery,
                     lock_keys: &locks,
+                    keyboard_layout: &kb,
                     weather: &weather,
                     gauges: &gauges,
                     notifications: &notifs,
@@ -2144,6 +2187,136 @@ mod tests {
                         panic!("{style_name} ({layout:?}): expected visualizer_rect to survive workspaces")
                     });
                     assert!(vr.w >= 24.0 && vr.h >= 12.0, "{style_name}: shrunken visualizer_rect {vr:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_layout_status_and_standalone_dedupes_hits() -> Result<()> {
+        use caelestia_core::state::KeyboardLayoutEntry;
+
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let fonts = FontEngine::new()?;
+            let cache = RenderCache::default();
+
+            let (pal, mut cfg, mwm, audio, media, network, bt, battery, locks, weather, gauges, notifs, tray, wifi) =
+                make_state();
+            cfg.bar.show_keyboard_layout = true;
+            let kb = KeyboardLayoutState {
+                active_hkl: 0x0409_0409,
+                short_label: "EN".into(),
+                language_name: "English (United States)".into(),
+                layout_name: "US".into(),
+                layouts: vec![
+                    KeyboardLayoutEntry {
+                        hkl: 0x0409_0409,
+                        short_label: "EN".into(),
+                        language_name: "English (United States)".into(),
+                        layout_name: "US".into(),
+                        locale_tag: "en-US".into(),
+                    },
+                    KeyboardLayoutEntry {
+                        hkl: 0x042A_042A,
+                        short_label: "VI".into(),
+                        language_name: "Vietnamese".into(),
+                        layout_name: "Vietnamese".into(),
+                        locale_tag: "vi-VN".into(),
+                    },
+                ],
+            };
+
+            let mon_w = 1920.0_f32;
+            let bar_h = 52.0_f32;
+            let bitmap = wic.CreateBitmap(mon_w as u32, bar_h as u32, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+            let target = factory.CreateWicBitmapRenderTarget(&bitmap, &D2D1_RENDER_TARGET_PROPERTIES::default())?;
+            let dc: ID2D1DeviceContext = target.cast()?;
+
+            let status_only: Vec<String> = ["logo", "spacer", "clock", "spacer", "status_icons", "power"]
+                .iter()
+                .map(|s| (*s).into())
+                .collect();
+            let with_standalone: Vec<String> = ["logo", "spacer", "clock", "spacer", "keyboard_layout", "status_icons", "power"]
+                .iter()
+                .map(|s| (*s).into())
+                .collect();
+
+            for style_name in ["island", "islands", "pills", "notch", "frame", "floating", "edge"] {
+                cfg.bar.style = style_name.into();
+                cfg.bar.position = "top".into();
+                let snap = RenderSnapshot {
+                    palette: &pal,
+                    wall_luminance: 0.25,
+                    config: &cfg,
+                    motionwm: &mwm,
+                    audio: &audio,
+                    media: &media,
+                    network: &network,
+                    bluetooth: &bt,
+                    battery: &battery,
+                    lock_keys: &locks,
+                    keyboard_layout: &kb,
+                    weather: &weather,
+                    gauges: &gauges,
+                    notifications: &notifs,
+                    tray_icons: &tray,
+                    active_icon: None,
+                    active_preview: None,
+                    brightness_pct: 0.8,
+                    wifi_radio: Some(true),
+                    keep_awake: false,
+                    startup_enabled: false,
+                    wifi: &wifi,
+                    bluetooth_devices: &[],
+                    lyrics: None,
+                    spectrum: &[],
+                };
+
+                for (label, mods) in [("status_only", &status_only), ("with_standalone", &with_standalone)] {
+                    let mut hits = Vec::new();
+                    let mut trail = WorkspaceTrailAnim::new();
+                    let mut layers = BarLayers::default();
+                    dc.BeginDraw();
+                    let res = draw_bar_horizontal(
+                        &dc,
+                        POINT { x: 0, y: 0 },
+                        &fonts,
+                        &cache,
+                        &snap,
+                        "TEST",
+                        mon_w,
+                        bar_h,
+                        1.0,
+                        false,
+                        mods,
+                        &mut trail,
+                        Some(&mut layers),
+                        &mut hits,
+                    );
+                    dc.EndDraw(None, None)?;
+                    res?;
+
+                    let kb_hits: Vec<_> = hits
+                        .iter()
+                        .filter(|h| matches!(h.action, BarHitAction::Status(PopoutKind::KeyboardLayout)))
+                        .collect();
+                    assert_eq!(
+                        kb_hits.len(),
+                        1,
+                        "{style_name} ({label}): expected exactly 1 KeyboardLayout hit, got {}",
+                        kb_hits.len()
+                    );
+                    let hr = kb_hits[0].rect;
+                    assert!(
+                        hr.x >= 0.0 && hr.y >= 0.0 && hr.w > 18.0 && hr.h > 0.0 && hr.right() <= mon_w + 0.01 && hr.bottom() <= bar_h + 0.01,
+                        "{style_name} ({label}): KeyboardLayout hit out of bounds: {hr:?}"
+                    );
                 }
             }
         }

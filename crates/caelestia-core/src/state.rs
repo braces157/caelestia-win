@@ -380,6 +380,34 @@ pub enum OsdKind {
     ScrollLock,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyboardLayoutEntry {
+    /// Raw Win32 `HKL` handle stored as `usize`.
+    pub hkl: usize,
+    /// Short uppercase language tag shown on the bar badge (e.g. "EN", "VI", "ZH").
+    pub short_label: String,
+    /// Human-readable language name (e.g. "English (United States)", "Vietnamese").
+    pub language_name: String,
+    /// Specific keyboard layout or IME name (e.g. "US", "Vietnamese").
+    pub layout_name: String,
+    /// BCP-47 locale tag when available (e.g. "en-US", "vi-VN").
+    pub locale_tag: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyboardLayoutState {
+    /// Active foreground window's `HKL` (`0` when unavailable).
+    pub active_hkl: usize,
+    /// Short uppercase label for the bar badge (empty when unavailable).
+    pub short_label: String,
+    /// Human-readable active language name.
+    pub language_name: String,
+    /// Human-readable active keyboard layout name.
+    pub layout_name: String,
+    /// All installed session keyboard layouts in Windows order.
+    pub layouts: Vec<KeyboardLayoutEntry>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopoutKind {
     None,
@@ -388,6 +416,7 @@ pub enum PopoutKind {
     Network,
     Bluetooth,
     Battery,
+    KeyboardLayout,
     TrayOverflow,
     Notifications,
 }
@@ -415,6 +444,7 @@ pub enum ShellEvent {
     AudioUpdated { state: AudioState, show_osd: Option<OsdKind> },
     BrightnessUpdated { percent: f32, show_osd: bool },
     LockKeysUpdated { state: LockKeysState, show_osd: Option<OsdKind> },
+    KeyboardLayoutUpdated(KeyboardLayoutState),
     MediaUpdated(MediaState),
     TimelineUpdated(Option<MediaTimeline>),
     NetworkUpdated(NetworkState),

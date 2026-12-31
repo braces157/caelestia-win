@@ -481,6 +481,80 @@ pub(crate) fn draw_battery_gauge(
     Ok(())
 }
 
+/// Compact rounded keycap-style badge showing the active input language code (e.g. `EN`, `VI`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_keyboard_layout_badge(
+    dc: &ID2D1DeviceContext,
+    fonts: &FontEngine,
+    bounds: RectF,
+    scale: f32,
+    label: &str,
+    pal: &M3DarkPalette,
+    island_tone: bool,
+    active: bool,
+) -> Result<()> {
+    if label.is_empty() || bounds.w <= 2.0 || bounds.h <= 2.0 {
+        return Ok(());
+    }
+    let scale = sanitize_scale(scale);
+    let dp = |v: f32| v * scale;
+
+    let badge_h = dp(17.5).min(bounds.h);
+    let pref_w = dp(if label.len() >= 3 { 30.0 } else { 25.0 });
+    let badge_w = bounds.w.min(pref_w).max(dp(18.0).min(bounds.w));
+    let badge_r = RectF::new(
+        bounds.x + (bounds.w - badge_w) * 0.5,
+        bounds.y + (bounds.h - badge_h) * 0.5,
+        badge_w,
+        badge_h,
+    );
+    let rad = dp(5.5).min(badge_r.h * 0.45);
+
+    let (fill_col, border_col, text_col) = if active {
+        (
+            pal.primary_container.with_alpha(0.92),
+            pal.primary.with_alpha(0.55),
+            pal.on_primary_container,
+        )
+    } else if island_tone {
+        (
+            pal.on_surface.with_alpha(0.11),
+            pal.on_surface.with_alpha(0.18),
+            pal.on_surface.with_alpha(0.96),
+        )
+    } else {
+        (
+            pal.surface_container_high.with_alpha(0.78),
+            pal.on_surface.with_alpha(0.14),
+            pal.secondary,
+        )
+    };
+
+    let fill_br = brush(dc, fill_col)?;
+    let border_br = brush(dc, border_col)?;
+    let rr = rrect(badge_r, rad);
+    unsafe {
+        dc.FillRoundedRectangle(&rr, &fill_br);
+        dc.DrawRoundedRectangle(&rr, &border_br, dp(0.85), None);
+    }
+
+    let font_sz = dp(if label.len() >= 3 { 8.5 } else { 9.5 });
+    draw_text(
+        dc,
+        fonts,
+        label,
+        FAMILY_SANS,
+        font_sz,
+        FontEngine::weight_semibold(),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        badge_r,
+        text_col,
+        false,
+    )?;
+    Ok(())
+}
+
 /// Compact 2-bar CPU (`pal.primary`) + RAM (`pal.tertiary`) mini meter.
 /// Renders stacked horizontal rails when `horizontal`, or vertical bars side-by-side when vertical.
 pub(crate) fn draw_mini_sysmon(

@@ -810,6 +810,7 @@ fn draw_unsynced_viewport(
 mod tests {
     use super::*;
     use caelestia_core::lyrics::{LyricLine, Lyrics};
+    use caelestia_core::state::KeyboardLayoutState;
     use windows::core::Interface;
     use windows::Win32::{
         Graphics::{Direct2D::*, Imaging::*},
@@ -885,6 +886,7 @@ mod tests {
                     bluetooth: &Default::default(),
                     battery: &Default::default(),
                     lock_keys: &Default::default(),
+                    keyboard_layout: &KeyboardLayoutState::default(),
                     weather: &Default::default(),
                     gauges: &Default::default(),
                     notifications: &[],
@@ -998,6 +1000,7 @@ mod tests {
                     bluetooth: &Default::default(),
                     battery: &Default::default(),
                     lock_keys: &Default::default(),
+                    keyboard_layout: &KeyboardLayoutState::default(),
                     weather: &Default::default(),
                     gauges: &Default::default(),
                     notifications: &[],
