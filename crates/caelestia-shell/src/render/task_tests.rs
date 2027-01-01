@@ -350,6 +350,43 @@ fn the_calendar_popup_has_working_month_buttons() -> Result<()> {
 }
 
 #[test]
+fn the_sound_popup_gives_every_app_its_own_controls() -> Result<()> {
+    let palette = M3DarkPalette::caelestia_default();
+    let (config, mut base, tasks) = (ShellConfig::default(), Base::default(), TaskbarState::default());
+    let output = |name: &str, active| AudioOutput { id: name.into(), name: name.into(), detail: "Sample device".into(), form: 1, active };
+    for (count, rows) in [(None, 0), (Some(0), 1), (Some(3), 3), (Some(12), 8)] {
+        base.1 = AudioState {
+            volume: 0.8, mic_volume: 0.6, outputs: vec![output("Headset", true), output("Speakers", false)],
+            apps: count.map(|n| (0..n).map(|i| AudioApp {
+                key: format!("app{i}"), name: format!("App {i}"), volume: 1. - i as f32 * 0.08, muted: i == 1, playing: i == 0 || i == 11,
+                icon: Some(SharedBitmap::new((16, 16, COLORS[i % COLORS.len()].repeat(256)))), ..Default::default()
+            }).collect()),
+            ..Default::default()
+        };
+        assert_eq!(audio_app_rows(&base.1), rows);
+        let content = PopoutContent { audio_outputs: 2, audio_apps: rows, ..Default::default() };
+        let (w, h) = popout_size(PopoutKind::Audio, content);
+        let mut hits = Vec::new();
+        with_target(w, h, &format!("sound_{}.png", count.map_or("closed".into(), |n| n.to_string())), |dc, fonts| draw_popout_panel(
+            dc, POINT::default(), fonts, &RenderCache::default(), &snapshot(&config, &palette, &tasks, &base), PopoutKind::Audio, w, h, 1., None, 1.,
+            Hover::default(), &mut hits,
+        ))?;
+        let sliders: Vec<_> = hits.iter().filter_map(|hit| match &hit.action { PanelClickAction::AppSetVolume(key) => Some(key.as_str()), _ => None }).collect();
+        assert_eq!(sliders.len(), count.unwrap_or(0).min(8));
+        assert!(count != Some(12) || sliders.contains(&"app11"), "an app that plays must not be left out");
+        for (i, a) in hits.iter().enumerate() {
+            assert!(a.rect.y >= 0. && a.rect.bottom() <= h && a.rect.right() <= w, "{:?} outside", a.action);
+            for b in &hits[i + 1..] {
+                let (r, q) = (a.rect, b.rect);
+                let apart = r.right() <= q.x + 0.5 || q.right() <= r.x + 0.5 || r.bottom() <= q.y + 0.5 || q.bottom() <= r.y + 0.5;
+                assert!(apart, "{:?} overlaps {:?}", a.action, b.action);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn icon_position_moves_the_buttons() -> Result<()> {
     let mut config = ShellConfig::default();
     Setting::ApplyPreset("taskbar").apply_fields(&mut config);

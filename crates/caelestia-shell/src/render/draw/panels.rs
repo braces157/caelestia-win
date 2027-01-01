@@ -42,6 +42,10 @@ const TRAY_ICON: f32 = 16.;
 /// Output devices listed in the volume popup.
 const OUTPUT_ROWS: usize = 6;
 const OUTPUT_ROW: f32 = 42.;
+/// The "App volumes" row, and each app below it when open.
+const APPS_HEADER: f32 = 46.;
+const APP_ROW: f32 = 46.;
+const APP_ROWS: usize = 8;
 
 /// Keyboard layouts listed in the layout picker popup.
 const LAYOUT_ROWS: usize = 6;
@@ -57,6 +61,8 @@ pub struct PopoutContent {
     pub tray_icons: usize,
     pub preview_aspect: Option<f32>,
     pub audio_outputs: usize,
+    /// Rows in the list of app volumes, when open.
+    pub audio_apps: usize,
     pub wifi_switch: bool,
     /// Rows in the Wi-Fi popup's network list.
     pub wifi_rows: usize,
@@ -73,6 +79,15 @@ pub struct PopoutContent {
     pub task_actions: bool,
 }
 
+fn outputs_height(rows: usize) -> f32 {
+    if rows > 0 { 23. + rows as f32 * OUTPUT_ROW } else { 0. }
+}
+
+/// Rows the list of app volumes takes. An open list without apps says so in one.
+pub fn audio_app_rows(audio: &AudioState) -> usize {
+    audio.apps.as_ref().map_or(0, |apps| apps.len().clamp(1, APP_ROWS))
+}
+
 pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
     match kind {
         PopoutKind::ActiveWindow => match content.preview_aspect {
@@ -84,7 +99,7 @@ pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
         },
         PopoutKind::Audio => {
             let rows = content.audio_outputs.min(OUTPUT_ROWS);
-            (334., 202. + if rows > 0 { 23. + rows as f32 * OUTPUT_ROW } else { 0. })
+            (334., 202. + outputs_height(rows) + APPS_HEADER + content.audio_apps.min(APP_ROWS) as f32 * APP_ROW)
         }
         PopoutKind::Network => (308., devices::network_height(content)),
         PopoutKind::Bluetooth => (308., devices::bluetooth_height(content)),
@@ -348,6 +363,61 @@ impl<'a> Panel<'a> {
         let knob = mix(p.outline, p.on_primary, on);
         self.fill(r(cx - radius, cy - radius, 2. * radius, 2. * radius), radius, knob)
     }
+    fn app_volumes(
+        &self, y: f32, cache: &RenderCache, audio: &AudioState, hover: Hover, hits: &mut Vec<PanelHitRegion>,
+    ) -> Result<()> {
+        let (p, w) = (self.p, self.width());
+        let open = audio.apps.is_some();
+        let row = r(14., y + 2., w - 28., 38.);
+        self.fill(row, 13., p.surface_container_high.with_alpha(if open { 1. } else { 0.55 }))?;
+        self.fill(row, 13., p.primary.with_alpha(0.16 * hover.at(hits.len())))?;
+        self.icon(r(row.x + 12., row.y, 20., row.h), "tune", 17., p.primary)?;
+        self.text(r(row.x + 42., row.y, row.w - 84., row.h), "App volumes", 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        self.icon(r(row.right() - 34., row.y, 24., row.h), if open { "expand_less" } else { "expand_more" }, 18., p.on_surface_variant)?;
+        hits.push(PanelHitRegion { rect: self.px(row), action: PanelClickAction::AudioApps });
+        let Some(apps) = &audio.apps else { return Ok(()) };
+        let top = y + APPS_HEADER;
+        if apps.is_empty() {
+            return self.text(r(20., top, w - 40., APP_ROW - 6.), "No app is using sound", 12.5, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+        }
+        // With more apps than fit, those that play come first.
+        let mut shown: Vec<&AudioApp> = apps.iter().collect();
+        if shown.len() > APP_ROWS {
+            shown.sort_by_key(|app| !app.playing);
+            shown.truncate(APP_ROWS);
+        }
+        for (i, app) in shown.into_iter().enumerate() {
+            let y = top + i as f32 * APP_ROW;
+            let tint = if app.muted { p.error } else if app.playing { p.primary } else { p.on_surface_variant };
+            let button = r(18., y + 4., 36., 36.);
+            let hot = hover.at(hits.len());
+            self.fill(button, 18., tint.with_alpha(0.10 + 0.14 * hot))?;
+            let icon = self.px(r(25., y + 11., 22., 22.));
+            let drawn = !app.muted && app.icon.as_ref().is_some_and(|source| {
+                cache.icon(self.dc, source).and_then(|bitmap| draw_bitmap(self.dc, &bitmap, icon)).is_ok()
+            });
+            if !drawn {
+                self.icon(button, if app.muted { "volume_off" } else { "volume_up" }, 17., tint)?;
+            }
+            hits.push(PanelHitRegion { rect: self.px(button), action: PanelClickAction::AppToggleMute(app.key.clone()) });
+
+            let (x, span) = (66., w - 66. - 25.);
+            let level = app.volume.clamp(0., 1.);
+            let ink = if app.playing { p.on_surface } else { p.on_surface_variant };
+            self.text(r(x, y + 4., span - 50., 18.), &app.name, 12.5, ink, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+            let pct = stack_fmt!(8, "{:.0}%", level * 100.);
+            self.text(r(x + span - 55., y + 4., 60., 18.), if app.muted { "Muted" } else { pct.as_str() }, 11.5, tint, DWRITE_TEXT_ALIGNMENT_TRAILING, true)?;
+            let track = y + 31.;
+            let rad = 5. + 1.8 * hover.at(hits.len());
+            let knob = x + span * level;
+            self.fill(r(x, track - 2.5, span, 5.), 2.5, p.surface_container_highest)?;
+            self.fill(r(x, track - 2.5, span * level, 5.), 2.5, if app.muted { p.outline } else { tint })?;
+            self.fill(r(knob - rad - 1.5, track - rad - 1.5, 2. * rad + 3., 2. * rad + 3.), 12., p.surface)?;
+            self.fill(r(knob - rad, track - rad, 2. * rad, 2. * rad), rad, tint)?;
+            hits.push(PanelHitRegion { rect: self.px(r(x, track - 9., span, 20.)), action: PanelClickAction::AppSetVolume(app.key.clone()) });
+        }
+        Ok(())
+    }
     fn outputs(
         &self,
         y: f32,
@@ -467,6 +537,7 @@ pub fn draw_popout_panel(
             ui.line(76., 73., w - 98.)?;
             ui.slider(82., true, snap.audio, hover, hits)?;
             ui.outputs(137., &snap.audio.outputs, hover, hits)?;
+            ui.app_volumes(141. + outputs_height(snap.audio.outputs.len().min(OUTPUT_ROWS)), cache, snap.audio, hover, hits)?;
             ui.settings("Sound settings", "ms-settings:sound", hover, hits)?;
         }
         PopoutKind::Network => devices::network(&ui, snap, switch, hover, hits)?,

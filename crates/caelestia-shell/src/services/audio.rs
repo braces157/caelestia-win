@@ -26,7 +26,8 @@ use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
 use crate::event_bus::EventSender;
-use caelestia_core::state::{AudioOutput, AudioState, OsdKind, ShellEvent};
+use crate::services::app_volume::AppVolumes;
+use caelestia_core::state::{AudioApp, AudioOutput, AudioState, OsdKind, ShellEvent};
 
 const fn property(fmtid: u128, pid: u32) -> PROPERTYKEY {
     PROPERTYKEY { fmtid: GUID::from_u128(fmtid), pid }
@@ -126,6 +127,9 @@ fn set_default_output(enumerator: &IMMDeviceEnumerator, id: &str) -> Result<()> 
     Ok(())
 }
 
+/// How often an open list of app volumes looks for changes.
+const APP_LIST_INTERVAL: Duration = Duration::from_millis(600);
+
 pub enum AudioCommand {
     SetVolume(f32),
     DeltaVolume(f32),
@@ -135,6 +139,12 @@ pub enum AudioCommand {
     SetOutput(String),
     RefreshOutputs,
     RebindDevices,
+    /// Open or close the list of app volumes.
+    ShowApps(bool),
+    /// Keep that list up to date, while someone looks at it.
+    WatchApps(bool),
+    SetAppVolume(String, f32),
+    ToggleAppMute(String),
 }
 
 #[derive(Clone)]
@@ -157,6 +167,18 @@ impl AudioController {
     }
     pub fn toggle_mic_mute(&self) {
         let _ = self.tx.send(AudioCommand::ToggleMicMute);
+    }
+    pub fn show_apps(&self, show: bool) {
+        let _ = self.tx.send(AudioCommand::ShowApps(show));
+    }
+    pub fn watch_apps(&self, watch: bool) {
+        let _ = self.tx.send(AudioCommand::WatchApps(watch));
+    }
+    pub fn set_app_volume(&self, key: String, v: f32) {
+        let _ = self.tx.send(AudioCommand::SetAppVolume(key, v.clamp(0.0, 1.0)));
+    }
+    pub fn toggle_app_mute(&self, key: String) {
+        let _ = self.tx.send(AudioCommand::ToggleAppMute(key));
     }
     pub fn set_output(&self, id: String) {
         let _ = self.tx.send(AudioCommand::SetOutput(id));
@@ -382,9 +404,58 @@ fn audio_thread(sender: EventSender, cmd_tx: Sender<AudioCommand>, rx: Receiver<
 
     read_initial(&render_ep, &mic_ep);
 
+    let mut app_volumes = AppVolumes::default();
+    let mut watching = false;
+    // Changes the open app list and reports it when that made a difference.
+    let update_apps = |change: &mut dyn FnMut(&mut Option<Vec<AudioApp>>)| {
+        let changed = {
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let before = g.apps.clone();
+            change(&mut g.apps);
+            (g.apps != before).then(|| g.clone())
+        };
+        if let Some(state) = changed {
+            sender.send_blocking(ShellEvent::AudioUpdated { state, show_osd: None });
+        }
+    };
+
     // Sleeps completely in kernel until an outbound command or device switch arrives!
-    while let Ok(cmd) = rx.recv() {
+    loop {
+        let open = shared.lock().unwrap_or_else(|e| e.into_inner()).apps.is_some();
+        let cmd = if watching && open {
+            match rx.recv_timeout(APP_LIST_INTERVAL) {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Timeout) => AudioCommand::WatchApps(true),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            }
+        };
         match cmd {
+            AudioCommand::ShowApps(show) => {
+                let apps = show.then(|| app_volumes.list(&enumerator));
+                update_apps(&mut |list| list.clone_from(&apps));
+            }
+            AudioCommand::WatchApps(watch) => {
+                watching = watch;
+                if watch && open {
+                    let apps = app_volumes.list(&enumerator);
+                    update_apps(&mut |list| *list = Some(apps.clone()));
+                }
+            }
+            AudioCommand::SetAppVolume(key, level) => {
+                app_volumes.set_volume(&key, level);
+                update_apps(&mut |list| if let Some(app) = list.iter_mut().flatten().find(|a| a.key == key) { app.volume = level; });
+            }
+            AudioCommand::ToggleAppMute(key) => {
+                update_apps(&mut |list| if let Some(app) = list.iter_mut().flatten().find(|a| a.key == key) {
+                    app.muted = !app.muted;
+                    app_volumes.set_muted(&key, app.muted);
+                });
+            }
             AudioCommand::SetVolume(v) => {
                 if let Some(ref ep) = render_ep {
                     let _ = unsafe { ep.SetMasterVolumeLevelScalar(v, std::ptr::null()) };

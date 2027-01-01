@@ -415,7 +415,7 @@ fn resolve_path(target: &str) -> String {
     newest().map_or_else(|| target.to_string(), |p| p.to_string_lossy().into_owned())
 }
 
-fn target_icon(target: &str) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn target_icon(target: &str) -> Option<(u32, u32, Vec<u8>)> {
     let path = resolve_path(target);
     if !path.starts_with(APPS_FOLDER) {
         let mut wide = [0u16; 260];

@@ -106,6 +106,7 @@ To disable automatic startup, turn off the switch in Settings or run `.\caelesti
 | Change volume | Scroll on the upper half (vertical bar) or left half (horizontal bar), outside workspaces |
 | Mute or unmute | Right-click the speaker icon |
 | Change display brightness | Scroll on the lower half (vertical bar) or right half (horizontal bar), on supported displays |
+| Set the volume of one app | Hover or click the speaker icon and open **App volumes**. Click an app's icon to mute it |
 | Choose speakers or headphones | Hover or click the speaker icon and pick a device |
 | Jump within a song | Click the arc around the cover, or the progress bar on the Media page |
 | Read the whole song | Click the lyrics on the Media page; click a line to jump to it |

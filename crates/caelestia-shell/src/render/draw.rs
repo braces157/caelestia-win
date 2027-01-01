@@ -47,7 +47,7 @@ use caelestia_core::motionwm::{
     app_category_icon, window_category_icon, MotionWmMonitorState, MotionWmState,
 };
 use caelestia_core::state::{
-    AudioOutput, AudioState, BatteryState, BluetoothState, KeyboardLayoutState, LockKeysState,
+    AudioApp, AudioOutput, AudioState, BatteryState, BluetoothState, KeyboardLayoutState, LockKeysState,
     MediaState, MediaTimeline, NetworkState, NotificationItem, OsdKind, PopoutKind, SharedBitmap,
     SysGaugesState, TrayIconInfo, WeatherState, WindowPreview,
 };
@@ -92,6 +92,10 @@ impl HitRegion {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelClickAction {
     AudioSetVolume,
+    /// Opens or closes the list of app volumes.
+    AudioApps,
+    AppSetVolume(String),
+    AppToggleMute(String),
     AudioToggleMute,
     MicSetVolume,
     MicToggleMute,
@@ -1781,6 +1785,7 @@ mod media_scene;
 mod playback;
 pub use playback::PlaybackMotion;
 pub use panels::{
+    audio_app_rows,
     bluetooth_rows, notification_max_scroll, notification_panel_height, popout_size, wifi_rows, Hover, PopoutContent,
 };
 

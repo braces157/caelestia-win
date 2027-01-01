@@ -88,7 +88,7 @@ use crate::render::compositor::{is_device_lost_err, AttachedPanel, DockMotion, G
 use crate::render::dashboard::{Dashboard, SETTINGS_TAB};
 use crate::render::draw::{
     bar_visualizer::{self, VizAnimState},
-    bluetooth_rows, notification_max_scroll, notification_panel_height, paint_dock_icon, wifi_rows, SPECTRUM_BANDS,
+    bluetooth_rows, notification_max_scroll, notification_panel_height, audio_app_rows, paint_dock_icon, wifi_rows, SPECTRUM_BANDS,
     RenderCache, PlaybackMotion, audio_bar_key, draw_bar_for_position, draw_dashboard_panel,
     draw_calendar_panel, draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel,
     settings_hub::{draw_settings_hub, SettingsHubState},
@@ -1695,6 +1695,7 @@ struct ShellApp {
     /// The button just clicked: its popup stays away until the pointer leaves it.
     task_hover_muted: Option<String>,
     task_press: Option<TaskPress>,
+    watching_app_volumes: bool,
     /// Buttons hopping because their app starts or asks for attention.
     task_jumps: Vec<(String, Instant)>,
     /// Pinned apps or their order changed and are not written to the file yet.
@@ -1848,6 +1849,7 @@ impl ShellApp {
             taskbar: TaskbarState::default(),
             task_hover_muted: None,
             task_press: None,
+            watching_app_volumes: false,
             task_jumps: Vec::new(),
             pins_unsaved: false,
             brightness_pct: 0.75,
@@ -2405,6 +2407,7 @@ impl ShellApp {
             tray_icons: self.tray_icons.len(),
             preview_aspect: None,
             audio_outputs: self.audio.outputs.len(),
+            audio_apps: audio_app_rows(&self.audio),
             wifi_switch: self.wifi_radio.is_some(),
             wifi_rows: wifi_rows(&self.wifi_networks, self.wifi_radio),
             bluetooth_rows: bluetooth_rows(&self.bluetooth_devices, self.bluetooth.powered),
@@ -3146,7 +3149,7 @@ impl ShellApp {
             ShellEvent::AudioUpdated { state, show_osd } => {
                 let bar_changed = audio_bar_key(&self.audio) != audio_bar_key(&state);
                 let changed = self.audio != state;
-                let resized = self.audio.outputs.len() != state.outputs.len();
+                let resized = self.audio.outputs.len() != state.outputs.len() || audio_app_rows(&self.audio) != audio_app_rows(&state);
                 self.audio = state;
                 for h in &mut self.hosts {
                     h.bar_dirty |= bar_changed;
@@ -3536,6 +3539,7 @@ impl ShellApp {
 
     fn handle_panel_hover(&mut self, mon_idx: usize, x: f32, y: f32, left_down: bool) {
         let (mut drag_vol, mut drag_setting) = (None, None);
+        let mut drag_app = None;
         if let Some(h) = self.hosts.get_mut(mon_idx) {
             h.pointer_in_panel = true;
             h.dash_grace_until = None;
@@ -3571,6 +3575,7 @@ impl ShellApp {
                     if !hr.contains(x, y) { continue; }
                     let frac = ((x - hr.rect.x) / hr.rect.w.max(1.0)).clamp(0.0, 1.0);
                     match hr.action {
+                        PanelClickAction::AppSetVolume(ref key) => drag_app = Some((key.clone(), frac)),
                         PanelClickAction::AudioSetVolume => drag_vol = Some((false, frac)),
                         PanelClickAction::MicSetVolume => drag_vol = Some((true, frac)),
                         PanelClickAction::SettingSlider(slider) => drag_setting = Some(slider.at(frac)),
@@ -3579,6 +3584,7 @@ impl ShellApp {
                 }
             }
         }
+        if let Some((key, frac)) = drag_app { self.audio_ctl.set_app_volume(key, frac); }
         if let Some((is_mic, frac)) = drag_vol {
             if is_mic { self.audio_ctl.set_mic_volume(frac); } else { self.audio_ctl.set_volume(frac); }
         }
@@ -3965,6 +3971,9 @@ impl ShellApp {
             PanelClickAction::AudioSetVolume => self.audio_ctl.set_volume(slider_frac(hr.rect)),
             PanelClickAction::MicToggleMute => self.audio_ctl.toggle_mic_mute(),
             PanelClickAction::MicSetVolume => self.audio_ctl.set_mic_volume(slider_frac(hr.rect)),
+            PanelClickAction::AudioApps => self.audio_ctl.show_apps(self.audio.apps.is_none()),
+            PanelClickAction::AppSetVolume(key) => self.audio_ctl.set_app_volume(key, slider_frac(hr.rect)),
+            PanelClickAction::AppToggleMute(key) => self.audio_ctl.toggle_app_mute(key),
             PanelClickAction::MediaPrev => self.media_ctl.prev(),
             PanelClickAction::MediaPlayPause => self.media_ctl.play_pause(),
             PanelClickAction::MediaNext => self.media_ctl.next(),
@@ -4265,6 +4274,11 @@ impl ShellApp {
                     win.mark_dirty();
                 }
             }
+        }
+        let watch = self.popout_open(PopoutKind::Audio);
+        if watch != self.watching_app_volumes {
+            self.watching_app_volumes = watch;
+            self.audio_ctl.watch_apps(watch);
         }
         self.check_auto_hide(now);
         if need_gauge_refresh {
@@ -4611,6 +4625,7 @@ impl ShellApp {
                     tray_icons: snap.tray_icons.len(),
                     preview_aspect: h.preview_aspect,
                     audio_outputs: snap.audio.outputs.len(),
+                    audio_apps: audio_app_rows(snap.audio),
                     wifi_switch: snap.wifi_radio.is_some(),
                     wifi_rows: wifi_rows(snap.wifi, snap.wifi_radio),
                     bluetooth_rows: bluetooth_rows(snap.bluetooth_devices, snap.bluetooth.powered),

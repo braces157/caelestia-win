@@ -20,6 +20,22 @@ pub struct AudioState {
     pub device_name: String,
     /// Playback devices that are plugged in, for the output picker.
     pub outputs: Vec<AudioOutput>,
+    /// Apps with sound, while the list of app volumes is open.
+    pub apps: Option<Vec<AudioApp>>,
+}
+
+/// The volume of one app, relative to the main volume.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioApp {
+    /// Identifies the app across updates.
+    pub key: String,
+    pub name: String,
+    /// Executable, empty for the sounds of Windows itself.
+    pub path: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub playing: bool,
+    pub icon: Option<SharedBitmap>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

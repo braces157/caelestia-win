@@ -1,3 +1,4 @@
+pub mod app_volume;
 pub mod audio;
 pub mod config_watch;
 pub mod gpu;

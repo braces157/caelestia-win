@@ -1521,6 +1521,7 @@ mod tests {
         mwm.monitors.insert("TEST".into(), mon);
 
         let audio = AudioState {
+            apps: None,
             volume: 0.65,
             muted: false,
             mic_volume: 0.8,
