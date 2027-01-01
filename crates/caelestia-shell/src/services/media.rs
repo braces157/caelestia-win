@@ -603,6 +603,8 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
     let mut st = SmtcLoopState::new(MediaConfig::default().preferred_players);
     let mut last_published_pin: Option<(u64, Option<PersistedPin>)> = None;
     let mut cover = cover::Cover::default();
+    // The cover changed while the player gave no track to show it with.
+    let mut cover_changed = false;
     let mut sent_art: Option<SharedBitmap> = None;
     let mut wic_cache: Option<IWICImagingFactory> = None;
     let mut write_buf: Vec<u8> = Vec::with_capacity(512);
@@ -614,7 +616,11 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
         let idle = std::time::Duration::from_secs(5);
         let cmd = match rx.recv_timeout(look.unwrap_or(idle).min(idle)) {
             Ok(cmd) => Some(cmd),
-            Err(mpsc::RecvTimeoutError::Timeout) if look.is_some_and(|wait| wait <= idle) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) if look.is_some_and(|wait| wait <= idle) => {
+                // Looking for a cover may take a while, and the shell restarts a silent worker.
+                worker::publish(Update::Alive, &mut sent_art, &mut write_buf);
+                None
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 worker::publish(Update::Alive, &mut sent_art, &mut write_buf);
                 continue;
@@ -708,7 +714,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
         let look_again = cover.next_look().is_some_and(|at| std::time::Instant::now() >= at);
         if (st.refresh || look_again) && let Some(epoch) = st.init_epoch {
             // Looking for a late cover is no news by itself.
-            let mut news = st.refresh;
+            let mut news = st.refresh || st.timeline;
             let state = if let Some(idx) = selected_idx {
                 let t = &st.tracked[idx];
                 let s = &t.session;
@@ -761,6 +767,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                     }
                     if changed || st.properties || look_again {
                         let picture = props.Thumbnail().ok().and_then(|thumb| read_thumbnail(&thumb));
+                        news |= std::mem::take(&mut cover_changed);
                         news |= cover.offer(picture.as_deref(), std::time::Instant::now(), |bytes| {
                             decode_image_with_wic(&mut wic_cache, bytes, (256, 256), false).map(SharedBitmap::new)
                         });
@@ -769,7 +776,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                     state
                 } else {
                     // Counts as a look, or a player that stopped answering would be asked nonstop.
-                    cover.offer(None, std::time::Instant::now(), |_| None);
+                    cover_changed |= cover.offer(None, std::time::Instant::now(), |_| None);
                     MediaState {
                         sessions: st.current_sessions.clone(),
                         ..Default::default()
@@ -785,7 +792,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                 title: state.title.clone(),
             });
             let tagged_pin = (epoch, effective_pin.clone());
-            if last_published_pin.as_ref() != Some(&tagged_pin) {
+            if news && last_published_pin.as_ref() != Some(&tagged_pin) {
                 last_published_pin = Some(tagged_pin);
                 worker::publish(Update::Pin { epoch, pin: effective_pin }, &mut sent_art, &mut write_buf);
             }

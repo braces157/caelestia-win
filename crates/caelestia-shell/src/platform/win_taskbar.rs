@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM};
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, ReleaseMutex, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
@@ -54,6 +56,30 @@ fn write_marker(path: &Path, (owner, state): (u32, u32)) -> std::io::Result<()> 
     std::fs::rename(&staging, path)
 }
 
+/// Held while the record is read and changed, so the guard of an old shell
+/// cannot delete what a new one has just written.
+struct RecordLock(HANDLE);
+
+impl RecordLock {
+    fn take() -> Option<Self> {
+        unsafe {
+            let mutex = CreateMutexW(None, false, w!("Local\\CaelestiaWinTaskbarRecord")).ok()?;
+            let lock = Self(mutex);
+            // Nobody holds it for long. One left behind by a crash counts as free.
+            matches!(WaitForSingleObject(mutex, 5000), WAIT_OBJECT_0 | WAIT_ABANDONED).then_some(lock)
+        }
+    }
+}
+
+impl Drop for RecordLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 fn taskbars() -> Vec<HWND> {
     let mut found: Vec<HWND> = find_explorer_tray(HWND::default()).into_iter().collect();
     let mut last = None;
@@ -90,6 +116,7 @@ pub fn hide() {
     if taskbars().is_empty() {
         return; // Explorer is still starting; registering the AppBars tries again.
     }
+    let Some(_lock) = RecordLock::take() else { return };
     // A marker left by a crash holds the real original state; keep it.
     let marker = read_marker();
     let original = marker.map_or_else(|| appbar_state(None), |(_, state)| state);
@@ -133,10 +160,17 @@ pub fn is_hidden() -> bool {
 /// Puts the taskbar back as it was, if this or an earlier run hid it.
 pub fn restore() {
     HIDDEN.store(false, Ordering::Release);
-    let Some((_, original)) = read_marker() else { return };
+    restore_for(None);
+}
+
+/// Restores what `owner` hid, or whoever did for `None`. Returns false when that
+/// has to wait for Explorer to have a taskbar.
+fn restore_for(owner: Option<u32>) -> bool {
+    let Some(_lock) = RecordLock::take() else { return false };
+    let Some((_, original)) = read_marker().filter(|(by, _)| owner.is_none_or(|owner| owner == *by)) else { return true };
     let bars = taskbars();
     if bars.is_empty() {
-        return; // Keep the marker until there is a taskbar to restore.
+        return false; // Keep the marker until there is a taskbar to restore.
     }
     for hwnd in bars {
         unsafe {
@@ -145,6 +179,7 @@ pub fn restore() {
     }
     appbar_state(Some(original));
     let _ = std::fs::remove_file(marker_path());
+    true
 }
 
 /// Body of the guard process: waits for the shell to end, then cleans up after
@@ -153,11 +188,15 @@ pub fn run_guard(pid: u32) {
     unsafe {
         if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
             WaitForSingleObject(process, INFINITE);
-            let _ = windows::Win32::Foundation::CloseHandle(process);
+            let _ = CloseHandle(process);
         }
     }
-    if read_marker().is_some_and(|(owner, _)| owner == pid) {
-        restore();
+    // Explorer may be gone as well, and then needs a moment to come back.
+    for _ in 0..1800 {
+        if restore_for(Some(pid)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
 

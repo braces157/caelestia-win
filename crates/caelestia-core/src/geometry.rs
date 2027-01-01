@@ -151,7 +151,9 @@ pub fn build_attached_path(side: BarPosition, span: f32, depth: f32, gaps: (f32,
         (gap < 0.5, fillet.min(gap.max(0.0)), corner * room)
     };
     let ((start_docked, before, start_r), (end_docked, after, end_r)) = (end(gaps.0), end(gaps.1));
-    let rise = if start_docked || end_docked { fillet } else { 0.0 };
+    // Along a short panel this corner and the one at the other end share the room.
+    let dock = fillet.min(span * 0.5);
+    let rise = if start_docked || end_docked { dock } else { 0.0 };
     let (near, far, len) = (before, before + span, before + span + after);
     let deep = depth + rise;
     // (along the bar, away from it) to box coordinates.
@@ -167,15 +169,15 @@ pub fn build_attached_path(side: BarPosition, span: f32, depth: f32, gaps: (f32,
     let mut path = vec![PathCmd::BeginOuter(at(0.0, 0.0))];
     if start_docked {
         path.push(PathCmd::LineTo(at(0.0, deep)));
-        path.push(arc(at(fillet, depth), fillet, true));
+        path.push(arc(at(dock, depth), dock, true));
     } else {
         path.push(arc(at(near, before), before, true));
         path.push(PathCmd::LineTo(at(near, depth - start_r)));
         path.push(arc(at(near + start_r, depth), start_r, false));
     }
     if end_docked {
-        path.push(PathCmd::LineTo(at(len - fillet, depth)));
-        path.push(arc(at(len, deep), fillet, true));
+        path.push(PathCmd::LineTo(at(len - dock, depth)));
+        path.push(arc(at(len, deep), dock, true));
         path.push(PathCmd::LineTo(at(len, 0.0)));
     } else {
         path.push(PathCmd::LineTo(at(far - end_r, depth)));
@@ -399,6 +401,19 @@ mod tests {
         let free = build_attached_path(BarPosition::Bottom, 200.0, 300.0, (500.0, 500.0), 20.0, 28.0).path;
         assert!(matches!(free[1], PathCmd::ArcTo { clockwise: false, .. }));
         assert!(matches!(free[3], PathCmd::ArcTo { clockwise: true, .. }));
+    }
+
+    #[test]
+    fn corners_of_a_short_attached_panel_do_not_cross() {
+        for gaps in [(0.0, 500.0), (500.0, 0.0), (0.0, 0.0)] {
+            let o = build_attached_path(BarPosition::Top, 78.0, 300.0, gaps, 48.0, 32.0);
+            // The outer edge only ever goes on along the bar.
+            let outer: Vec<f32> = o.path.iter().filter_map(|cmd| match *cmd {
+                PathCmd::LineTo(p) | PathCmd::ArcTo { end: p, .. } if (p.y - 300.0).abs() < 1e-3 => Some(p.x),
+                _ => None,
+            }).collect();
+            assert!(outer.len() >= 2 && outer.windows(2).all(|p| p[0] <= p[1] + 1e-3), "{gaps:?}: {outer:?}");
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Probe the current desktop on the UI thread, after shell callbacks return.
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -112,6 +113,25 @@ thread_local! {
     static UI: RefCell<Option<EventSender>> = const { RefCell::new(None) };
 }
 
+/// Whether a window that moved is on another monitor than the last time. Programs
+/// that place windows raise no event of their own for it.
+fn changed_monitor(hwnd: HWND) -> bool {
+    thread_local! {
+        static MONITORS: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
+    }
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return false;
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+    MONITORS.with_borrow_mut(|known| {
+        // Closed windows are not worth tracking; starting over costs one scan each.
+        if known.len() >= 512 {
+            known.clear();
+        }
+        known.insert(hwnd.0 as isize, monitor) != Some(monitor)
+    })
+}
+
 fn signal(what: u8) {
     if SIGNALS.fetch_or(what, Ordering::AcqRel) & what == 0 {
         UI.with_borrow(|ui| if let Some(ui) = ui { ui.wake() });
@@ -200,6 +220,9 @@ impl FullscreenWatcher {
                                 signal(FOREGROUND);
                             }
                         }
+                    }
+                    if event == EVENT_OBJECT_LOCATIONCHANGE && changed_monitor(hwnd) {
+                        crate::services::tasks::rescan();
                     }
                     match event {
                         EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {

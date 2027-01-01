@@ -173,8 +173,11 @@ mod tests {
         let apps = volumes.list(&enumerator);
         println!("{} apps, {} with icons, in {:?}", apps.len(), apps.iter().filter(|a| a.icon.is_some()).count(), started.elapsed());
         assert!(!apps.is_empty());
-        volumes.set_volume(&apps[0].key, apps[0].volume);
+        // Setting a row sets all its streams, so take one where that changes nothing.
+        let even = apps.iter().find(|a| volumes.sessions.iter().filter(|s| s.key == a.key).all(|s| (s.level - a.volume).abs() < 1e-3));
+        let Some(app) = even.cloned() else { return };
+        volumes.set_volume(&app.key, app.volume);
         let again = volumes.list(&enumerator);
-        assert!((again[0].volume - apps[0].volume).abs() < 1e-3);
+        assert!(again.iter().any(|a| a.key == app.key && (a.volume - app.volume).abs() < 1e-3));
     }
 }

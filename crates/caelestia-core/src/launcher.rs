@@ -106,6 +106,22 @@ impl LauncherState {
         (self.selected, self.first) = (0, 0);
     }
 
+    /// Takes a newly read list of apps without moving the selection to another app.
+    pub fn replace_apps(&mut self, apps: &[AppEntry]) {
+        let chosen = self.rows.get(self.selected).cloned();
+        let first = self.first;
+        self.refresh(apps);
+        let same = |row: &LauncherRow| match (row, &chosen) {
+            (LauncherRow::App(a), Some(LauncherRow::App(b))) => a.path == b.path,
+            (LauncherRow::Run(_), Some(LauncherRow::Run(_))) => true,
+            _ => false,
+        };
+        if let Some(at) = self.rows.iter().position(same) {
+            self.selected = at;
+            self.first = first.clamp(at.saturating_sub(VISIBLE_ROWS - 1), at);
+        }
+    }
+
     pub fn type_char(&mut self, c: char) -> bool {
         if c.is_control() || self.query.chars().count() >= 120 {
             return false;
@@ -190,6 +206,18 @@ mod tests {
         s.refresh(&apps);
         assert_eq!((s.selected, s.first), (0, 0));
         assert_eq!(s.rows.last(), Some(&LauncherRow::Run("app 1".into())));
+    }
+
+    #[test]
+    fn a_new_list_of_apps_keeps_the_chosen_one() {
+        let app = |name: &str| AppEntry { name: name.into(), path: format!("{name}.exe"), launch_count: 0 };
+        let mut s = LauncherState::default();
+        s.refresh(&[app("Calculator"), app("Firefox")]);
+        s.step(1);
+        s.replace_apps(&[app("Blender"), app("Calculator"), app("Firefox")]);
+        assert!(matches!(&s.rows[s.selected], LauncherRow::App(a) if a.name == "Firefox"));
+        s.replace_apps(&[app("Blender")]);
+        assert_eq!((s.selected, s.first), (0, 0), "the chosen app is gone");
     }
 
     #[test]

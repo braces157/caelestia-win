@@ -56,6 +56,9 @@ pub fn paint_dock_icon(
     draw_badge(dc, fonts, snap, &icon.item, dst)
 }
 
+/// How far a badge may reach past its icon, as a share of the icon.
+pub(crate) const BADGE_ROOM: f32 = 0.29;
+
 /// The unread count, or a dot when the app only asks for attention.
 fn draw_badge(dc: &ID2D1DeviceContext, fonts: &FontEngine, snap: &RenderSnapshot<'_>, item: &TaskItem, icon: RectF) -> Result<()> {
     if !snap.config.taskbar.show_badges || (item.badge == 0 && !item.wants_attention()) {
@@ -69,8 +72,10 @@ fn draw_badge(dc: &ID2D1DeviceContext, fonts: &FontEngine, snap: &RenderSnapshot
     };
     let h = icon.h * if text.is_empty() { 0.36 } else { 0.56 };
     let w = h.max(h * (0.45 + 0.42 * text.len() as f32));
-    let r = RectF::new(icon.right() - w * 0.62, icon.y - h * 0.38, w, h);
     let rim = icon.h * 0.05;
+    // Wide ones move in, as the dock keeps only so much room around an icon.
+    let x = (icon.right() - w * 0.62).min(icon.right() + icon.w * BADGE_ROOM - rim - w);
+    let r = RectF::new(x, icon.y - h * 0.38, w, h);
     fill_rr(dc, RectF::new(r.x - rim, r.y - rim, r.w + 2.0 * rim, r.h + 2.0 * rim), h, pal.surface)?;
     fill_rr(dc, r, h * 0.5, pal.error)?;
     draw_text(

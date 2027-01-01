@@ -107,7 +107,15 @@ fn check_bar(config: &ShellConfig, tasks: &TaskbarState, w: f32, h: f32, name: &
     assert!(hits.iter().any(|h| matches!(h.action, BarHitAction::Power)), "{name}: app buttons pushed out the power button");
     let shown = hits.iter().filter(|h| matches!(h.action, BarHitAction::Task(_))).count();
     let folded = hits.iter().find_map(|h| match &h.action { BarHitAction::TaskOverflow(ids) => Some(ids.len()), _ => None }).unwrap_or(0);
-    assert_eq!(shown + folded, tasks.items.len(), "{name}: an app is neither on the bar nor in the popup");
+    let mut ids: Vec<&String> = hits.iter().flat_map(|h| match &h.action {
+        BarHitAction::Task(id) => std::slice::from_ref(id),
+        BarHitAction::TaskOverflow(ids) => ids.as_slice(),
+        _ => &[],
+    }).collect();
+    let mut expected: Vec<&String> = tasks.items.iter().map(|item| &item.id).collect();
+    ids.sort();
+    expected.sort();
+    assert_eq!(ids, expected, "{name}: an app is neither on the bar nor in the popup");
     Ok((shown, folded))
 }
 
@@ -334,7 +342,13 @@ fn hidden_compositor_dock_popup_and_auto_hide() -> Result<()> {
                 };
                 tree.set_attached_panel(&gfx, &AttachedPanel { side, region, content, gaps: if step % 2 == 0 { (300., 300.) } else { (0., 300.) } }, 1., 20., 28.)?;
                 let away = depth / 260. * 54.;
-                tree.set_bar_placement(windows_numerics::Vector2::new(origin.0, origin.1 + if side == BarPosition::Bottom { away } else { -away }), horizontal)?;
+                let (dx, dy) = match side {
+                    BarPosition::Left => (-away, 0.),
+                    BarPosition::Right => (away, 0.),
+                    BarPosition::Top => (0., -away),
+                    BarPosition::Bottom => (0., away),
+                };
+                tree.set_bar_placement(windows_numerics::Vector2::new(origin.0 + dx, origin.1 + dy), horizontal)?;
                 gfx.commit()?;
             }
             // And back to a floating card, as when the style changes.
@@ -522,6 +536,15 @@ fn the_popup_has_a_target_for_every_window_and_action() -> Result<()> {
             )
         })?;
         assert_eq!(hits.len(), expected, "{name}");
+        if name == "two_windows" {
+            use PanelClickAction::*;
+            let actions: Vec<_> = hits.iter().map(|hit| hit.action.clone()).collect();
+            let target = tasks.items[1].target.clone();
+            assert_eq!(actions, [
+                TaskFocus(11), TaskClose(11), TaskFocus(12), TaskClose(12),
+                TaskLaunch(target.clone()), TaskPin(target), TaskCloseAll("app1".into()),
+            ]);
+        }
         if name == "long_overflow" {
             assert!(matches!(&hits.last().unwrap().action, PanelClickAction::TaskActivate(id) if id == "app29"), "the last app can be reached");
         }

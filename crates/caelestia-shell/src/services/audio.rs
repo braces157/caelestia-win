@@ -437,7 +437,14 @@ fn audio_thread(sender: EventSender, cmd_tx: Sender<AudioCommand>, rx: Receiver<
         match cmd {
             AudioCommand::ShowApps(show) => {
                 let apps = show.then(|| app_volumes.list(&enumerator));
-                update_apps(&mut |list| list.clone_from(&apps));
+                let state = {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    g.apps = apps;
+                    g.clone()
+                };
+                // Always answered: a volume change that was on its way may have shown
+                // the old list again, and a second click has to get past that.
+                sender.send_blocking(ShellEvent::AudioUpdated { state, show_osd: None });
             }
             AudioCommand::WatchApps(watch) => {
                 watching = watch;

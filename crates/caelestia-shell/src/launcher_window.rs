@@ -19,7 +19,7 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowLongPtrW, LoadCursorW, RegisterClassW, SetForegroundWindow,
@@ -118,7 +118,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } < 0;
     let at = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
     let event = match msg {
-        WM_KEYDOWN => command_key(VIRTUAL_KEY(wparam.0 as u16), down(VK_CONTROL), down(VK_SHIFT)),
+        WM_KEYDOWN => command_key(
+            // AltGr is reported as Ctrl and Alt together, and types letters.
+            VIRTUAL_KEY(wparam.0 as u16), down(VK_CONTROL) && !down(VK_MENU), down(VK_SHIFT),
+        ),
         WM_CHAR => typed(&mut input, wparam.0 as u16),
         // A window that opens under a resting pointer also gets a move; it must not steal the selection.
         WM_MOUSEMOVE => {

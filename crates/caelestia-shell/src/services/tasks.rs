@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
+    GetCurrentThreadId,
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
@@ -46,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT,
     GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PM_REMOVE,
     QS_ALLINPUT, SC_CLOSE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    PostThreadMessageW, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use caelestia_core::motionwm::MotionWmWindow;
@@ -214,8 +216,8 @@ impl Scanner {
         let own = std::process::id();
         let foreground = unsafe {
             let fg = GetForegroundWindow();
-            // A dialog focuses the button of the window that owns it.
-            if fg.is_invalid() { fg } else { GetAncestor(fg, GA_ROOTOWNER) }
+            // A dialog focuses the button of the window that owns it, unless it has its own.
+            if fg.is_invalid() || eligible(fg, own).is_some() { fg } else { GetAncestor(fg, GA_ROOTOWNER) }
         };
         let mut out = Vec::new();
         for hwnd in handles {
@@ -294,6 +296,18 @@ fn eligible(hwnd: HWND, own_pid: u32) -> Option<(u32, String, String)> {
     }
 }
 
+static WATCHER: AtomicU32 = AtomicU32::new(0);
+/// Asks the watcher to look again.
+const RESCAN: u32 = WM_APP + 1;
+
+/// Looks at the windows again, for changes the watcher gets no event for.
+pub fn rescan() {
+    let thread = WATCHER.load(Ordering::Acquire);
+    if thread != 0 {
+        unsafe { let _ = PostThreadMessageW(thread, RESCAN, WPARAM(0), LPARAM(0)); }
+    }
+}
+
 /// Watches windows on its own thread and reports the list whenever it changes.
 pub fn spawn_task_service(sender: EventSender) {
     unsafe extern "system" fn changed(
@@ -325,6 +339,7 @@ pub fn spawn_task_service(sender: EventSender) {
             }
         }
         listen_for_flashes();
+        WATCHER.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
         let mut scanner = Scanner::default();
         let mut last: Option<Vec<TaskWindow>> = None;
         let mut due: Option<Instant> = None;
@@ -332,6 +347,10 @@ pub fn spawn_task_service(sender: EventSender) {
             unsafe {
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.hwnd.is_invalid() && msg.message == RESCAN {
+                        DIRTY.with(|d| d.set(true));
+                        continue;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }

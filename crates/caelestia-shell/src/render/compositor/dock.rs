@@ -18,6 +18,7 @@ const GLIDE_S: f32 = 0.07;
 
 /// Room around the icon on its surface for the badge, as a share of its size.
 const MARGIN: f32 = 0.3;
+const _: () = assert!(crate::render::draw::BADGE_ROOM <= MARGIN);
 
 struct Sprite {
     icon: DockIcon,

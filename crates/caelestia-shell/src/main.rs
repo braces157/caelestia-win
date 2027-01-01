@@ -593,6 +593,8 @@ struct TaskPress {
     grab: f32,
     /// Moved far enough to be a drag rather than a click.
     dragging: bool,
+    /// When the button was first seen up without a message about it.
+    up_since: Option<Instant>,
 }
 
 /// What is left of a hidden bar to touch, in pixels.
@@ -2648,6 +2650,11 @@ impl ShellApp {
         if !hide {
             self.flush_after_fullscreen();
         }
+        if old.bar.popup_place() != self.config.bar.popup_place() || old.bar.popups_connect() != self.config.bar.popups_connect() {
+            // Otherwise an open popup stays behind while its clickable area moves.
+            let open: Vec<_> = self.hosts.iter().map(|h| h.popout_kind).filter(|kind| *kind != PopoutKind::None).collect();
+            for kind in open { self.refit_popout(kind); }
+        }
         self.refresh_module_flags();
         self.sync_lyrics();
     }
@@ -2821,7 +2828,12 @@ impl ShellApp {
 
     fn handle_launcher_input(&mut self) {
         let Some(events) = self.launcher.as_ref().map(LauncherWindow::take_events) else { return };
+        // Rows are numbered as last drawn, so they say nothing after an edit.
+        let mut changed = false;
         for event in events {
+            if changed && matches!(event, LauncherInput::Point(_) | LauncherInput::Click(_)) {
+                continue;
+            }
             if self.launcher.as_ref().is_some_and(LauncherWindow::is_waiting) {
                 match event {
                     LauncherInput::Char(c) if !c.is_whitespace() => self.show_waiting_launcher(),
@@ -2847,6 +2859,7 @@ impl ShellApp {
                 LauncherInput::Close => { self.close_launcher(true); return; }
             };
             if edited {
+                changed = true;
                 self.launcher_state.refresh(self.launcher_apps.as_deref().unwrap_or_default());
             }
         }
@@ -3311,12 +3324,13 @@ impl ShellApp {
                 }
             }
             ShellEvent::LauncherApps(apps) => {
-                self.launcher_apps = Some(apps);
+                // Nothing at all means that reading failed.
+                if !apps.is_empty() || self.launcher_apps.is_none() {
+                    self.launcher_apps = Some(apps);
+                }
                 // Arrives once per opening. Keep what was typed or selected meanwhile.
                 if self.launcher.is_some() {
-                    let selected = self.launcher_state.selected;
-                    self.launcher_state.refresh(self.launcher_apps.as_deref().unwrap_or_default());
-                    self.launcher_state.step(selected as isize);
+                    self.launcher_state.replace_apps(self.launcher_apps.as_deref().unwrap_or_default());
                     self.launcher_changed();
                 }
             }
@@ -3959,7 +3973,7 @@ impl ShellApp {
             return;
         }
         let (from, start) = if h.bar_pos.is_horizontal() { (x, hr.rect.x) } else { (y, hr.rect.y) };
-        self.task_press = Some(TaskPress { mon_idx, id: id.clone(), from, grab: from - start, dragging: false });
+        self.task_press = Some(TaskPress { mon_idx, id: id.clone(), from, grab: from - start, dragging: false, up_since: None });
     }
 
     /// Follows the pointer with a pressed app button. Returns false when none is being dragged.
@@ -4093,6 +4107,20 @@ impl ShellApp {
         for h in &mut self.hosts { h.dock_moving = true; }
     }
 
+    /// Lets go of a button whose release Windows did not report, which can happen
+    /// outside of the bar.
+    fn check_task_press(&mut self, now: Instant) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+        let Some(press) = &mut self.task_press else { return };
+        // Either one may be the main button. A message on its way gets time to arrive.
+        let held = [VK_LBUTTON, VK_RBUTTON].into_iter().any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0);
+        if held {
+            press.up_since = None;
+        } else if now.duration_since(*press.up_since.get_or_insert(now)) >= Duration::from_millis(400) {
+            self.end_task_drag();
+        }
+    }
+
     /// Slides unused bars away.
     fn check_auto_hide(&mut self, now: Instant) {
         if !self.hosts.iter().any(|h| h.auto_hides && !h.bar_hidden && !h.is_fullscreen) {
@@ -4125,6 +4153,10 @@ impl ShellApp {
         if open && same {
             if let Some(h) = self.hosts.get_mut(mon_idx) { h.hover_close_at = None; }
             return;
+        }
+        // The popups share what they show, so one that is still closing elsewhere goes now.
+        for (i, h) in self.hosts.iter_mut().enumerate() {
+            if i != mon_idx && h.popout_kind == PopoutKind::Tasks { h.clear_inactive_panels(true, false, true); }
         }
         self.taskbar.popout = Some(popout);
         (self.taskbar.popout_device, self.taskbar.popout_first) = (device, 0);
@@ -4579,6 +4611,7 @@ impl ShellApp {
             self.watching_app_volumes = watch;
             self.audio_ctl.watch_apps(watch);
         }
+        self.check_task_press(now);
         self.check_auto_hide(now);
         if need_gauge_refresh {
             self.last_gauge_sample = now;
@@ -5135,6 +5168,9 @@ impl ShellApp {
         } else if self.bar_has_standalone_viz() && !self.audio.muted && self.audio.volume > 0.0 {
             // Lightweight onset probe while unmuted & silent so non-SMTC audio wakes cleanly.
             wait = wait.min(100);
+        }
+        if self.task_press.is_some() {
+            wait = wait.min(150);
         }
         if self.device_recovery_retry_at.is_some() {
             return wait;

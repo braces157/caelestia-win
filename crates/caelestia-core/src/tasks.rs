@@ -319,8 +319,11 @@ pub fn remember_order(order: &mut Vec<String>, items: &[TaskItem]) {
     }
     // Forget closed apps first when the list grows too long.
     while order.len() > MAX_ORDER {
-        let closed = order.iter().position(|t| !items.iter().any(|item| same_app(&item.target, t)));
-        order.remove(closed.unwrap_or(0));
+        match order.iter().position(|t| !items.iter().any(|item| same_app(&item.target, t))) {
+            Some(closed) => { order.remove(closed); }
+            // Apps that are not listed come last, so leaving out the end keeps every place.
+            None => order.truncate(MAX_ORDER),
+        }
     }
 }
 
@@ -474,6 +477,17 @@ mod tests {
         assert_eq!((state.popout_rows(), state.popout_preview()), (3, None));
         state.popout_device = Some("D1".into());
         assert_eq!((state.popout_rows(), state.popout_preview()), (1, Some(1)));
+    }
+
+    #[test]
+    fn more_apps_than_can_be_remembered_stay_in_place() {
+        let paths: Vec<String> = (0..MAX_ORDER + 1).map(|i| format!(r"C:\p\app{i}.exe")).collect();
+        let mut c = cfg(&paths.iter().map(String::as_str).collect::<Vec<_>>(), true);
+        let items = build_items(&[], &c, &HashMap::new());
+        remember_order(&mut c.order, &items);
+        assert_eq!(c.order.len(), MAX_ORDER);
+        let again = build_items(&[], &c, &HashMap::new());
+        assert!(items.iter().zip(&again).all(|(a, b)| a.id == b.id));
     }
 
     #[test]

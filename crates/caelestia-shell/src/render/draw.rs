@@ -994,6 +994,7 @@ pub mod settings_hub;
 pub mod launcher;
 mod task_buttons;
 pub use task_buttons::{paint_dock_icon, DockIcon, DockLook};
+pub(crate) use task_buttons::BADGE_ROOM;
 mod workspaces;
 use workspaces::WorkspaceInk;
 

@@ -82,7 +82,10 @@ pub fn gpu(luid: LUID) -> Option<f32> {
 }
 
 pub fn cpu() -> Option<f32> {
-    shared_memory(w!("MAHMSharedMemory"), afterburner_cpu).or_else(|| shared_memory(w!("CoreTempMappingObject"), core_temp_cpu))
+    shared_memory(w!("MAHMSharedMemory"), afterburner_cpu)
+        // Newer versions add to the end of the old layout and use another name.
+        .or_else(|| shared_memory(w!("CoreTempMappingObjectEx"), core_temp_cpu))
+        .or_else(|| shared_memory(w!("CoreTempMappingObject"), core_temp_cpu))
 }
 
 /// Runs `read` on the memory another program shares under `name`.
@@ -156,12 +159,17 @@ fn core_temp_cpu(data: &[u8]) -> Option<f32> {
     const CORES: usize = TJ_MAX + 128 * 4;
     const TEMPS: usize = CORES + 8;
     const FLAGS: usize = TEMPS + 256 * 4 + 4 * 4 + 100;
-    let cores = (u32_at(data, CORES)? as usize * (u32_at(data, CORES + 4)? as usize).max(1)).min(256);
+    const MAX_CPUS: usize = 128;
+    let per_cpu = u32_at(data, CORES)? as usize;
+    let cores = per_cpu.saturating_mul((u32_at(data, CORES + 4)? as usize).clamp(1, MAX_CPUS)).min(256);
     let (fahrenheit, below_max) = (*data.get(FLAGS)? != 0, *data.get(FLAGS + 1)? != 0);
-    let limit = u32_at(data, TJ_MAX)? as f32;
     let hottest = (0..cores)
-        .filter_map(|i| f32_at(data, TEMPS + i * 4))
-        .map(|t| if below_max { limit - t } else { t })
+        .filter_map(|i| {
+            let t = f32_at(data, TEMPS + i * 4)?;
+            // Cores are listed processor by processor, each of which has a limit.
+            let limit = u32_at(data, TJ_MAX + i / per_cpu * 4)? as f32;
+            Some(if below_max { limit - t } else { t })
+        })
         .filter(|t| t.is_finite())
         .fold(f32::MIN, f32::max);
     plausible(if fahrenheit { (hottest - 32.0) / 1.8 } else { hottest })
@@ -217,5 +225,12 @@ mod tests {
         data[1544 + 1024 + 16 + 100 + 1] = 1;
         assert_eq!(core_temp_cpu(&data), Some(52.0), "given as distance to the limit");
         assert_eq!(core_temp_cpu(&data[..1000]), None);
+        // Two processors of one core with limits of their own.
+        put(&mut data, 1028, &90u32.to_le_bytes());
+        put(&mut data, 1536, &1u32.to_le_bytes());
+        put(&mut data, 1540, &2u32.to_le_bytes());
+        put(&mut data, 1544, &40f32.to_le_bytes());
+        put(&mut data, 1548, &20f32.to_le_bytes());
+        assert_eq!(core_temp_cpu(&data), Some(70.0));
     }
 }

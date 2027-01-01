@@ -594,8 +594,9 @@ pub fn tasks_centered(modules: &[String]) -> Option<bool> {
     let gap = |list: &[String]| list.iter().any(|m| m == "spacer");
     match (gap(&modules[..at]), gap(&modules[at..])) {
         (true, true) => Some(true),
-        (false, _) => Some(false),
-        (true, false) => None,
+        (false, true) => Some(false),
+        // Without any gap the whole bar sits in the middle, buttons included.
+        (_, false) => None,
     }
 }
 
@@ -1000,11 +1001,12 @@ mod tests {
         assert_eq!(cfg.bar.compact_modules, ["workspaces", "spacer", "tasks", "spacer", "clock", "power"]);
 
         // Bars without gaps, or with the buttons at the end, work too.
-        for list in [vec!["logo", "clock", "tasks"], vec!["tasks"], vec!["logo", "spacer", "clock", "tasks"]] {
+        for list in [vec!["logo", "clock", "tasks"], vec!["tasks"], vec!["logo", "spacer", "clock", "tasks"], vec!["logo", "tasks", "clock"]] {
             for centered in [true, false, true] {
                 cfg.bar.modules = list.iter().map(|m| m.to_string()).collect();
                 Setting::TasksCentered(centered).apply(&mut cfg);
                 assert_eq!(tasks_centered(&cfg.bar.modules), Some(centered), "{list:?}");
+                assert!(cfg.bar.modules.iter().any(|m| m == "spacer"), "{list:?}: nothing to push the buttons aside");
                 assert_eq!(cfg.bar.modules.iter().filter(|m| *m == "tasks").count(), 1);
             }
         }

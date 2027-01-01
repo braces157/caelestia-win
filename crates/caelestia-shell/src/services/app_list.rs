@@ -70,7 +70,11 @@ pub fn load(sender: EventSender) {
             Ok(apps) => {
                 sender.send_blocking(ShellEvent::LauncherApps(apps));
             }
-            Err(err) => eprintln!("Could not list the installed apps: {err}"),
+            Err(err) => {
+                eprintln!("Could not list the installed apps: {err}");
+                // Ends the loading message. An earlier list stays.
+                sender.send_blocking(ShellEvent::LauncherApps(Vec::new()));
+            }
         }
     });
 }

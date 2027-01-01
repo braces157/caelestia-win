@@ -20,7 +20,9 @@ pub(super) struct Cover {
     /// Tells the encoded picture behind `art` from others without decoding it.
     digest: Option<u64>,
     since: Option<Instant>,
-    /// The picture came from this track, not the one before.
+    /// The picture was first seen with an earlier track.
+    inherited: bool,
+    /// It belongs to this track, as far as the last look could tell.
     own: bool,
     tries: usize,
     next: Option<Instant>,
@@ -42,6 +44,7 @@ impl Cover {
         }
         self.track = track.into();
         (self.since, self.own, self.tries, self.next) = (Some(now), false, 0, Some(now));
+        self.inherited = true;
         true
     }
 
@@ -63,10 +66,13 @@ impl Cover {
             && let Some(art) = picture.and_then(decode)
         {
             (self.art, self.digest, self.own, self.next) = (Some(art), digest, true, None);
+            self.inherited = false;
             return true;
         }
         // The same picture can be right, for the next song of an album, or only late.
-        self.own |= digest.is_some() && digest == self.digest;
+        if self.inherited {
+            self.own = digest.is_some() && digest == self.digest;
+        }
         if self.next.is_some_and(|at| now >= at) {
             self.next = RETRIES.get(self.tries).map(|ms| now + Duration::from_millis(*ms));
             self.tries += 1;
@@ -141,6 +147,12 @@ mod tests {
         cover.offer(Some(b"one"), t, decode);
         cover.set_track("b", t);
         run(&mut cover, t, |_| None);
+        assert!(shown(&cover).is_none());
+        // Nor does a player that only hands out the old one at first.
+        cover.set_track("a2", t);
+        cover.offer(Some(b"one"), t, decode);
+        cover.set_track("b2", t);
+        run(&mut cover, t, |after| (after.as_millis() < 200).then_some(b"one"));
         assert!(shown(&cover).is_none());
         cover.set_track("c", t);
         run(&mut cover, t, |after| Some(if after.as_millis() < 400 { b"broken" } else { b"whole" }));
