@@ -5,4 +5,5 @@ pub mod fullscreen;
 pub mod hotkeys;
 pub mod instance;
 pub mod monitors;
+pub mod win_key;
 pub mod win_taskbar;

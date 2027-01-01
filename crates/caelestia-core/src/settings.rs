@@ -77,6 +77,7 @@ pub enum Setting {
     ClockAction(&'static str),
     AutoHide(bool),
     LogoAction(&'static str),
+    WindowsKey(&'static str),
     HideWindowsTaskbar(bool),
     /// Move the bar module at an index one place later (`true`) or earlier.
     MoveModule(usize, bool),
@@ -233,6 +234,7 @@ fn reset_taskbar_look(taskbar: &mut TaskbarConfig) {
         this_monitor_only: taskbar.this_monitor_only,
         middle_click: std::mem::take(&mut taskbar.middle_click),
         logo_action: std::mem::take(&mut taskbar.logo_action),
+        windows_key: std::mem::take(&mut taskbar.windows_key),
         hide_windows_taskbar: taskbar.hide_windows_taskbar,
         ..d
     };
@@ -264,7 +266,7 @@ const RESET_DEFAULTS_FIELDS: &[Field] = &[
     ("taskbar", "show_badges"), ("bar", "connected_popups"),
     ("bar", "clock_action"), ("bar", "dashboard_position"), ("bar", "popup_position"), ("bar", "auto_hide"), ("bar", "auto_hide_delay_ms"),
     ("taskbar", "max_items"), ("taskbar", "this_monitor_only"), ("taskbar", "hover_preview"),
-    ("taskbar", "middle_click"), ("taskbar", "logo_action"), ("taskbar", "hide_windows_taskbar"),
+    ("taskbar", "middle_click"), ("taskbar", "logo_action"), ("taskbar", "windows_key"), ("taskbar", "hide_windows_taskbar"),
 ];
 
 #[inline]
@@ -421,6 +423,7 @@ impl Setting {
             Self::ClockAction(v) => set!(str cfg.bar.clock_action, v, ("bar", "clock_action")),
             Self::AutoHide(on) => set!(cfg.bar.auto_hide, on, ("bar", "auto_hide")),
             Self::LogoAction(v) => set!(str cfg.taskbar.logo_action, v, ("taskbar", "logo_action")),
+            Self::WindowsKey(v) => set!(str cfg.taskbar.windows_key, v, ("taskbar", "windows_key")),
             Self::HideWindowsTaskbar(on) => set!(cfg.taskbar.hide_windows_taskbar, on, ("taskbar", "hide_windows_taskbar")),
             Self::MoveModule(index, later) => {
                 let list = &mut cfg.bar.modules;
@@ -917,6 +920,7 @@ mod tests {
             Setting::TaskIndicator("line"),
             Setting::TaskMaxItems(500),
             Setting::HideWindowsTaskbar(true),
+            Setting::WindowsKey("dashboard"),
         ] {
             fields.extend(change.apply_fields(&mut cfg));
         }
@@ -945,6 +949,7 @@ mod tests {
         cfg.taskbar = TaskbarConfig {
             pinned: vec![r"C:\a.exe".into()], order: vec![r"C:\a.exe".into()], hide_windows_taskbar: true,
             this_monitor_only: true, label_width_dp: 90.0, middle_click: "close".into(), logo_action: "start_menu".into(),
+            windows_key: "launcher".into(),
             ..Default::default()
         };
         let want = cfg.taskbar.clone();

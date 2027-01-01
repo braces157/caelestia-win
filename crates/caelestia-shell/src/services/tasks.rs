@@ -568,7 +568,7 @@ fn split_command(command: &str) -> (String, String) {
 pub fn open_start_menu() {
     let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_LWIN, dwFlags: flags, ..Default::default() } },
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_LWIN, dwFlags: flags, dwExtraInfo: crate::platform::win_key::OWN_INPUT, ..Default::default() } },
     };
     unsafe {
         SendInput(&[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);

@@ -58,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use caelestia_core::anim::{step_all, AnimCurve, TimedAnim, WorkspaceTrailAnim};
 use caelestia_core::color::M3DarkPalette;
-use caelestia_core::config::{AppearanceConfig, BarPosition, ClockAction, LogoAction, MiddleClick, PanelPlace, ShellConfig, TaskbarConfig};
+use caelestia_core::config::{AppearanceConfig, BarPosition, ClockAction, LogoAction, MiddleClick, PanelPlace, ShellConfig, TaskbarConfig, WindowsKey};
 use caelestia_core::geometry::{FrameGeometrySpec, PanelProtrusion, RectF};
 use caelestia_core::motionwm::MotionWmState;
 use caelestia_core::state::{
@@ -74,6 +74,7 @@ use caelestia_core::tasks::{
 };
 
 use crate::event_bus::{EventBus, EventSender};
+use crate::platform::win_key::{self, WinKey};
 use crate::platform::{file_drop, win_taskbar};
 use crate::platform::appbar::{init_appbar_class, FrameAppBars};
 use crate::platform::control::{
@@ -292,6 +293,13 @@ fn show_input_hwnd(hwnd: HWND, rect: Option<(i32, i32, i32, i32)>) {
         };
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
     }
+}
+
+/// Whether a mouse button is down, or was pressed since the last call.
+fn mouse_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+    // Ask about every button, since asking is what resets them.
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(|key| unsafe { GetAsyncKeyState(key.0 as i32) } != 0).contains(&true)
 }
 
 fn push_ui(msg: UiMsg) {
@@ -681,6 +689,8 @@ struct MonitorHost {
     dash_open: bool,
     cal_month_offset: i32,
     dash_grace_until: Option<Instant>,
+    /// Opened by a key, so it waits for the pointer, or for a click elsewhere.
+    dash_by_key: bool,
     popout_kind: PopoutKind,
     preview_aspect: Option<f32>,
     popout_center_x: f32,
@@ -897,6 +907,7 @@ impl MonitorHost {
             dash_open: false,
             cal_month_offset: 0,
             dash_grace_until: None,
+            dash_by_key: false,
             popout_kind: PopoutKind::None,
             preview_aspect: None,
             popout_center_x: w as f32 * 0.5,
@@ -1702,6 +1713,8 @@ struct ShellApp {
     task_hover_muted: Option<String>,
     task_press: Option<TaskPress>,
     watching_app_volumes: bool,
+    /// Listens for the Windows key while it opens something of ours.
+    win_key: Option<WinKey>,
     launcher: Option<LauncherWindow>,
     /// The launcher while it plays its way out, and when to drop it.
     launcher_leaving: Option<(LauncherWindow, Instant)>,
@@ -1862,6 +1875,7 @@ impl ShellApp {
             task_hover_muted: None,
             task_press: None,
             watching_app_volumes: false,
+            win_key: None,
             launcher: None,
             launcher_leaving: None,
             launcher_state: LauncherState::default(),
@@ -1906,6 +1920,7 @@ impl ShellApp {
         };
         app.rebuild_tasks();
         app.rebuild_monitors()?;
+        app.sync_win_key();
         spawn_task_service(app.bus.sender());
         Ok(app)
     }
@@ -2330,6 +2345,7 @@ impl ShellApp {
             h.playback = PlaybackMotion::new(self.media.playing);
             h.render_cache.prewarm_media();
             h.dash_grace_until = Some(Instant::now() + Duration::from_millis(1200));
+            h.dash_by_key = false;
             h.dash_anim.set_target(1.0, AnimCurve::ExpressiveDefaultSpatial.default_duration_s(), AnimCurve::ExpressiveDefaultSpatial);
         }
         if self.hosts.get(mon_idx).is_some_and(|h| h.dashboard.tab() == 1) {
@@ -2548,6 +2564,7 @@ impl ShellApp {
                 (self.palette, self.wall_luminance) = resolve_palette(after);
             }
         }
+        self.sync_win_key();
         if old.hotkeys != self.config.hotkeys {
             self.control_host.update_hotkeys(&self.config.hotkeys);
         }
@@ -2691,6 +2708,16 @@ impl ShellApp {
         match win.leave(&self.gfx, give_focus_back).and_then(|time| self.gfx.commit().map(|()| time)) {
             Ok(time) => self.launcher_leaving = Some((win, Instant::now() + time)),
             Err(err) => eprintln!("Could not animate the launcher: {err}"),
+        }
+    }
+
+    /// Opens the launcher of the settings, and the built-in one if they name none.
+    fn open_search(&mut self, mon_idx: usize, origin: Option<(f32, f32)>) {
+        let launcher = &self.config.launcher;
+        if !launcher.is_builtin() && !launcher.external_command.is_empty() {
+            self.trigger_action_on(mon_idx, "launcher");
+        } else {
+            self.toggle_launcher(mon_idx, origin);
         }
     }
 
@@ -3452,7 +3479,45 @@ impl ShellApp {
         }
     }
 
+    /// Starts or stops listening for the Windows key, as the settings say.
+    fn sync_win_key(&mut self) {
+        let wanted = self.register_appbars && self.config.taskbar.windows_key_kind() != WindowsKey::StartMenu;
+        if !wanted {
+            self.win_key = None;
+        } else if self.win_key.is_none() {
+            self.win_key = WinKey::listen(self.bus.sender());
+        }
+    }
+
+    /// The Windows key was tapped. Acts on the monitor with the pointer, like the Start menu.
+    fn press_win_key(&mut self) {
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let here = self.hosts.iter().position(|h| {
+            let r = h.desc.rect;
+            !h.is_fullscreen && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+        });
+        let Some(idx) = here.or_else(|| self.hosts.iter().position(|h| !h.is_fullscreen)) else { return };
+        if self.config.taskbar.windows_key_kind() == WindowsKey::Launcher {
+            self.close_all_panels(idx);
+            self.open_search(idx, None);
+            return;
+        }
+        let open: Vec<usize> = (0..self.hosts.len()).filter(|&i| self.hosts[i].dash_open).collect();
+        if !open.is_empty() {
+            for i in open { self.close_all_panels(i); }
+            return;
+        }
+        self.hosts[idx].dash_anchor = None;
+        self.open_dashboard(idx);
+        mouse_pressed(); // Forget clicks from before.
+        self.hosts[idx].dash_by_key = true;
+    }
+
     fn trigger_action(&mut self, action: &str) {
+        if action == win_key::ACTION {
+            return self.press_win_key();
+        }
         // From a shortcut, so no button to open at.
         if let Some(h) = self.hosts.first_mut() { h.dash_anchor = None; }
         self.trigger_action_on(0, action);
@@ -3496,7 +3561,11 @@ impl ShellApp {
                     self.fullscreen_recheck_at = Some(self.fullscreen_recheck_at.map_or(settle, |cur| cur.min(settle)));
                 }
             }
-            UiMsg::ForegroundChanged => self.keyboard_ctl.notify_foreground_changed(),
+            UiMsg::ForegroundChanged => {
+                self.keyboard_ctl.notify_foreground_changed();
+                // Explorer does not always say so when it brings its taskbar back.
+                win_taskbar::reassert();
+            }
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
             UiMsg::LauncherWake => self.handle_launcher_input(),
             UiMsg::TaskbarShown => win_taskbar::reassert(),
@@ -3526,7 +3595,7 @@ impl ShellApp {
                 if self.hosts.get(mon_idx).is_none_or(|h| h.is_fullscreen) => {}
             UiMsg::TopTriggerEnter { mon_idx } if self.config.interaction.hover_dashboard => {
                 self.open_dashboard(mon_idx);
-                if let Some(h) = self.hosts.get_mut(mon_idx) { h.dash_grace_until = None; }
+                if let Some(h) = self.hosts.get_mut(mon_idx) { h.dash_grace_until = None; h.dash_by_key = false; }
             }
             UiMsg::TopTriggerEnter { .. } => {}
             UiMsg::BarPress { mon_idx, x, y } => self.press_task(mon_idx, x, y),
@@ -3744,12 +3813,7 @@ impl ShellApp {
             }
             BarHitAction::Search => {
                 self.close_all_panels(mon_idx);
-                let launcher = &self.config.launcher;
-                if !launcher.is_builtin() && !launcher.external_command.is_empty() {
-                    self.trigger_action_on(mon_idx, "launcher");
-                } else {
-                    self.toggle_launcher(mon_idx, Some((mon_rect.left as f32 + ax, mon_rect.top as f32 + ay)));
-                }
+                self.open_search(mon_idx, Some((mon_rect.left as f32 + ax, mon_rect.top as f32 + ay)));
             }
             BarHitAction::Task(id) if right => self.toggle_task_popout(mon_idx, TaskPopout::App(id), ax, ay),
             // Releasing the button sends the second click of a double click.
@@ -4251,6 +4315,7 @@ impl ShellApp {
     }
 
     fn check_timers(&mut self, now: Instant) {
+        win_key::set_usable(self.bar_enabled && self.hosts.iter().any(|h| !h.is_fullscreen));
         if self.launcher_leaving.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.launcher_leaving = None;
         }
@@ -4347,7 +4412,14 @@ impl ShellApp {
                     let in_edge = h.panel_input_target.is_some_and(|r| point_in_edge_strip(h.bar_pos, r, lx, ly, mon_w, mon_h, pad));
                     // A panel away from its button has to survive the way there.
                     let on_way = h.pointer_in_bar && if h.dash_open { h.bar_pos.is_horizontal() } else { popups_apart };
+                    if h.dash_by_key && h.dash_open && !in_panel && !h.pointer_in_bar && mouse_pressed() {
+                        h.dash_by_key = false;
+                        h.dash_grace_until = None;
+                        h.hover_close_at = Some(now);
+                    }
+                    h.dash_by_key &= !in_panel;
                     let in_trigger = on_way || if h.dash_open {
+                        h.dash_by_key ||
                         h.dash_grace_until.is_some_and(|until| now < until) || in_edge
                             || (matches!(h.bar_pos, BarPosition::Left | BarPosition::Right)
                                 && h.panel_input_target.is_some_and(|r| lx >= r.x - pad && lx <= r.right() + pad && ly >= 0.0 && ly <= r.y + pad))

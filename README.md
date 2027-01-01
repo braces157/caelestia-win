@@ -203,6 +203,7 @@ this_monitor_only = false     # each bar lists only the windows on its screen
 hover_preview = true
 middle_click = "new"          # new | close | none
 logo_action = "dashboard"     # dashboard | start_menu | launcher
+windows_key = "start_menu"    # start_menu | dashboard | launcher
 hide_windows_taskbar = false
 ```
 
@@ -224,6 +225,8 @@ clock_action = "dashboard"     # dashboard | calendar (a popup of its own)
 - **Import Windows taskbar pins** copies desktop apps. Pin Store apps from their button instead.
 - Compact bars (`DISPLAY2` by default) use `compact_modules`. Turn on **Also on compact bars**, or add `"tasks"` there, for app buttons on that screen.
 - **Hide the Windows taskbar** hides it on every screen without closing Explorer. It returns with its old auto-hide setting when the bar is turned off or exits. A small guard process also restores it after a crash. If it ever stays hidden, start Caelestia and turn the option off, or restart `explorer.exe`.
+
+- **Windows key** opens the dashboard or the launcher instead of the Start menu when pressed alone. Shortcuts such as Win + E stay the same, and Ctrl + Esc still opens Start. While a program that runs as administrator has the focus, Windows does not tell Caelestia about the key, so Start opens.
 
 ### Weather, lyrics and privacy
 

@@ -227,6 +227,12 @@ str_enum!(LogoAction {
     Launcher => "launcher",
 });
 
+str_enum!(WindowsKey {
+    StartMenu => "start_menu",
+    Dashboard => "dashboard",
+    Launcher => "launcher",
+});
+
 str_enum!(VisualizerStyle {
     Cava => "cava",
     Mirror => "mirror",
@@ -386,6 +392,9 @@ pub struct TaskbarConfig {
     pub middle_click: String,
     /// Click on the bar logo: "dashboard" | "start_menu" | "launcher".
     pub logo_action: String,
+    /// What a tap of the Windows key opens: "start_menu" | "dashboard" | "launcher".
+    /// Shortcuts such as Win+E are not affected.
+    pub windows_key: String,
     /// Hide the Windows taskbar while the bar is on. It comes back on exit.
     pub hide_windows_taskbar: bool,
 }
@@ -647,6 +656,10 @@ impl TaskbarConfig {
     pub fn logo_action_kind(&self) -> LogoAction {
         LogoAction::parse(&self.logo_action)
     }
+
+    pub fn windows_key_kind(&self) -> WindowsKey {
+        WindowsKey::parse(&self.windows_key)
+    }
 }
 
 impl Default for TaskbarConfig {
@@ -669,6 +682,7 @@ impl Default for TaskbarConfig {
             hover_preview: true,
             middle_click: "new".into(),
             logo_action: "dashboard".into(),
+            windows_key: "start_menu".into(),
             hide_windows_taskbar: false,
         }
     }
