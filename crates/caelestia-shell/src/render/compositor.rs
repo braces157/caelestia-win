@@ -266,6 +266,10 @@ impl GraphicsEngine {
                     {
                         let name = decode_desc(&desc.Description);
                         if !name.is_empty() {
+                            crate::services::gpu::set_adapter(crate::services::gpu::Adapter {
+                                luid: desc.AdapterLuid,
+                                memory: desc.DedicatedVideoMemory as u64,
+                            });
                             return name;
                         }
                     }

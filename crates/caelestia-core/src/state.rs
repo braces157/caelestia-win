@@ -340,6 +340,11 @@ pub struct SysGaugesState {
     pub uptime_secs: u64,
     pub cpu_name: String,
     pub gpu_name: String,
+    /// `None` until measured, or when Windows cannot tell.
+    pub gpu_pct: Option<f32>,
+    pub gpu_mem_used_gb: f32,
+    /// Zero for GPUs that share system memory.
+    pub gpu_mem_total_gb: f32,
     pub net_down_bps: f32,
     pub net_up_bps: f32,
     pub net_down_hist: Vec<f32>,

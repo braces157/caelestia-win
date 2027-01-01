@@ -61,6 +61,9 @@ fn render_shell() -> Result<()> {
         gauges: &SysGaugesState {
             cpu_name: "Intel Core i7".into(),
             gpu_name: "NVIDIA GeForce RTX".into(),
+            gpu_pct: Some(27.),
+            gpu_mem_used_gb: 2.6,
+            gpu_mem_total_gb: 8.,
             uptime_secs: 6432,
             ram_used_gb: 9.8,
             ram_total_gb: 32.,
@@ -660,6 +663,7 @@ fn render_shell() -> Result<()> {
                             if view == 36 { 100. } else { 18. },
                             31.,
                             49.,
+                            27.,
                             hovered,
                             &mut hits,
                         )?;
@@ -758,7 +762,7 @@ fn render_shell() -> Result<()> {
                         draw_dashboard_panel(
                             &dc, off, left, &fonts, &snap, &dashboard, &cache,
                             &PlaybackMotion::new(snap.media.playing), 0, phase, 0.4,
-                            if gauges && phase > 1. { 90. } else { 18. }, 31., 49., None, &mut partial_hits,
+                            if gauges && phase > 1. { 90. } else { 18. }, 31., 49., 27., None, &mut partial_hits,
                         )?;
                         dc.PopAxisAlignedClip();
                         dc.EndDraw(None, None)?;
@@ -858,7 +862,7 @@ fn export_demo(
             dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
             draw_dashboard_panel(
                 &dc, POINT { x: 60, y: 0 }, 0, fonts, &sample, &dashboard, &cache, &motion,
-                0, t, 0.38 + 0.25 * (t * 5.).sin(), 18. + 6. * (t * 2.).sin(), 31., 49., None, &mut hits,
+                0, t, 0.38 + 0.25 * (t * 5.).sin(), 18. + 6. * (t * 2.).sin(), 31., 49., 27., None, &mut hits,
             )?;
             dc.PopAxisAlignedClip();
             dc.EndDraw(None, None)?;

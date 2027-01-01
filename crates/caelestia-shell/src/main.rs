@@ -657,6 +657,7 @@ struct MonitorHost {
     cpu_anim: TimedAnim,
     ram_anim: TimedAnim,
     disk_anim: TimedAnim,
+    gpu_anim: TimedAnim,
     viz_phase: f32,
     audio_peak: f32,
     viz_state: VizAnimState,
@@ -872,6 +873,7 @@ impl MonitorHost {
             cpu_anim: TimedAnim::new(0.0, AnimCurve::StandardDecel),
             ram_anim: TimedAnim::new(0.0, AnimCurve::StandardDecel),
             disk_anim: TimedAnim::new(0.0, AnimCurve::StandardDecel),
+            gpu_anim: TimedAnim::new(0.0, AnimCurve::StandardDecel),
             viz_phase: 0.0,
             audio_peak: 0.0,
             viz_state: VizAnimState::default(),
@@ -968,6 +970,7 @@ impl MonitorHost {
             || self.cpu_anim.active
             || self.ram_anim.active
             || self.disk_anim.active
+            || self.gpu_anim.active
     }
 
     fn is_live_media_only(&self, media_playing: bool) -> bool {
@@ -3202,6 +3205,7 @@ impl ShellApp {
                     h.cpu_anim.set_target(self.gauges.cpu_pct, 0.36, AnimCurve::StandardDecel);
                     h.ram_anim.set_target(ram_pct, 0.36, AnimCurve::StandardDecel);
                     h.disk_anim.set_target(self.gauges.disk_used_pct, 0.36, AnimCurve::StandardDecel);
+                    h.gpu_anim.set_target(self.gauges.gpu_pct.unwrap_or(0.0), 0.36, AnimCurve::StandardDecel);
                     h.panel_dirty = true;
                 }
                 if let Some(win) = &mut self.settings_window && self.settings_hub.section == 6 {
@@ -4063,6 +4067,7 @@ impl ShellApp {
                     h.panel_hits.clear();
                 }
                 self.fonts.trim_idle();
+                services::gpu::stop();
                 if released {
                     let _ = self.gfx.commit();
                 }
@@ -4369,7 +4374,7 @@ impl ShellApp {
                 // and tab slides free of repeated surface uploads.
                 let moving_page = h.dash_open && (h.dash_anim.value < 0.98 || h.dashboard.active());
                 let gauges_changed = !moving_page
-                    && step_all([&mut h.cpu_anim, &mut h.ram_anim, &mut h.disk_anim], dt)
+                    && step_all([&mut h.cpu_anim, &mut h.ram_anim, &mut h.disk_anim, &mut h.gpu_anim], dt)
                     && h.dash_open && matches!(h.dashboard.tab(), 0 | 2);
                 let playing = h.dash_open && !moving_page && h.dashboard.tab() <= 1 && snap.media.playing;
                 if playing {
@@ -4599,6 +4604,7 @@ impl ShellApp {
                             let s_cpu = h.cpu_anim.value;
                             let s_ram = h.ram_anim.value;
                             let s_disk = h.disk_anim.value;
+                            let s_gpu = h.gpu_anim.value;
                             let toast_ref = h.active_toast.as_ref();
                             let switch = h.switch_anim.value;
                             let panel_hits = &mut h.panel_hits;
@@ -4606,13 +4612,13 @@ impl ShellApp {
                             if slot == ActivePanelSlot::Dashboard && h.dashboard.active() {
                                 h.tree.slide_dashboard(gfx, &h.dashboard, snap.palette.primary, panel_hits, |dc, off, page, hits| {
                                     draw_dashboard_panel(dc, off, 0, fonts, snap, page, &h.render_cache, &h.playback,
-                                        cal_off, viz, peak, s_cpu, s_ram, s_disk, None, hits)
+                                        cal_off, viz, peak, s_cpu, s_ram, s_disk, s_gpu, None, hits)
                                 })?;
                             } else {
                                 h.tree.draw_panel_from((tw, th), update_left, |dc, off, left| match slot {
                                     ActivePanelSlot::Dashboard => draw_dashboard_panel(
                                         dc, off, left, fonts, snap, &h.dashboard, &h.render_cache, &h.playback,
-                                        cal_off, viz, peak, s_cpu, s_ram, s_disk, hov_panel, panel_hits,
+                                        cal_off, viz, peak, s_cpu, s_ram, s_disk, s_gpu, hov_panel, panel_hits,
                                     ),
                                     ActivePanelSlot::Right => match right_mode {
                                         RightPanelMode::Osd(k) => draw_osd_panel(dc, off, fonts, snap, k, tw, th, scale),

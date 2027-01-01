@@ -1877,6 +1877,7 @@ pub fn draw_dashboard_panel(
     smooth_cpu: f32,
     smooth_ram: f32,
     smooth_disk: f32,
+    smooth_gpu: f32,
     hovered_panel_idx: Option<usize>,
     out_hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
@@ -1930,7 +1931,7 @@ pub fn draw_dashboard_panel(
             2 => {
                 return panels::draw_performance(
                     dc, fonts, snap, RectF::new(0., split, w, h - split), scale, cache,
-                    [smooth_ram, smooth_cpu, smooth_disk],
+                    [smooth_ram, smooth_cpu, smooth_gpu, smooth_disk],
                 );
             }
             3 => {

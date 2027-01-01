@@ -906,7 +906,7 @@ mod tests {
                 dc.BeginDraw();
                 draw_dashboard_panel(
                     &dc, POINT::default(), 0, &fonts, &snap, &dash, &RenderCache::default(),
-                    &PlaybackMotion::new(true), 0, 0.5, 0.4, 18., 31., 49., None, &mut hits,
+                    &PlaybackMotion::new(true), 0, 0.5, 0.4, 18., 31., 49., 27., None, &mut hits,
                 )?;
                 dc.EndDraw(None, None)?;
 
@@ -1020,7 +1020,7 @@ mod tests {
                 dc.BeginDraw();
                 draw_dashboard_panel(
                     &dc, POINT::default(), 0, &fonts, &snap, &dash, &RenderCache::default(),
-                    &PlaybackMotion::new(true), 0, 0.5, 0.4, 18., 31., 49., None, &mut hits,
+                    &PlaybackMotion::new(true), 0, 0.5, 0.4, 18., 31., 49., 27., None, &mut hits,
                 )?;
                 dc.EndDraw(None, None)?;
 
