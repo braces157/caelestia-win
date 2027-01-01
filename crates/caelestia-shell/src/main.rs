@@ -2723,10 +2723,26 @@ impl ShellApp {
 
     /// Opens or closes the launcher. `origin` is the button it comes from, on the screen.
     fn toggle_launcher(&mut self, mon_idx: usize, origin: Option<(f32, f32)>) {
-        if self.launcher.is_some() {
-            self.close_launcher(true);
-            return;
+        match &self.launcher {
+            Some(win) if win.is_waiting() => self.show_waiting_launcher(),
+            Some(_) => self.close_launcher(true),
+            None => self.open_launcher(mon_idx, origin, false),
         }
+    }
+
+    /// Something was typed while the dashboard is open: search instead.
+    fn show_waiting_launcher(&mut self) {
+        self.close_dashboards();
+        if let Some(win) = &mut self.launcher { win.appear(); }
+    }
+
+    fn close_dashboards(&mut self) {
+        for i in 0..self.hosts.len() {
+            if self.hosts[i].dash_open { self.close_all_panels(i); }
+        }
+    }
+
+    fn open_launcher(&mut self, mon_idx: usize, origin: Option<(f32, f32)>, waiting: bool) {
         self.launcher_leaving = None;
         // Where the pointer is, as the key says nothing about the monitor.
         let mut pt = POINT::default();
@@ -2736,7 +2752,7 @@ impl ShellApp {
         })).flatten();
         let Some(mon) = under.or_else(|| self.hosts.get(mon_idx).map(|h| &h.desc)).or(monitors.first()).cloned() else { return };
         let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
-        match LauncherWindow::open(self.hinst, &self.gfx, &mon, &self.palette, tint, self.config.appearance.blur_sigma_dp, origin, true) {
+        match LauncherWindow::open(self.hinst, &self.gfx, &mon, &self.palette, tint, self.config.appearance.blur_sigma_dp, origin, waiting, true) {
             Ok(win) => self.launcher = Some(win),
             Err(err) => {
                 eprintln!("Could not open the launcher: {err}");
@@ -2766,6 +2782,18 @@ impl ShellApp {
     fn handle_launcher_input(&mut self) {
         let Some(events) = self.launcher.as_ref().map(LauncherWindow::take_events) else { return };
         for event in events {
+            if self.launcher.as_ref().is_some_and(LauncherWindow::is_waiting) {
+                match event {
+                    LauncherInput::Char(c) if !c.is_whitespace() => self.show_waiting_launcher(),
+                    LauncherInput::Close => {
+                        self.close_dashboards();
+                        self.close_launcher(true);
+                        return;
+                    }
+                    // Enter and the like would act on a list nobody sees.
+                    _ => continue,
+                }
+            }
             let state = &mut self.launcher_state;
             let edited = match event {
                 LauncherInput::Char(c) => state.type_char(c),
@@ -3503,15 +3531,19 @@ impl ShellApp {
             self.open_search(idx, None);
             return;
         }
-        let open: Vec<usize> = (0..self.hosts.len()).filter(|&i| self.hosts[i].dash_open).collect();
-        if !open.is_empty() {
-            for i in open { self.close_all_panels(i); }
+        if self.hosts.iter().any(|h| h.dash_open) {
+            self.close_dashboards();
             return;
         }
+        self.close_launcher(true);
         self.hosts[idx].dash_anchor = None;
         self.open_dashboard(idx);
         mouse_pressed(); // Forget clicks from before.
         self.hosts[idx].dash_by_key = true;
+        // Typing now goes to the search. A launcher of the user's own cannot take text.
+        if self.config.launcher.is_builtin() || self.config.launcher.external_command.is_empty() {
+            self.open_launcher(idx, None, true);
+        }
     }
 
     fn trigger_action(&mut self, action: &str) {
@@ -4315,6 +4347,10 @@ impl ShellApp {
     }
 
     fn check_timers(&mut self, now: Instant) {
+        // The dashboard it waited with is gone, so the keyboard goes back.
+        if self.launcher.as_ref().is_some_and(LauncherWindow::is_waiting) && !self.hosts.iter().any(|h| h.dash_open) {
+            self.close_launcher(true);
+        }
         win_key::set_usable(self.bar_enabled && self.hosts.iter().any(|h| !h.is_fullscreen));
         if self.launcher_leaving.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.launcher_leaving = None;

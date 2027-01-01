@@ -7,17 +7,17 @@ use std::cell::RefCell;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
+    GetAsyncKeyState, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, PeekMessageW, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
     LLKHF_UP, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_QUIT,
 };
 
@@ -76,12 +76,28 @@ thread_local! {
     static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
 }
 
-/// Ends the tap for Windows with a key press inside it, which makes it a shortcut.
-fn finish_quietly(key: VIRTUAL_KEY) -> bool {
-    let input = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+/// Brings a window of ours to the front. Windows allows that only after input, which
+/// a tap the hook took away does not count as, so this may add a key press of its own.
+pub fn take_focus(hwnd: HWND) {
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            SendInput(&[input(NO_KEY, KEYBD_EVENT_FLAGS(0)), input(NO_KEY, KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+fn input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, dwExtraInfo: OWN_INPUT, ..Default::default() } },
-    };
+    }
+}
+
+/// Ends the tap for Windows with a key press inside it, which makes it a shortcut.
+fn finish_quietly(key: VIRTUAL_KEY) -> bool {
     let inputs = [
         input(NO_KEY, KEYBD_EVENT_FLAGS(0)),
         input(NO_KEY, KEYEVENTF_KEYUP),

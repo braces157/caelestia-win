@@ -19,11 +19,11 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowLongPtrW, LoadCursorW, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, IDC_ARROW, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, GWLP_USERDATA, IDC_ARROW, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_MOUSEWHEEL, WM_SYSCOMMAND, SC_KEYMENU, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -34,6 +34,7 @@ use caelestia_core::geometry::RectF;
 use caelestia_core::launcher::{LauncherRow, LauncherState, ROW_SLOTS, VISIBLE_ROWS};
 
 use crate::platform::monitors::MonitorDesc;
+use crate::platform::win_key::take_focus;
 use crate::render::compositor::{blur_brush, enable_host_backdrop, GraphicsEngine};
 use crate::render::draw::launcher::{LauncherLayout, LAUNCHER_HEIGHT, LAUNCHER_WIDTH};
 
@@ -182,6 +183,8 @@ pub struct LauncherWindow {
     before: HWND,
     shown: Option<Shown>,
     dirty: bool,
+    /// Where the window goes once there is something to show. Until then it only takes keys.
+    waiting: Option<(i32, i32)>,
 }
 
 /// Room around the card for it to move in.
@@ -474,11 +477,12 @@ impl Scene {
 }
 
 impl LauncherWindow {
-    /// `origin` is the button the launcher comes from, on the screen.
+    /// `origin` is the button the launcher comes from, on the screen. With `waiting`
+    /// it has the keyboard but stays off the screen until `appear`.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         hinst: HINSTANCE, gfx: &GraphicsEngine, mon: &MonitorDesc, pal: &M3DarkPalette, tint: Rgba, blur_sigma_dp: f32,
-        origin: Option<(f32, f32)>, show: bool,
+        origin: Option<(f32, f32)>, waiting: bool, show: bool,
     ) -> Result<Self> {
         static CLASS: OnceLock<()> = OnceLock::new();
         CLASS.get_or_init(|| unsafe {
@@ -496,10 +500,12 @@ impl LauncherWindow {
         let (width, height) = (card_w + margin * 2.0, card_h + margin * 2.0);
         let toward = direction(RectF::new(x as f32, y as f32, card_w, card_h), origin);
         let before = unsafe { GetForegroundWindow() };
+        let home = (x - margin as i32, y - margin as i32);
+        let at = if waiting { (-32000, -32000) } else { home };
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("CaelestiaLauncherWnd"), w!("Caelestia Launcher"),
-                WS_POPUP, x - margin as i32, y - margin as i32, width as i32, height as i32, None, None, Some(hinst), None,
+                WS_POPUP, at.0, at.1, width as i32, height as i32, None, None, Some(hinst), None,
             )?
         };
         let built = (|| {
@@ -522,16 +528,28 @@ impl LauncherWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(Rc::clone(&input)) as isize);
         }
         // From here on, dropping the window cleans up.
-        let window = Self { hwnd, input, target: Some(target), scene, layout, toward, before, shown: None, dirty: true };
+        let window = Self { hwnd, input, target: Some(target), scene, layout, toward, before, shown: None, dirty: true, waiting: waiting.then_some(home) };
         if show {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-                let _ = SetFocus(Some(hwnd));
             }
+            take_focus(hwnd);
         }
         window.input.borrow_mut().ready = true;
         Ok(window)
+    }
+
+    /// Whether it takes keys without being on the screen.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// Puts a waiting launcher on the screen; the next picture plays its way in.
+    pub fn appear(&mut self) {
+        if let Some((x, y)) = self.waiting.take() {
+            unsafe { let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+            self.dirty = true;
+        }
     }
 
     /// Starts the way out and returns how long it takes. Input has no effect any more.
@@ -549,7 +567,7 @@ impl LauncherWindow {
                 }
             }
         }
-        Ok(Duration::from_millis(LEAVE_MS))
+        Ok(if self.is_waiting() { Duration::ZERO } else { Duration::from_millis(LEAVE_MS) })
     }
 
     pub fn take_events(&self) -> Vec<LauncherInput> {
@@ -561,7 +579,7 @@ impl LauncherWindow {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty && !self.is_waiting()
     }
 
     /// Draws the state with `paint`, which returns where the text cursor is, and moves what changed.
@@ -648,7 +666,10 @@ mod tests {
             let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().into();
             let palette = M3DarkPalette::caelestia_default();
             let origin = Some((mon.rect.left as f32, mon.rect.bottom as f32));
-            let mut win = LauncherWindow::open(hinst, &gfx, &mon, &palette, palette.surface, 22.0, origin, false).unwrap();
+            let mut win = LauncherWindow::open(hinst, &gfx, &mon, &palette, palette.surface, 22.0, origin, true, false).unwrap();
+            assert!(win.is_waiting() && !win.is_dirty(), "nothing to draw off the screen");
+            win.appear();
+            assert!(!win.is_waiting() && win.is_dirty());
             let apps: Vec<_> = (0..30).map(|i| AppEntry { name: format!("App {i:02}"), path: format!("{i}"), launch_count: 0 }).collect();
             let (fonts, cache) = (FontEngine::new().unwrap(), RenderCache::default());
             let mut state = LauncherState::default();
