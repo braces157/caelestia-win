@@ -393,7 +393,9 @@ impl Scene {
         blink.InsertKeyFrameWithEasingFunction(0.55, 0.0, &hold)?;
         blink.InsertKeyFrameWithEasingFunction(1.0, 1.0, &hold)?;
         blink.SetDuration(time(1100))?;
-        blink.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        // Windows composes every frame while anything blinks, so a launcher left open stops.
+        blink.SetIterationBehavior(AnimationIterationBehavior::Count)?;
+        blink.SetIterationCount(20)?;
         self.caret.StartAnimation(&HSTRING::from("Opacity"), &blink)
     }
 

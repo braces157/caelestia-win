@@ -80,7 +80,7 @@ use crate::platform::appbar::{init_appbar_class, FrameAppBars};
 use crate::platform::control::{
     handle_cli_control, notify_running_instance_wake, ControlHost,
 };
-use crate::platform::fullscreen::{detect_fullscreen_monitors, set_fullscreen_active, FullscreenWatcher};
+use crate::platform::fullscreen::{self, detect_fullscreen_monitors, set_fullscreen_active, FullscreenWatcher};
 use crate::platform::hotkeys;
 use crate::platform::instance::{
     install_safety_hooks, log_fatal_error, parse_wait_pid, set_shutdown_wake_handle,
@@ -159,8 +159,6 @@ enum UiMsg {
     WorkAreaChanged,
     /// The launcher has input waiting.
     LauncherWake,
-    /// Explorer showed its taskbar again.
-    TaskbarShown,
     WallpaperChanged,
     BrightnessChanged { hwnd: HWND, level: u8 },
     PowerChanged,
@@ -680,6 +678,8 @@ struct MonitorHost {
     disk_anim: TimedAnim,
     gpu_anim: TimedAnim,
     viz_phase: f32,
+    /// Seconds until the wave on the overview moves again.
+    overview_wait: f32,
     audio_peak: f32,
     viz_state: VizAnimState,
     viz_was_audible: bool,
@@ -899,6 +899,7 @@ impl MonitorHost {
             disk_anim: TimedAnim::new(0.0, AnimCurve::StandardDecel),
             gpu_anim: TimedAnim::new(0.0, AnimCurve::StandardDecel),
             viz_phase: 0.0,
+            overview_wait: 0.0,
             audio_peak: 0.0,
             viz_state: VizAnimState::default(),
             viz_was_audible: false,
@@ -1593,6 +1594,8 @@ const FULLSCREEN_EXIT_DEBOUNCE: Duration = Duration::from_millis(200);
 const FULLSCREEN_FALLBACK_RECHECK: Duration = Duration::from_secs(2);
 const INPUT_REVEAL_RETRY_DELAY: Duration = Duration::from_millis(50);
 const MEDIA_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// The overview only has a slow wave around the cover, which needs no more than this.
+const OVERVIEW_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// Minimum interval between bar visualizer repaints (~166 Hz cap):
 /// 1:1 native VSync on 60/120/144 Hz, exact 2:1 (120 FPS) on 240 Hz.
 const BAR_VIZ_MIN_INTERVAL: Duration = Duration::from_millis(6);
@@ -1823,6 +1826,7 @@ impl ShellApp {
             })
             .map_err(|err| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, err.to_string()))?;
 
+        let fullscreen_watcher = FullscreenWatcher::new(bus.sender());
         let mut app = Self {
             gauge_request,
             hinst,
@@ -1898,7 +1902,7 @@ impl ShellApp {
             settings_hub: SettingsHubState::default(),
             settings_cache: RenderCache::default(),
             settings_saved_flash_at: None,
-            _fullscreen_watcher: FullscreenWatcher::new(),
+            _fullscreen_watcher: fullscreen_watcher,
             pending_monitor_rebuild: false,
             pending_rebuild_at: None,
             pending_appbar_check: false,
@@ -2734,6 +2738,7 @@ impl ShellApp {
     fn show_waiting_launcher(&mut self) {
         self.close_dashboards();
         if let Some(win) = &mut self.launcher { win.appear(); }
+        services::app_list::load(self.bus.sender());
     }
 
     fn close_dashboards(&mut self) {
@@ -2761,8 +2766,11 @@ impl ShellApp {
         }
         self.launcher_state = LauncherState::default();
         self.launcher_state.refresh(self.launcher_apps.as_deref().unwrap_or_default());
-        // Show the last list at once and look for new apps behind it.
-        services::app_list::load(self.bus.sender());
+        // Show the last list at once and look for new apps behind it. One that only
+        // waits for typing may never show, and looks when it does.
+        if !waiting || self.launcher_apps.is_none() {
+            services::app_list::load(self.bus.sender());
+        }
         self.launcher_changed();
     }
 
@@ -3600,7 +3608,6 @@ impl ShellApp {
             }
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
             UiMsg::LauncherWake => self.handle_launcher_input(),
-            UiMsg::TaskbarShown => win_taskbar::reassert(),
             UiMsg::WallpaperChanged if self.config.appearance.dynamic_wallpaper => {
                 self.palette_generation = self.palette_generation.wrapping_add(1);
                 spawn_wallpaper_palette_resolve(self.config.appearance.clone(), self.bus.sender(), self.palette_generation);
@@ -4670,6 +4677,7 @@ impl ShellApp {
             let mut dock_motion = h.bar_dirty;
             let mut opacity_changed = false;
             let mut update_left = 0;
+            let mut update_part = None;
             if dt > 0.0 {
                 for channel in &mut h.bar_feedback {
                     bar_motion |= channel.step(dt);
@@ -4724,7 +4732,7 @@ impl ShellApp {
                 let gauges_changed = !moving_page
                     && step_all([&mut h.cpu_anim, &mut h.ram_anim, &mut h.disk_anim, &mut h.gpu_anim], dt)
                     && h.dash_open && matches!(h.dashboard.tab(), 0 | 2);
-                let playing = h.dash_open && !moving_page && h.dashboard.tab() <= 1 && snap.media.playing;
+                let mut playing = h.dash_open && !moving_page && h.dashboard.tab() <= 1 && snap.media.playing;
                 if playing {
                     h.viz_phase += dt;
                     if h.dashboard.tab() == 1 && snap.spectrum.is_empty() {
@@ -4732,10 +4740,21 @@ impl ShellApp {
                         let tau = if peak > h.audio_peak { 0.032 } else { 0.16 };
                         h.audio_peak += (peak - h.audio_peak) * (1.0 - (-dt / tau).exp());
                     }
+                    if h.dashboard.tab() == 0 {
+                        // Other reasons to wake up must not make the slow wave paint more often.
+                        h.overview_wait -= dt;
+                        playing = h.overview_wait <= 0.002;
+                        if playing { h.overview_wait = OVERVIEW_FRAME_INTERVAL.as_secs_f32(); }
+                    }
                 }
                 if gauges_changed || playback_changed || playing {
                     if !h.panel_dirty {
                         update_left = h.dashboard.overview_update_left(gauges_changed);
+                        update_part = match (gauges_changed, playing, playback_changed) {
+                            (false, true, false) => Some(h.dashboard.overview_playing_part(snap.media.art_bgra.is_some())),
+                            (true, false, false) => Some(h.dashboard.overview_meters_part()),
+                            _ => None,
+                        };
                     }
                     h.panel_dirty = true;
                 } else if h.companion_wait_ms() == 0 {
@@ -4966,7 +4985,7 @@ impl ShellApp {
                                         cal_off, viz, peak, s_cpu, s_ram, s_disk, s_gpu, None, hits)
                                 })?;
                             } else {
-                                h.tree.draw_panel_from((tw, th), update_left, |dc, off, left| match slot {
+                                h.tree.draw_panel_part((tw, th), update_left, update_part, |dc, off, left| match slot {
                                     ActivePanelSlot::Dashboard => draw_dashboard_panel(
                                         dc, off, left, fonts, snap, &h.dashboard, &h.render_cache, &h.playback,
                                         cal_off, viz, peak, s_cpu, s_ram, s_disk, s_gpu, hov_panel, panel_hits,
@@ -5084,7 +5103,8 @@ impl ShellApp {
             if h.dash_open {
                 wait = wait.min(120).min(h.companion_wait_ms());
                 if h.is_live_media_only(self.media.playing) {
-                    wait = wait.min(MEDIA_FRAME_INTERVAL.as_millis() as u32);
+                    let frame = if h.dashboard.tab() == 0 { OVERVIEW_FRAME_INTERVAL } else { MEDIA_FRAME_INTERVAL };
+                    wait = wait.min(frame.as_millis() as u32);
                 }
             } else if h.popout_anim.to > 0.5 && h.popout_kind != PopoutKind::None {
                 wait = wait.min(120);
@@ -5104,14 +5124,17 @@ impl ShellApp {
         }
         // Drain UI WndProc messages
         let ui_msgs: Vec<QueuedUiMsg> = UI_QUEUE.with(|q| q.borrow_mut().drain(..).collect());
+        let signals = fullscreen::take_signals();
         // One probe covers the whole batch, including every HWND's display broadcast.
         if ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::DisplayChanged)) {
             self.handle_ui_msg(UiMsg::DisplayChanged);
-        } else if ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::FullscreenProbe)) {
+        } else if signals & fullscreen::PROBE != 0 || ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::FullscreenProbe)) {
             self.handle_ui_msg(UiMsg::FullscreenProbe);
         }
-        if ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::ForegroundChanged)) {
+        if signals & fullscreen::FOREGROUND != 0 || ui_msgs.iter().any(|m| matches!(m.msg, UiMsg::ForegroundChanged)) {
             self.handle_ui_msg(UiMsg::ForegroundChanged);
+        } else if signals & fullscreen::TASKBAR != 0 {
+            win_taskbar::reassert();
         }
         let generation = UI_TOPOLOGY_GENERATION.load(Ordering::Acquire);
         for queued in ui_msgs {
@@ -5241,7 +5264,7 @@ impl ShellApp {
                 was_vsync = false;
                 // The commit pump above can dispatch new pointer messages. They
                 // are already in our queue, so a kernel wait would miss them.
-                if UI_QUEUE.with(|q| !q.borrow().is_empty()) {
+                if fullscreen::has_signals() || UI_QUEUE.with(|q| !q.borrow().is_empty()) {
                     continue;
                 }
                 // Deep zero-CPU sleep until next OS event, timer, or clock boundary.

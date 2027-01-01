@@ -595,12 +595,12 @@ fn draw_lyric_row(
     if hovered {
         unsafe {
             dc.FillRoundedRectangle(&rrect(row, dp(10.0)), hover_bg);
-            dc.DrawTextLayout(Vector2::new(text_x, row_top + row_pad_v), layout, hover_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            draw_layout(dc, Vector2::new(text_x, row_top + row_pad_v), layout, hover_ink);
         }
     } else {
         let dim = brush(dc, pal.on_surface_variant.with_alpha(alpha))?;
         unsafe {
-            dc.DrawTextLayout(Vector2::new(text_x, row_top + row_pad_v), layout, &dim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            draw_layout(dc, Vector2::new(text_x, row_top + row_pad_v), layout, &dim);
         }
     }
     if let Some(hit_rect) = hit {
@@ -669,7 +669,7 @@ fn draw_synced_viewport(
                 let bar = RectF::new(vp.x + dp(6.0), top + dp(8.0), dp(3.0), (box_h - dp(16.0)).max(dp(10.0)));
                 dc.FillRoundedRectangle(&rrect(bar, dp(1.5)), accent_br);
                 let ink = if instrumental { accent_br } else { &active_ink };
-                dc.DrawTextLayout(Vector2::new(text_x, top + active_pad_v), &layout, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                draw_layout(dc, Vector2::new(text_x, top + active_pad_v), &layout, ink);
             }
             if seekable_here
                 && let Some(hit) = clamp_to_viewport(pill, vp)
@@ -718,7 +718,7 @@ fn draw_synced_viewport(
                 dc.FillRoundedRectangle(&rrect(pill, dp(12.0)), &active_bg);
                 let bar = RectF::new(vp.x + dp(6.0), top + dp(8.0), dp(3.0), (box_h - dp(16.0)).max(dp(10.0)));
                 dc.FillRoundedRectangle(&rrect(bar, dp(1.5)), accent_br);
-                dc.DrawTextLayout(Vector2::new(text_x, top + active_pad_v), &layout, &intro_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                draw_layout(dc, Vector2::new(text_x, top + active_pad_v), &layout, &intro_ink);
             }
             (top + box_h, 0)
         }
@@ -789,7 +789,7 @@ fn draw_unsynced_viewport(
         }
         visible += 1;
         unsafe {
-            dc.DrawTextLayout(Vector2::new(text_x, y), &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            draw_layout(dc, Vector2::new(text_x, y), &layout, &ink);
         }
         y += text_h + dp(9.0);
     }

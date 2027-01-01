@@ -1337,20 +1337,36 @@ impl MonitorVisualTree {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn draw_panel_from<F>(&mut self, target_size: (f32, f32), left: i32, f: F) -> Result<()>
+    where
+        F: FnOnce(&ID2D1DeviceContext, POINT, i32) -> Result<()>,
+    {
+        self.draw_panel_part(target_size, left, None, f)
+    }
+
+    /// Repaints the panel right of `left`, and only what is inside of `part`.
+    pub fn draw_panel_part<F>(&mut self, target_size: (f32, f32), left: i32, part: Option<RECT>, f: F) -> Result<()>
     where
         F: FnOnce(&ID2D1DeviceContext, POINT, i32) -> Result<()>,
     {
         self.end_slide()?;
         let interop: ICompositionDrawingSurfaceInterop = self.panel_surface.cast()?;
-        let update = self.panel_update_rect(target_size, left);
-        let origin = update.map_or(0, |rect| rect.left);
+        let update = self.panel_update_rect(target_size, left).map(|rect| match part {
+            Some(part) if rect.left > 0 => {
+                let (right, bottom) = (part.right.min(rect.right), part.bottom.min(rect.bottom));
+                if rect.left < right && part.top < bottom { RECT { left: rect.left, top: part.top, right, bottom } } else { rect }
+            }
+            _ => rect,
+        });
+        let (origin, top) = update.map_or((0, 0), |rect| (rect.left, rect.top));
         let mut offset = POINT::default();
         let res = {
             let dc: ID2D1DeviceContext = unsafe { interop.BeginDraw(update.as_ref().map(std::ptr::from_ref), &mut offset)? };
             // BeginDraw returns the atlas position of the update rectangle.
             // All panel painters use coordinates relative to the entire panel.
             offset.x -= origin;
+            offset.y -= top;
             // Submit the completed batch here. Deferring it to the composition
             // dispatcher can stall the next animation frame on a visible surface.
             // Always release the context and pair BeginDraw with EndDraw on error.

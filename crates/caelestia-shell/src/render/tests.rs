@@ -756,20 +756,36 @@ fn render_shell() -> Result<()> {
                 for gauges in [false, true] {
                     let left = dashboard.overview_update_left(gauges);
                     assert!(left > 0);
-                    let clip = Common::D2D_RECT_F { left: left as f32, top: 0., right: width, bottom: height };
+                    let part = if gauges { dashboard.overview_meters_part() } else { dashboard.overview_playing_part(snap.media.art_bgra.is_some()) };
+                    assert_eq!(part.left, left);
+                    let clip = Common::D2D_RECT_F { left: left as f32, top: part.top as f32, right: width.min(part.right as f32), bottom: height.min(part.bottom as f32) };
+                    // The meters change without the wave, which has a part of its own.
                     for phase in [1.75, 0.5] {
+                        let wave = if gauges { 0.5 } else { phase };
                         let mut partial_hits = vec![];
                         dc.BeginDraw();
                         dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
                         draw_dashboard_panel(
                             &dc, off, left, &fonts, &snap, &dashboard, &cache,
-                            &PlaybackMotion::new(snap.media.playing), 0, phase, 0.4,
+                            &PlaybackMotion::new(snap.media.playing), 0, wave, 0.4,
                             if gauges && phase > 1. { 90. } else { 18. }, 31., 49., 27., None, &mut partial_hits,
                         )?;
                         dc.PopAxisAlignedClip();
                         dc.EndDraw(None, None)?;
                         assert_eq!(partial_hits, hits);
                         assert_eq!(read()? == reference, phase == 0.5, "view {view}, gauges {gauges}");
+                        if phase > 1. {
+                            // Nothing that moves may be outside of the repainted part.
+                            let partial = read()?;
+                            dc.BeginDraw();
+                            draw_dashboard_panel(
+                                &dc, off, 0, &fonts, &snap, &dashboard, &cache,
+                                &PlaybackMotion::new(snap.media.playing), 0, wave, 0.4,
+                                if gauges { 90. } else { 18. }, 31., 49., 27., None, &mut vec![],
+                            )?;
+                            dc.EndDraw(None, None)?;
+                            assert!(read()? == partial, "view {view}, gauges {gauges}: something moved outside");
+                        }
                     }
                 }
             }

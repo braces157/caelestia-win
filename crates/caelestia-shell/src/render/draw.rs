@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
     D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE,
     D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_COMBINE_MODE_EXCLUDE,
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
@@ -440,9 +440,19 @@ fn draw_text(
     let br = brush(dc, c)?;
     let layout = fonts.layout(&fmt, text, r.w, r.h)?;
     unsafe {
-        dc.DrawTextLayout(Vector2::new(r.x, r.y), &layout, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        draw_layout(dc, Vector2::new(r.x, r.y), &layout, &br);
     }
     Ok(())
+}
+
+/// Draws text, cut at its box only if something reaches over it. Every cut ends a
+/// batch, which made a page of short labels several times as expensive to paint.
+pub(crate) unsafe fn draw_layout(dc: &ID2D1DeviceContext, at: Vector2, layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, ink: &ID2D1SolidColorBrush) {
+    unsafe {
+        let fits = layout.GetOverhangMetrics().is_ok_and(|o| o.left <= 0. && o.top <= 0. && o.right <= 0. && o.bottom <= 0.);
+        let options = if fits { D2D1_DRAW_TEXT_OPTIONS_NONE } else { D2D1_DRAW_TEXT_OPTIONS_CLIP };
+        dc.DrawTextLayout(at, layout, ink, options);
+    }
 }
 
 /// Linear channel interpolation between two `Rgba` colors (`t` clamped to `0..=1`).

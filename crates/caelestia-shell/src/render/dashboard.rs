@@ -1,4 +1,5 @@
 //! All tabs share a fixed viewport. Only the pages and underline animate.
+use windows::Win32::Foundation::RECT;
 use caelestia_core::{anim::{AnimCurve, TimedAnim}, geometry::RectF};
 
 const WIDTH: f32 = 870.;
@@ -117,6 +118,23 @@ impl Dashboard {
         let x = 14. * self.scale + left;
         let edge = if gauges { x - OVERVIEW_METERS_W * self.scale } else { x + 12. * self.scale };
         (edge - 6. * self.scale).floor().max(0.) as i32
+    }
+
+    /// Top and bottom of what moves while music plays on the overview: the wave
+    /// around the top of the cover, or also the record when there is no cover.
+    pub fn overview_playing_part(&self, cover: bool) -> RECT {
+        let dp = |v: f32| v * self.scale;
+        let card = self.body_top() + dp(14.);
+        let radius = (self.overview_widths().1 - dp(60.)) * 0.5;
+        let middle = card + dp(36.) + radius;
+        let bottom = if cover { middle + dp(12.) } else { middle + radius + dp(4.) };
+        RECT { left: self.overview_update_left(false), top: (card + dp(4.)) as i32, right: i32::MAX, bottom: bottom.ceil() as i32 }
+    }
+
+    /// The card with the meters, and nothing of its neighbours.
+    pub fn overview_meters_part(&self) -> RECT {
+        let right = (14. * self.scale + self.overview_widths().0 + 6. * self.scale).ceil() as i32;
+        RECT { left: self.overview_update_left(true), top: self.body_top() as i32, right, bottom: i32::MAX }
     }
     pub fn active(&self) -> bool {
         self.progress.active

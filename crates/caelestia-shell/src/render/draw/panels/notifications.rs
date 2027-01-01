@@ -780,7 +780,7 @@ fn draw_clamped_body(
 
     let br = brush(ui.dc, color)?;
     unsafe {
-        ui.dc.DrawTextLayout(Vector2::new(px.x, px.y), &layout, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        draw_layout(ui.dc, Vector2::new(px.x, px.y), &layout, &br);
     }
     Ok(())
 }

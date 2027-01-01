@@ -40,11 +40,11 @@ impl CachedText {
                     r.x
                 };
                 let br = brush(dc, c)?;
-                unsafe { dc.DrawTextLayout(Vector2::new(draw_x, r.y), layout, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP) };
+                unsafe { draw_layout(dc, Vector2::new(draw_x, r.y), layout, &br) };
                 return Ok(());
             } else if (r.w - self.max_w).abs() < 0.5 {
                 let br = brush(dc, c)?;
-                unsafe { dc.DrawTextLayout(Vector2::new(r.x, r.y), layout, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP) };
+                unsafe { draw_layout(dc, Vector2::new(r.x, r.y), layout, &br) };
                 return Ok(());
             }
         }
