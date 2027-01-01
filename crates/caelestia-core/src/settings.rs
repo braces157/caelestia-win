@@ -69,6 +69,9 @@ pub enum Setting {
     TaskZoom(f32),
     TaskBadges(bool),
     ConnectedPopups(bool),
+    ProfileStyle(&'static str),
+    /// The app launcher, with a hotkey when it has none yet.
+    BuiltinLauncher(bool),
     DashboardPosition(&'static str),
     PopupPosition(&'static str),
     ClockAction(&'static str),
@@ -87,6 +90,9 @@ pub enum Setting {
 
 /// A changed `[section] key` in the config file.
 pub type Field = (&'static str, &'static str);
+
+/// Set with the built-in launcher when no other key was chosen.
+const LAUNCHER_HOTKEY: &str = "Alt+Shift+Space";
 
 /// The blur used when frosted glass is switched on.
 const FROSTED_SIGMA_DP: f32 = 22.0;
@@ -233,7 +239,7 @@ fn reset_taskbar_look(taskbar: &mut TaskbarConfig) {
 }
 
 const RESET_DEFAULTS_FIELDS: &[Field] = &[
-    ("appearance", "theme"), ("appearance", "dynamic_wallpaper"), ("appearance", "pinned_seed"),
+    ("appearance", "profile_style"), ("appearance", "theme"), ("appearance", "dynamic_wallpaper"), ("appearance", "pinned_seed"),
     ("appearance", "blur_sigma_dp"),
     ("appearance", "surface_opacity"), ("appearance", "layer_opacity"),
     ("appearance", "border_thickness_dp"), ("appearance", "border_rounding_dp"),
@@ -282,6 +288,10 @@ impl Setting {
             Self::ShowKeyboardLayout(on) => {
                 apply_show_keyboard_layout(cfg, on);
                 vec![("bar", "show_keyboard_layout"), ("bar", "status_icons")]
+            }
+            Self::BuiltinLauncher(_) => {
+                self.apply(cfg);
+                vec![("launcher", "mode"), ("hotkeys", "launcher")]
             }
             Self::TasksCentered(_) => {
                 self.apply(cfg);
@@ -397,6 +407,17 @@ impl Setting {
             Self::ConnectedPopups(on) => set!(cfg.bar.connected_popups, on, ("bar", "connected_popups")),
             Self::DashboardPosition(v) => set!(str cfg.bar.dashboard_position, v, ("bar", "dashboard_position")),
             Self::PopupPosition(v) => set!(str cfg.bar.popup_position, v, ("bar", "popup_position")),
+            Self::BuiltinLauncher(on) => {
+                cfg.launcher.mode = if on { "builtin" } else { "external" }.into();
+                if on && cfg.hotkeys.launcher.trim().is_empty() {
+                    cfg.hotkeys.launcher = LAUNCHER_HOTKEY.into();
+                } else if !on && cfg.hotkeys.launcher == LAUNCHER_HOTKEY {
+                    // Free the key again, but leave one the user chose.
+                    cfg.hotkeys.launcher.clear();
+                }
+                ("launcher", "mode")
+            }
+            Self::ProfileStyle(v) => set!(str cfg.appearance.profile_style, v, ("appearance", "profile_style")),
             Self::ClockAction(v) => set!(str cfg.bar.clock_action, v, ("bar", "clock_action")),
             Self::AutoHide(on) => set!(cfg.bar.auto_hide, on, ("bar", "auto_hide")),
             Self::LogoAction(v) => set!(str cfg.taskbar.logo_action, v, ("taskbar", "logo_action")),
@@ -915,6 +936,21 @@ mod tests {
         // Everything that changed is also written.
         let out = write_fields(&text, false, &cfg, &fields).unwrap();
         assert_eq!(ShellConfig::parse_str(&out).unwrap(), cfg);
+    }
+
+    #[test]
+    fn the_launcher_brings_its_hotkey_but_respects_a_chosen_one() {
+        let mut cfg = ShellConfig::default();
+        assert_eq!(Setting::BuiltinLauncher(true).apply_fields(&mut cfg), [("launcher", "mode"), ("hotkeys", "launcher")]);
+        assert!(cfg.launcher.is_builtin());
+        assert_eq!(cfg.hotkeys.launcher, LAUNCHER_HOTKEY);
+        Setting::BuiltinLauncher(false).apply(&mut cfg);
+        assert!(!cfg.launcher.is_builtin() && cfg.hotkeys.launcher.is_empty());
+        cfg.hotkeys.launcher = "Ctrl+F1".into();
+        for on in [true, false] {
+            Setting::BuiltinLauncher(on).apply(&mut cfg);
+            assert_eq!(cfg.hotkeys.launcher, "Ctrl+F1");
+        }
     }
 
     #[test]

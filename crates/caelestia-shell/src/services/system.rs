@@ -542,6 +542,24 @@ fn read_cpu_name() -> &'static str {
     })
 }
 
+/// Windows' own version, such as "NT 10.0.26100".
+pub fn kernel_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+        let mut buf = [0u16; 32];
+        let mut size = (buf.len() * 2) as u32;
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuild"),
+                RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size),
+            )
+        };
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if read.is_ok() && end > 0 { format!("NT 10.0.{}", String::from_utf16_lossy(&buf[..end])) } else { "NT 10.0".into() }
+    })
+}
+
 fn cached_gpu_name() -> String {
     GPU_NAME_CACHE.get().cloned().unwrap_or_else(|| "Hardware GPU".into())
 }

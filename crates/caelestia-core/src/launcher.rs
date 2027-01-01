@@ -66,9 +66,79 @@ pub fn rank_apps<'a>(query: &str, entries: &'a [AppEntry], limit: usize) -> Vec<
             Some((e, s + frecency))
         })
         .collect();
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+    scored.sort_by_cached_key(|(app, score)| (std::cmp::Reverse(*score), app.name.to_lowercase()));
     scored.truncate(limit);
     scored
+}
+
+/// One line of the launcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LauncherRow {
+    App(AppEntry),
+    /// Run what was typed as a command, like the Run dialog.
+    Run(String),
+}
+
+/// Rows the launcher shows at once.
+pub const VISIBLE_ROWS: usize = 8;
+const MAX_ROWS: usize = 1000;
+
+/// What the launcher holds while it is open.
+#[derive(Clone, Debug, Default)]
+pub struct LauncherState {
+    pub query: String,
+    pub rows: Vec<LauncherRow>,
+    pub selected: usize,
+    /// First row on screen.
+    pub first: usize,
+}
+
+impl LauncherState {
+    /// Searches again after the query or the apps changed.
+    pub fn refresh(&mut self, apps: &[AppEntry]) {
+        let query = self.query.trim();
+        self.rows = rank_apps(query, apps, MAX_ROWS).into_iter().map(|(app, _)| LauncherRow::App(app.clone())).collect();
+        if !query.is_empty() {
+            self.rows.push(LauncherRow::Run(query.to_string()));
+        }
+        (self.selected, self.first) = (0, 0);
+    }
+
+    pub fn type_char(&mut self, c: char) -> bool {
+        if c.is_control() || self.query.chars().count() >= 120 {
+            return false;
+        }
+        self.query.push(c);
+        true
+    }
+
+    pub fn erase_char(&mut self) -> bool {
+        self.query.pop().is_some()
+    }
+
+    pub fn erase_word(&mut self) -> bool {
+        let before = self.query.len();
+        let kept = self.query.trim_end();
+        let kept = kept.rfind(char::is_whitespace).map_or(0, |i| i + kept[i..].chars().next().map_or(1, char::len_utf8));
+        self.query.truncate(kept);
+        self.query.len() != before
+    }
+
+    /// Moves the selection, around the ends for single steps.
+    pub fn step(&mut self, by: isize) {
+        let count = self.rows.len() as isize;
+        if count == 0 {
+            return;
+        }
+        let next = self.selected as isize + by;
+        self.selected = if by.abs() == 1 { next.rem_euclid(count) } else { next.clamp(0, count - 1) } as usize;
+        self.first = self.first.clamp(self.selected.saturating_sub(VISIBLE_ROWS - 1), self.selected);
+    }
+
+    /// The rows on screen with their index.
+    pub fn visible(&self) -> impl Iterator<Item = (usize, &LauncherRow)> {
+        self.rows.iter().enumerate().skip(self.first).take(VISIBLE_ROWS)
+    }
 }
 
 #[cfg(test)]
@@ -88,6 +158,49 @@ mod tests {
 
         let res2 = rank_apps("vlc", &apps, 5);
         assert_eq!(res2[0].0.name, "VLC Media Player");
+    }
+
+    #[test]
+    fn launcher_searches_as_you_type_and_keeps_the_selection_in_view() {
+        let apps: Vec<AppEntry> = (0..20).map(|i| AppEntry { name: format!("App {i:02}"), path: format!("{i}"), launch_count: u32::from(i == 7) * 5 }).collect();
+        let mut s = LauncherState::default();
+        s.refresh(&apps);
+        assert_eq!(s.rows.len(), 20, "nothing to run without a query");
+        assert!(matches!(&s.rows[0], LauncherRow::App(a) if a.name == "App 07"), "apps used most come first");
+        s.step(-1);
+        assert_eq!((s.selected, s.first), (19, 12));
+        s.step(1);
+        assert_eq!((s.selected, s.first), (0, 0));
+        s.step(9);
+        assert_eq!(s.visible().map(|(i, _)| i).collect::<Vec<_>>(), (2..10).collect::<Vec<_>>());
+        for c in "app 1".chars() { assert!(s.type_char(c)); }
+        assert!(!s.type_char('\r'));
+        s.refresh(&apps);
+        assert_eq!((s.selected, s.first), (0, 0));
+        assert_eq!(s.rows.last(), Some(&LauncherRow::Run("app 1".into())));
+    }
+
+    #[test]
+    fn the_whole_start_menu_can_be_browsed_in_alphabetical_order() {
+        let mut apps: Vec<AppEntry> = (0..150).map(|i| AppEntry { name: format!("x{i:03}"), path: String::new(), launch_count: 0 }).collect();
+        apps.extend(["CPU-Z", "Calculator"].map(|name| AppEntry { name: name.into(), path: String::new(), launch_count: 0 }));
+        let mut s = LauncherState::default();
+        s.refresh(&apps);
+        assert_eq!(s.rows.len(), 152);
+        assert!(matches!(&s.rows[0], LauncherRow::App(a) if a.name == "Calculator"));
+    }
+
+    #[test]
+    fn erasing_respects_words_and_characters() {
+        let mut s = LauncherState { query: "visual  studio ".into(), ..Default::default() };
+        assert!(s.erase_word());
+        assert_eq!(s.query, "visual  ");
+        assert!(s.erase_word());
+        assert_eq!(s.query, "");
+        assert!(!s.erase_word() && !s.erase_char());
+        s.query = "ก ข".into();
+        assert!(s.erase_char() && s.erase_word());
+        assert_eq!(s.query, "");
     }
 
     #[test]

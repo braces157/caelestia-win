@@ -204,12 +204,22 @@ const VIZ_REACTIVITIES: [Choice<VisualizerReactivity>; 3] = [
     Choice { val: VisualizerReactivity::Punchy, label: "Punchy", desc: "Snappy beat response" },
 ];
 
-const LOGO_STYLES: [Choice<LogoStyle>; 5] = [
+const LOGO_STYLES: [Choice<LogoStyle>; 15] = [
     Choice { val: LogoStyle::Windows, label: "Windows", desc: "" },
     Choice { val: LogoStyle::BlackHole, label: "Black Hole", desc: "" },
     Choice { val: LogoStyle::Moon, label: "Moon", desc: "" },
     Choice { val: LogoStyle::Sparkles, label: "Sparkles", desc: "" },
     Choice { val: LogoStyle::Apps, label: "Apps", desc: "" },
+    Choice { val: LogoStyle::Tux, label: "Tux", desc: "" },
+    Choice { val: LogoStyle::Arch, label: "Arch", desc: "" },
+    Choice { val: LogoStyle::Debian, label: "Debian", desc: "" },
+    Choice { val: LogoStyle::Ubuntu, label: "Ubuntu", desc: "" },
+    Choice { val: LogoStyle::Fedora, label: "Fedora", desc: "" },
+    Choice { val: LogoStyle::NixOs, label: "NixOS", desc: "" },
+    Choice { val: LogoStyle::Mint, label: "Mint", desc: "" },
+    Choice { val: LogoStyle::Manjaro, label: "Manjaro", desc: "" },
+    Choice { val: LogoStyle::OpenSuse, label: "openSUSE", desc: "" },
+    Choice { val: LogoStyle::Hyprland, label: "Hyprland", desc: "" },
 ];
 
 const LOGO_COLORS: [Choice<(&'static str, Rgba)>; 7] = [
@@ -776,8 +786,8 @@ fn page_content_height(section: usize, cfg: &ShellConfig) -> f32 {
         1 => 42.0 + 3.0 * 114.0 + 2.0 * 12.0 + 18.0 + 118.0 + 14.0 + 128.0,
         // Visualizer: hero (96) + gap (16) + heading (42) + 2 rows*(104+12) - 12 + gap (16) + color (120) + gap (14) + react (112) + gap (14) + tuning (260)
         2 => 96.0 + 16.0 + 42.0 + 2.0 * 104.0 + 12.0 + 16.0 + 120.0 + 14.0 + 112.0 + 14.0 + 260.0,
-        // Modules & Bar: modules card (275) + gap (14) + logo card (214) + gap (14) + clock & status card (397)
-        3 => 275.0 + 14.0 + 214.0 + 14.0 + 397.0,
+        // Modules & Bar: modules card (275) + gap (14) + logo card (366) + gap (14) + clock & status card (397)
+        3 => 275.0 + 14.0 + LOGO_CARD_H + 14.0 + 397.0,
         // Theme & Glass: theme card (202) + gap (14) + glass card (260) + gap (14) + geometry card (218)
         4 => 202.0 + 14.0 + 260.0 + 14.0 + 218.0,
         // Behavior: bar card (166) + gap (14) + interaction card (244) + gap (14) + media card (108) + gap (14) + utility card (106)
@@ -1751,6 +1761,8 @@ fn draw_page_visualizer(
 // Page 3: Modules & Bar
 // ============================================================================
 
+const LOGO_CARD_H: f32 = 366.0;
+
 fn draw_page_modules(
     ctx: &HubCtx<'_>,
     x: f32,
@@ -1780,8 +1792,8 @@ fn draw_page_modules(
     }
     y += mod_card.h + 14.0;
 
-    // 2. Logo Style (5 mini cards) + Logo Color (7 swatches).
-    let logo_card = r(x, y, w, 214.0);
+    // 2. Logo Style (3 rows of 5 mini cards) + Logo Color (7 swatches).
+    let logo_card = r(x, y, w, LOGO_CARD_H);
     ctx.card(logo_card, 18.0)?;
     let ly = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "auto_awesome", "Logo Style & Color", Some("Customize the leading brand mark on your bar"))?;
     let lg_gap = 10.0;
@@ -1789,7 +1801,7 @@ fn draw_page_modules(
     let lg_h = 66.0;
     let cur_logo = cfg.bar.logo_kind();
     for (i, meta) in LOGO_STYLES.iter().enumerate() {
-        let tile = r(x + 18.0 + i as f32 * (lg_w + lg_gap), ly + 2.0, lg_w, lg_h);
+        let tile = r(x + 18.0 + (i % 5) as f32 * (lg_w + lg_gap), ly + 2.0 + (i / 5) as f32 * (lg_h + lg_gap), lg_w, lg_h);
         let selected = cur_logo == meta.val;
         ctx.selectable_tile(tile, 13.0, selected, ctx.hit_visible(tile) && ctx.is_hot(hits.len()), 0.65, 1.6)?;
         let icon_box = r(tile.x + (tile.w - 30.0) * 0.5, tile.y + 8.0, 30.0, 30.0);
@@ -1798,7 +1810,7 @@ fn draw_page_modules(
         ctx.push_hit(hits, tile, PanelClickAction::Setting(Setting::LogoStyle(meta.val.as_str())));
     }
 
-    let swatch_row_y = ly + lg_h + 18.0;
+    let swatch_row_y = ly + 3.0 * lg_h + 2.0 * lg_gap + 18.0;
     ctx.text(r(x + 18.0, swatch_row_y, 100.0, 44.0), "Logo color", 12.2, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_medium())?;
     let sw_start_x = x + 114.0;
     let sw_step = ((w - 132.0) / 7.0).clamp(36.0, 68.0);
@@ -1845,7 +1857,7 @@ fn draw_page_modules(
 const TASK_BUTTONS_H: f32 = 420.0;
 const TASK_BAR_H: f32 = 252.0;
 const TASK_LOOK_H: f32 = 332.0;
-const TASK_CLICKS_H: f32 = 308.0;
+const TASK_CLICKS_H: f32 = 404.0;
 
 fn order_card_height(cfg: &ShellConfig) -> f32 {
     112.0 + cfg.bar.modules.len().div_ceil(ORDER_COLS).max(1) as f32 * 42.0
@@ -1888,7 +1900,7 @@ impl HubCtx<'_> {
 fn draw_page_taskbar(
     ctx: &HubCtx<'_>, x: f32, mut y: f32, w: f32, cfg: &ShellConfig, hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
-    use caelestia_core::config::{ClockAction, LogoAction, MiddleClick, PanelPlace, TaskIndicator};
+    use caelestia_core::config::{ClockAction, LogoAction, MiddleClick, PanelPlace, ProfileStyle, TaskIndicator};
     let t = &cfg.taskbar;
     let (ix, iw) = (x + 18.0, w - 36.0);
 
@@ -1975,18 +1987,25 @@ fn draw_page_taskbar(
         .map(|(name, kind)| (name, middle == kind, Setting::TaskMiddleClick(kind.as_str())));
     ctx.segmented_row(r(ix, cy, iw, 46.0), "Middle click", "On an app button", 300.0, &clicks, hits)?;
     let logo = t.logo_action_kind();
-    let logos = [("Dashboard", LogoAction::Dashboard), ("Start menu", LogoAction::StartMenu)]
+    let logos = [("Dashboard", LogoAction::Dashboard), ("Start menu", LogoAction::StartMenu), ("Launcher", LogoAction::Launcher)]
         .map(|(name, kind)| (name, logo == kind, Setting::LogoAction(kind.as_str())));
     ctx.segmented_row(r(ix, cy + 48.0, iw, 46.0), "Logo click", "Right-click always opens Settings", 300.0, &logos, hits)?;
     let clock = cfg.bar.clock_action_kind();
     let clocks = [("Dashboard", ClockAction::Dashboard), ("Calendar", ClockAction::Calendar)]
         .map(|(name, kind)| (name, clock == kind, Setting::ClockAction(kind.as_str())));
     ctx.segmented_row(r(ix, cy + 96.0, iw, 46.0), "Clock click", "Calendar opens as a small popup of its own", 300.0, &clocks, hits)?;
+    let fetch = cfg.appearance.profile_kind();
+    let cards = [("Card", ProfileStyle::Card), ("Fetch", ProfileStyle::Fetch)]
+        .map(|(name, kind)| (name, fetch == kind, Setting::ProfileStyle(kind.as_str())));
+    ctx.segmented_row(r(ix, cy + 144.0, iw, 46.0), "Dashboard profile", "Fetch lists the system like a Linux terminal", 300.0, &cards, hits)?;
+    let launcher = cfg.launcher.is_builtin();
+    let key = if launcher && !cfg.hotkeys.launcher.is_empty() { format!("Type to find and start apps ({})", cfg.hotkeys.launcher) } else { "Type to find and start apps, like Rofi".into() };
+    ctx.toggle_row(r(ix, cy + 194.0, iw, 44.0), "App launcher", Some(&key), launcher, set(Setting::BuiltinLauncher(!launcher)), hits)?;
     ctx.toggle_row(
-        r(ix, cy + 146.0, iw, 44.0), "Hide the Windows taskbar", Some("Comes back when the bar is off, exits or crashes"),
+        r(ix, cy + 242.0, iw, 44.0), "Hide the Windows taskbar", Some("Comes back when the bar is off, exits or crashes"),
         t.hide_windows_taskbar, set(Setting::HideWindowsTaskbar(!t.hide_windows_taskbar)), hits,
     )?;
-    let import = r(ix, cy + 198.0, 268.0, 36.0);
+    let import = r(ix, cy + 294.0, 268.0, 36.0);
     ctx.action_button(import, 12.0, "add", "Import Windows taskbar pins", None, 12.2, false, hits, PanelClickAction::ImportPins)?;
     let pins = match t.pinned.len() {
         0 => "No pinned apps yet".to_string(),

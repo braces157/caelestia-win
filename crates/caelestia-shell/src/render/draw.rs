@@ -52,7 +52,7 @@ use caelestia_core::state::{
     SysGaugesState, TrayIconInfo, WeatherState, WindowPreview,
 };
 
-use crate::render::fonts::{FontEngine, FAMILY_ICONS, FAMILY_RUBIK, FAMILY_SANS};
+use crate::render::fonts::{FontEngine, FAMILY_ICONS, FAMILY_MONO, FAMILY_RUBIK, FAMILY_SANS};
 use crate::services::system::wmo_icon;
 
 #[derive(Clone, Debug)]
@@ -979,6 +979,7 @@ pub(super) mod bar_marks;
 pub(super) mod bar_horizontal;
 pub mod bar_visualizer;
 pub mod settings_hub;
+pub mod launcher;
 mod task_buttons;
 pub use task_buttons::{paint_dock_icon, DockIcon};
 mod workspaces;

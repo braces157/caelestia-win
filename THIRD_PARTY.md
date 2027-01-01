@@ -4,7 +4,7 @@ Caelestia Win is an independent Windows project inspired by [Caelestia Shell](ht
 
 ## Color and typography
 
-The original code in this repository is distributed under the [GNU General Public License v3.0](LICENSE). The following components retain their own terms. Font files are embedded in the Windows executable, except JetBrains Mono, which is only kept in the repository.
+The original code in this repository is distributed under the [GNU General Public License v3.0](LICENSE). The following components retain their own terms. Font files are embedded in the Windows executable.
 
 | Component | Attribution | Terms |
 | --- | --- | --- |
@@ -15,6 +15,8 @@ The original code in this repository is distributed under the [GNU General Publi
 | [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) NF | Copyright 2020 The JetBrains Mono Project Authors. Patched by [Nerd Fonts](https://github.com/ryanoasis/nerd-fonts/tree/v3.4.0). | [SIL OFL 1.1](licenses/JetBrainsMono-OFL.txt) and [Nerd Fonts notices](licenses/NerdFonts.md) |
 
 The Outlined font is a dashboard icon subset from Google Fonts.
+
+The Linux distribution and Hyprland logos come from the Font Logos set in Nerd Fonts. They are trademarks of their projects, which do not endorse Caelestia Win.
 
 ## Integrations
 

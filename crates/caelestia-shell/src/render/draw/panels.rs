@@ -917,6 +917,9 @@ pub(super) fn profile(
 ) -> Result<()> {
     let p = snap.palette;
     let ui = Panel::new(dc, fonts, p, bounds, scale);
+    if snap.config.appearance.profile_kind() == caelestia_core::config::ProfileStyle::Fetch {
+        return fetch(&ui, snap, cache, bounds, hovered);
+    }
     let (cx, cy, radius) = profile_avatar(bounds, scale);
     let frame = D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: radius + 3. * scale, radiusY: radius + 3. * scale };
     let ring = brush(dc, p.primary.with_alpha(0.52))?;
@@ -948,6 +951,75 @@ pub(super) fn profile(
     for (glyph, label, y) in [("desktop_windows", platform, 49.), ("schedule", uptime.as_str(), 74.)] {
         ui.icon(r(x, y, 17., 20.), glyph, 15., p.primary)?;
         ui.sub(r(x + 24., y, ui.width() - x - 36., 20.), label)?;
+    }
+    Ok(())
+}
+
+/// Processor names without the parts every one of them has.
+fn short_hardware(name: &str) -> String {
+    let mut out = name.replace("(R)", "").replace("(TM)", "");
+    for (noise, keep) in [(" CPU", ""), (" Processor", ""), ("NVIDIA GeForce ", ""), ("AMD ", ""), ("Intel Core ", "Core ")] {
+        out = out.replace(noise, keep);
+    }
+    let out = out.split(" @ ").next().unwrap_or("").split(" with ").next().unwrap_or("");
+    let out = out.split_once(" Gen ").map_or(out, |(_, rest)| rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+#[test]
+fn hardware_names_lose_only_their_noise() {
+    assert_eq!(short_hardware("11th Gen Intel(R) Core(TM) i5-11400F @ 2.60GHz"), "Core i5-11400F");
+    assert_eq!(short_hardware("AMD Ryzen 9 9950X3D 16-Core Processor"), "Ryzen 9 9950X3D 16-Core");
+    assert_eq!(short_hardware("NVIDIA GeForce RTX 5060 Ti"), "RTX 5060 Ti");
+    assert_eq!(short_hardware("Intel Arc 130T GPU (16GB)"), "Intel Arc 130T GPU (16GB)");
+}
+
+/// The profile card as `fastfetch` would print it.
+fn fetch(ui: &Panel<'_>, snap: &RenderSnapshot<'_>, cache: &RenderCache, bounds: RectF, hovered: bool) -> Result<()> {
+    use caelestia_core::config::LogoStyle;
+    let (p, g, scale) = (ui.p, snap.gauges, ui.scale);
+    let (cx, cy, radius) = profile_avatar(bounds, scale);
+    let logo = RectF::new(cx - radius, cy - radius, 2. * radius, 2. * radius);
+    let key = &snap.config.bar.logo_color;
+    let (kind, accent) = match snap.config.bar.logo_kind() {
+        kind if kind.distro().is_some() => (kind, bar_marks::distro_color(key, kind.distro().map_or(0, |d| d.1), p)),
+        kind => (kind, bar_marks::logo_accent(key, p)),
+    };
+    if hovered {
+        ui.icon(r(20., (ui.height() - 78.) * 0.5, 78., 78.), "settings", 34., p.on_surface)?;
+    } else if let Some((glyph, _)) = kind.distro() {
+        bar_marks::draw_distro(ui.dc, ui.fonts, glyph, accent, 70. * scale, logo)?;
+    } else {
+        // The bar marks size themselves by scale, so ask for a larger one.
+        let grow = if kind == LogoStyle::BlackHole { 2.6 } else { 3.3 };
+        bar_marks::draw_bar_logo(ui.dc, cache, ui.fonts, logo, scale * grow, false, kind, key, p)?;
+    }
+    let minutes = g.uptime_secs / 60;
+    let lines = [
+        ("OS", "Windows 11".to_string()),
+        ("Kernel", crate::services::system::kernel_version().to_string()),
+        ("WM", if snap.motionwm.connected { "MotionWM".into() } else { "DWM".into() }),
+        ("CPU", short_hardware(&g.cpu_name)),
+        ("GPU", short_hardware(&g.gpu_name)),
+        ("Uptime", if minutes >= 1440 { format!("{}d {}h", minutes / 1440, minutes / 60 % 24) } else { format!("{}h {}m", minutes / 60, minutes % 60) }),
+    ];
+    let mono = |b: RectF, text: &str, color: Rgba, strong: bool| draw_text(
+        ui.dc, ui.fonts, text, FAMILY_MONO, 11. * scale, if strong { FontEngine::weight_bold() } else { FontEngine::weight_normal() },
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, ui.px(b), color, false,
+    );
+    let (x, step) = (116., ((ui.height() - 14.) / 7.).min(15.5));
+    let top = (ui.height() - step * 7.) * 0.5;
+    let user = snap.config.appearance.profile_name.to_lowercase().replace(' ', "-");
+    mono(r(x, top, ui.width() - x - 10., step), &format!("{user}@windows"), accent, true)?;
+    for (i, (label, value)) in lines.iter().enumerate() {
+        let y = top + step * (i + 1) as f32;
+        mono(r(x, y, 50., step), label, accent, true)?;
+        mono(r(x + 52., y, ui.width() - x - 62., step), value, p.on_surface, false)?;
+    }
+    // The palette, as the last line of such tools.
+    for (i, color) in [p.primary, p.secondary, p.tertiary, p.error, p.primary_container].into_iter().enumerate() {
+        ui.fill(r(ui.width() - 78. + i as f32 * 13., top + step * 6.5 - 4.5, 9., 9.), 4.5, color)?;
     }
     Ok(())
 }

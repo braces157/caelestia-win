@@ -486,6 +486,8 @@ pub enum ShellEvent {
     WindowIconReady(WindowIcon),
     /// Every window that belongs on a taskbar, in the order they appeared.
     TaskWindowsUpdated(Vec<crate::tasks::TaskWindow>),
+    /// Every app in the Start menu.
+    LauncherApps(Vec<crate::launcher::AppEntry>),
     /// The icon of a launch target, `None` when it has none.
     TaskIconReady { target: String, icon: Option<SharedBitmap> },
     WindowPreviewReady(WindowPreview),

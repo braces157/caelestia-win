@@ -48,6 +48,38 @@ pub(super) fn logo_accent(color_key: &str, pal: &M3DarkPalette) -> Rgba {
     }
 }
 
+/// Linux logos wear their own color unless one was picked.
+pub(super) fn distro_color(color_key: &str, brand: u32, pal: &M3DarkPalette) -> Rgba {
+    let key = color_key.trim();
+    if key.is_empty() || key.eq_ignore_ascii_case("default") {
+        Rgba::from_rgb((brand >> 16) as u8, (brand >> 8) as u8, brand as u8)
+    } else {
+        logo_accent(key, pal)
+    }
+}
+
+/// Draws a logo character so that its ink, not its cell, is `size` large and
+/// centered. These characters overhang their cells by different amounts.
+pub(super) fn draw_distro(
+    dc: &ID2D1DeviceContext, fonts: &FontEngine, glyph: char, color: Rgba, size: f32, bounds: RectF,
+) -> Result<()> {
+    let text = glyph.to_string();
+    let room = size * 4.0;
+    let ink = |px: f32| -> Result<(windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, RectF)> {
+        let format = fonts.create_format(FAMILY_MONO, px, FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?;
+        let layout = fonts.layout(&format, &text, room, room)?;
+        let over = unsafe { layout.GetOverhangMetrics()? };
+        Ok((layout, RectF::new(-over.left, -over.top, room + over.left + over.right, room + over.top + over.bottom)))
+    };
+    let (_, first) = ink(size)?;
+    let px = size * size / first.w.max(first.h).max(1.0);
+    let (layout, r) = ink(px)?;
+    let at = Vector2::new(bounds.x + bounds.w * 0.5 - (r.x + r.w * 0.5), bounds.y + bounds.h * 0.5 - (r.y + r.h * 0.5));
+    let ink = brush(dc, color)?;
+    unsafe { dc.DrawTextLayout(at, &layout, &ink, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE) };
+    Ok(())
+}
+
 /// Draws the configured bar logo mark centered inside `bounds`.
 pub(crate) fn draw_bar_logo(
     dc: &ID2D1DeviceContext,
@@ -70,6 +102,11 @@ pub(crate) fn draw_bar_logo(
         LogoStyle::Moon => draw_moon_mark(dc, cache, bounds, scale, compact, color_key, pal),
         LogoStyle::Sparkles => draw_sparkles_mark(dc, fonts, bounds, scale, compact, color_key, pal),
         LogoStyle::Apps => draw_apps_mark(dc, cache, bounds, scale, compact, color_key, pal),
+        distro => {
+            let Some((glyph, brand)) = distro.distro() else { return Ok(()) };
+            let size = ((if compact { 17.0 } else { 21.0 }) * scale).min(bounds.w.min(bounds.h) * 0.96);
+            draw_distro(dc, fonts, glyph, distro_color(color_key, brand, pal), size, bounds)
+        }
     }
 }
 

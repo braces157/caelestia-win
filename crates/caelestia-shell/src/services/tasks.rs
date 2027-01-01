@@ -541,6 +541,29 @@ pub fn launch(target: &str) {
     });
 }
 
+/// Runs typed text like the Run dialog: a program, folder or address, and arguments.
+pub fn run_command(command: &str) {
+    let (file, arguments) = split_command(command);
+    let _ = std::thread::Builder::new().name("task-run".into()).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let home = std::env::var_os("USERPROFILE").map(HSTRING::from).unwrap_or_default();
+        ShellExecuteW(None, w!("open"), &HSTRING::from(file), &HSTRING::from(arguments), &home, SW_SHOWNORMAL);
+    });
+}
+
+fn split_command(command: &str) -> (String, String) {
+    let command = command.trim();
+    if let Some((file, rest)) = command.strip_prefix('"').and_then(|rest| rest.split_once('"')) {
+        return (file.into(), rest.trim().into());
+    }
+    // A path may contain spaces without being quoted.
+    if std::path::Path::new(command).exists() {
+        return (command.into(), String::new());
+    }
+    let (file, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+    (file.into(), rest.trim().into())
+}
+
 /// Opens the Start menu by tapping the Windows key.
 pub fn open_start_menu() {
     let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
@@ -608,6 +631,15 @@ mod tests {
             (0..count as usize).map(|i| (*list.add(i)).to_string().unwrap()).collect()
         };
         assert_eq!(args[1..], files);
+    }
+
+    #[test]
+    fn commands_split_into_program_and_arguments() {
+        let split = |text: &str| { let (a, b) = split_command(text); format!("{a}|{b}") };
+        assert_eq!(split("notepad  a.txt b"), "notepad|a.txt b");
+        assert_eq!(split(r#""C:\My App\x.exe" -v"#), r"C:\My App\x.exe|-v");
+        assert_eq!(split("cmd"), "cmd|");
+        assert_eq!(split(r"C:\Program Files"), r"C:\Program Files|");
     }
 
     #[test]

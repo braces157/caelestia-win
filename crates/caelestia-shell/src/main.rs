@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod event_bus;
+mod launcher_window;
 #[cfg(test)]
 mod motion_tests;
 mod platform;
@@ -66,6 +67,7 @@ use caelestia_core::state::{
     SysGaugesState, TrayIconInfo, WeatherState, WindowIcon, WindowPreview,
 };
 
+use caelestia_core::launcher::{AppEntry, LauncherRow, LauncherState};
 use caelestia_core::tasks::{
     apply_badges, bar_changed, build_items, drag_destination, move_app, remember_order, same_app, toggle_pin, TaskDrag, TaskPopout, TaskWindow,
     TaskbarState,
@@ -94,6 +96,8 @@ use crate::render::draw::{
     settings_hub::{draw_settings_hub, SettingsHubState},
     BarHitAction, HitRegion, PanelClickAction, PanelHitRegion, PopoutContent, RenderSnapshot,
 };
+use crate::launcher_window::{LauncherInput, LauncherWindow};
+use crate::render::draw::launcher::draw_launcher;
 use crate::settings_window::{apply_wheel_scroll, SettingsWindow, SettingsWindowEvent};
 use crate::render::fonts::FontEngine;
 use caelestia_core::devices::{BluetoothDevice, DeviceUpdate, WifiList};
@@ -152,6 +156,8 @@ enum UiMsg {
     FullscreenProbe,
     ForegroundChanged,
     WorkAreaChanged,
+    /// The launcher has input waiting.
+    LauncherWake,
     /// Explorer showed its taskbar again.
     TaskbarShown,
     WallpaperChanged,
@@ -1696,6 +1702,10 @@ struct ShellApp {
     task_hover_muted: Option<String>,
     task_press: Option<TaskPress>,
     watching_app_volumes: bool,
+    launcher: Option<LauncherWindow>,
+    launcher_state: LauncherState,
+    /// Apps of the Start menu, `None` until first read.
+    launcher_apps: Option<Vec<AppEntry>>,
     /// Buttons hopping because their app starts or asks for attention.
     task_jumps: Vec<(String, Instant)>,
     /// Pinned apps or their order changed and are not written to the file yet.
@@ -1850,6 +1860,9 @@ impl ShellApp {
             task_hover_muted: None,
             task_press: None,
             watching_app_volumes: false,
+            launcher: None,
+            launcher_state: LauncherState::default(),
+            launcher_apps: None,
             task_jumps: Vec::new(),
             pins_unsaved: false,
             brightness_pct: 0.75,
@@ -2203,6 +2216,7 @@ impl ShellApp {
     }
 
     fn recover_graphics_device(&mut self) -> Result<()> {
+        self.launcher = None;
         self.close_settings_window();
         // Drop all factory-bound D2D stroke styles/geometries tied to the lost GraphicsEngine.
         self.settings_cache = RenderCache::default();
@@ -2667,6 +2681,80 @@ impl ShellApp {
         }
     }
 
+    fn toggle_launcher(&mut self, mon_idx: usize) {
+        if self.launcher.take().is_some() {
+            return;
+        }
+        // Where the pointer is, as the key says nothing about the monitor.
+        let mut pt = POINT::default();
+        let monitors = enumerate_monitors();
+        let under = unsafe { GetCursorPos(&mut pt) }.is_ok().then(|| monitors.iter().find(|m| {
+            pt.x >= m.rect.left && pt.x < m.rect.right && pt.y >= m.rect.top && pt.y < m.rect.bottom
+        })).flatten();
+        let Some(mon) = under.or_else(|| self.hosts.get(mon_idx).map(|h| &h.desc)).or(monitors.first()).cloned() else { return };
+        let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
+        match LauncherWindow::open(self.hinst, &self.gfx, &mon, tint, self.config.appearance.blur_sigma_dp, true) {
+            Ok(win) => self.launcher = Some(win),
+            Err(err) => {
+                eprintln!("Could not open the launcher: {err}");
+                return;
+            }
+        }
+        self.launcher_state = LauncherState::default();
+        self.launcher_state.refresh(self.launcher_apps.as_deref().unwrap_or_default());
+        // Show the last list at once and look for new apps behind it.
+        services::app_list::load(self.bus.sender());
+        self.launcher_changed();
+    }
+
+    /// Redraws the launcher and asks for the icons it shows now.
+    fn launcher_changed(&mut self) {
+        for (_, row) in self.launcher_state.visible() {
+            if let LauncherRow::App(app) = row
+                && !self.task_icons.contains_key(&app.path)
+            {
+                self.task_icons.insert(app.path.clone(), None);
+                let _ = self.task_icon_request.send(app.path.clone());
+            }
+        }
+        if let Some(win) = &mut self.launcher { win.mark_dirty(); }
+    }
+
+    fn handle_launcher_input(&mut self) {
+        let Some(events) = self.launcher.as_ref().map(LauncherWindow::take_events) else { return };
+        for event in events {
+            let state = &mut self.launcher_state;
+            let edited = match event {
+                LauncherInput::Char(c) => state.type_char(c),
+                LauncherInput::Erase => state.erase_char(),
+                LauncherInput::EraseWord => state.erase_word(),
+                LauncherInput::Clear => !std::mem::take(&mut state.query).is_empty(),
+                LauncherInput::Step(by) => { state.step(by); false }
+                LauncherInput::Point(index) => { state.selected = index; false }
+                LauncherInput::Click(index) => { state.selected = index; self.launch_selected(); return; }
+                LauncherInput::Accept => { self.launch_selected(); return; }
+                LauncherInput::Close => { self.launcher = None; return; }
+            };
+            if edited {
+                self.launcher_state.refresh(self.launcher_apps.as_deref().unwrap_or_default());
+            }
+        }
+        self.launcher_changed();
+    }
+
+    fn launch_selected(&mut self) {
+        let Some(row) = self.launcher_state.rows.get(self.launcher_state.selected).cloned() else { return };
+        self.launcher = None;
+        match row {
+            LauncherRow::App(app) => {
+                services::tasks::launch(&app.path);
+                services::app_list::remember_launch(&app.path);
+                if let Some(known) = self.launcher_apps.iter_mut().flatten().find(|a| a.path == app.path) { known.launch_count += 1; }
+            }
+            LauncherRow::Run(command) => services::tasks::run_command(&command),
+        }
+    }
+
     fn open_settings_window(&mut self, mon_idx: usize) {
         self.startup_enabled = services::startup::is_enabled();
         let _ = self.gauge_request.try_send((false, false));
@@ -3110,8 +3198,19 @@ impl ShellApp {
                     self.handle_shell_event(ShellEvent::MotionWmUpdated(self.motionwm.clone()));
                 }
             }
+            ShellEvent::LauncherApps(apps) => {
+                self.launcher_apps = Some(apps);
+                // Arrives once per opening. Keep what was typed or selected meanwhile.
+                if self.launcher.is_some() {
+                    let selected = self.launcher_state.selected;
+                    self.launcher_state.refresh(self.launcher_apps.as_deref().unwrap_or_default());
+                    self.launcher_state.step(selected as isize);
+                    self.launcher_changed();
+                }
+            }
             ShellEvent::TaskIconReady { target, icon } => {
                 self.task_icons.insert(target, icon);
+                if let Some(win) = &mut self.launcher { win.mark_dirty(); }
                 self.rebuild_tasks();
                 self.mark_bars_dirty(true);
                 self.mark_popout_dirty(PopoutKind::ActiveWindow);
@@ -3363,6 +3462,7 @@ impl ShellApp {
                     self.open_right_panel(idx, RightPanelMode::Notifications);
                 }
             }
+            "launcher" if self.config.launcher.is_builtin() => self.toggle_launcher(idx),
             "launcher" if !self.config.launcher.external_command.is_empty() => {
                 let _ = std::process::Command::new(&self.config.launcher.external_command).spawn();
             }
@@ -3381,6 +3481,7 @@ impl ShellApp {
             }
             UiMsg::ForegroundChanged => self.keyboard_ctl.notify_foreground_changed(),
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
+            UiMsg::LauncherWake => self.handle_launcher_input(),
             UiMsg::TaskbarShown => win_taskbar::reassert(),
             UiMsg::WallpaperChanged if self.config.appearance.dynamic_wallpaper => {
                 self.palette_generation = self.palette_generation.wrapping_add(1);
@@ -3619,6 +3720,10 @@ impl ShellApp {
             BarHitAction::Logo if self.config.taskbar.logo_action_kind() == LogoAction::StartMenu => {
                 self.close_all_panels(mon_idx);
                 open_start_menu();
+            }
+            BarHitAction::Logo if self.config.taskbar.logo_action_kind() == LogoAction::Launcher => {
+                self.close_all_panels(mon_idx);
+                self.toggle_launcher(mon_idx);
             }
             BarHitAction::Task(id) if right => self.toggle_task_popout(mon_idx, TaskPopout::App(id), ax, ay),
             // Releasing the button sends the second click of a double click.
@@ -4389,6 +4494,15 @@ impl ShellApp {
             })?;
             self.settings_hub.hovered = win.hovered_idx();
             win.set_max_scroll_px(self.settings_hub.max_scroll_px);
+            self.gfx.commit()?;
+        }
+        if let Some(win) = &mut self.launcher
+            && win.is_dirty()
+        {
+            let loading = self.launcher_apps.is_none();
+            win.render(|dc, off, scale, rows| draw_launcher(
+                dc, off, &self.fonts, &self.settings_cache, &self.palette, &self.launcher_state, &self.task_icons, loading, scale, rows,
+            ))?;
             self.gfx.commit()?;
         }
         // After rendering, which is what notices a dashboard has closed.

@@ -28,6 +28,8 @@ pub struct ShellConfig {
 pub struct AppearanceConfig {
     /// Display name on the dashboard profile card.
     pub profile_name: String,
+    /// Profile card on the dashboard: "card" | "fetch" (like fastfetch in a terminal).
+    pub profile_style: String,
     /// Fixed palettes include caelestia, sakura and light.
     pub theme: String,
     /// Extract Material You HCT dark scheme from live Windows wallpaper.
@@ -144,6 +146,40 @@ str_enum!(LogoStyle {
     Moon => "moon",
     Sparkles => "sparkles",
     Apps => "apps",
+    Tux => "tux",
+    Arch => "arch",
+    Debian => "debian",
+    Ubuntu => "ubuntu",
+    Fedora => "fedora",
+    NixOs => "nixos",
+    Mint => "mint",
+    Manjaro => "manjaro",
+    OpenSuse => "opensuse",
+    Hyprland => "hyprland",
+});
+
+impl LogoStyle {
+    /// Nerd Fonts character and brand color of a Linux logo.
+    pub fn distro(self) -> Option<(char, u32)> {
+        Some(match self {
+            Self::Tux => ('\u{f31a}', 0xF5C542),
+            Self::Arch => ('\u{f303}', 0x1793D1),
+            Self::Debian => ('\u{f306}', 0xE0336B),
+            Self::Ubuntu => ('\u{f31b}', 0xE95420),
+            Self::Fedora => ('\u{f30a}', 0x51A2DA),
+            Self::NixOs => ('\u{f313}', 0x7EBAE4),
+            Self::Mint => ('\u{f30e}', 0x87CF3E),
+            Self::Manjaro => ('\u{f312}', 0x35BF5C),
+            Self::OpenSuse => ('\u{f314}', 0x73BA25),
+            Self::Hyprland => ('\u{f359}', 0x58E1FF),
+            _ => return None,
+        })
+    }
+}
+
+str_enum!(ProfileStyle {
+    Card => "card",
+    Fetch => "fetch",
 });
 
 str_enum!(TaskIndicator {
@@ -188,6 +224,7 @@ str_enum!(ClockAction {
 str_enum!(LogoAction {
     Dashboard => "dashboard",
     StartMenu => "start_menu",
+    Launcher => "launcher",
 });
 
 str_enum!(VisualizerStyle {
@@ -274,7 +311,8 @@ pub struct BarConfig {
     pub workspace_trail: bool,
     /// Maximum number of app icons stacked under each workspace (0 = dots only).
     pub workspace_max_icons: usize,
-    /// Top/leading logo mark: "windows" | "blackhole" | "moon" | "sparkles" | "apps".
+    /// Top/leading logo mark: "windows" | "blackhole" | "moon" | "sparkles" | "apps", or a Linux logo:
+    /// "tux" | "arch" | "debian" | "ubuntu" | "fedora" | "nixos" | "mint" | "manjaro" | "opensuse" | "hyprland".
     pub logo_style: String,
     /// Logo accent palette: "default" | "theme" | "white" | "gold" | "ice" | "rose" | "violet".
     pub logo_color: String,
@@ -346,7 +384,7 @@ pub struct TaskbarConfig {
     pub hover_preview: bool,
     /// Middle click on a button: "new" | "close" | "none".
     pub middle_click: String,
-    /// Click on the bar logo: "dashboard" | "start_menu".
+    /// Click on the bar logo: "dashboard" | "start_menu" | "launcher".
     pub logo_action: String,
     /// Hide the Windows taskbar while the bar is on. It comes back on exit.
     pub hide_windows_taskbar: bool,
@@ -462,6 +500,7 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             profile_name: "Caelestia".to_string(),
+            profile_style: "card".to_string(),
             theme: "caelestia".to_string(),
             dynamic_wallpaper: false,
             pinned_seed: "#8b68c8".to_string(),
@@ -473,6 +512,18 @@ impl Default for AppearanceConfig {
             border_smoothing_dp: 20.0,
             panel_rounding_dp: 28.0,
         }
+    }
+}
+
+impl LauncherConfig {
+    pub fn is_builtin(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("builtin")
+    }
+}
+
+impl AppearanceConfig {
+    pub fn profile_kind(&self) -> ProfileStyle {
+        ProfileStyle::parse(&self.profile_style)
     }
 }
 

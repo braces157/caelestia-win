@@ -387,6 +387,71 @@ fn the_sound_popup_gives_every_app_its_own_controls() -> Result<()> {
 }
 
 #[test]
+fn every_linux_logo_has_ink_in_the_middle_of_its_box() -> Result<()> {
+    use caelestia_core::config::LogoStyle;
+    let palette = M3DarkPalette::caelestia_default();
+    let (base, tasks) = (Base::default(), TaskbarState::default());
+    for id in ["tux", "arch", "debian", "ubuntu", "fedora", "nixos", "mint", "manjaro", "opensuse", "hyprland"] {
+        assert!(LogoStyle::parse(id).distro().is_some(), "{id}");
+        let mut config = ShellConfig::default();
+        Setting::ApplyPreset("taskbar").apply_fields(&mut config);
+        config.bar.logo_style = id.into();
+        config.bar.modules = vec!["logo".into(), "spacer".into()];
+        // Alone on the bar, so every painted pixel at the left belongs to the logo.
+        let px = pixels(200., 48., |dc, fonts| draw_bar_for_position(
+            dc, POINT::default(), fonts, &RenderCache::default(), &snapshot(&config, &palette, &tasks, &base), "D", 200., 48., 1., false,
+            &config.bar.modules, &mut WorkspaceTrailAnim::new(), Some(&mut BarLayers::default()), &mut Vec::new(),
+        ))?;
+        let ink: Vec<(usize, usize)> = (0..48).flat_map(|y| (0..60).map(move |x| (x, y))).filter(|(x, y)| px[(y * 200 + x) * 4 + 3] > 90).collect();
+        let span = |v: Vec<usize>| (*v.iter().min().unwrap() as f32, *v.iter().max().unwrap() as f32);
+        let ((x0, x1), (y0, y1)) = (span(ink.iter().map(|p| p.0).collect()), span(ink.iter().map(|p| p.1).collect()));
+        assert!((x1 - x0).max(y1 - y0) >= 17., "{id}: too small");
+        assert!(((x0 + x1) * 0.5 - 27.5).abs() < 1.6 && ((y0 + y1) * 0.5 - 23.5).abs() < 1.6, "{id}: off center at {x0}..{x1}, {y0}..{y1}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_fetch_card_and_launcher_render() -> Result<()> {
+    use super::dashboard::Dashboard;
+    use caelestia_core::launcher::{AppEntry, LauncherState, VISIBLE_ROWS};
+    use launcher::{draw_launcher, LAUNCHER_HEIGHT, LAUNCHER_WIDTH};
+    let palette = M3DarkPalette::caelestia_default();
+    let mut base = Base::default();
+    base.9 = SysGaugesState {
+        cpu_name: "11th Gen Intel(R) Core(TM) i5-11400F @ 2.60GHz".into(), gpu_name: "NVIDIA GeForce RTX 5060 Ti".into(), uptime_secs: 17520, ..Default::default()
+    };
+    let tasks = TaskbarState::default();
+    let mut config = ShellConfig::default();
+    config.appearance.profile_style = "fetch".into();
+    for logo in ["arch", "hyprland", "windows", "blackhole"] {
+        config.bar.logo_style = logo.into();
+        let dash = Dashboard::new(1280., 900., 1., 1130.);
+        let (w, h) = dash.size();
+        let mut hits = Vec::new();
+        with_target(w, h, &format!("fetch_{logo}.png"), |dc, fonts| draw_dashboard_panel(
+            dc, POINT::default(), 0, fonts, &snapshot(&config, &palette, &tasks, &base), &dash, &RenderCache::default(), &PlaybackMotion::new(false),
+            0, 0., 0., 14., 38., 41., 27., None, &mut hits,
+        ))?;
+        assert!(hits.iter().any(|hit| matches!(hit.action, PanelClickAction::SettingsPage)), "the logo still opens the settings");
+    }
+    let apps: Vec<AppEntry> = ["Firefox", "Files", "Visual Studio Code", "Spotify", "Steam", "Terminal", "Discord", "Blender", "Calculator", "Paint"]
+        .iter().enumerate().map(|(i, name)| AppEntry { name: name.to_string(), path: format!("app{i}"), launch_count: 0 }).collect();
+    let icons = (0..10).map(|i| (format!("app{i}"), Some(SharedBitmap::new((16, 16, COLORS[i % COLORS.len()].repeat(256)))))).collect();
+    for (name, query, loading) in [("all", "", false), ("typed", "st", false), ("long", "a very long command line that does not fit into the field of the launcher at all", false), ("loading", "", true)] {
+        let mut state = LauncherState { query: query.into(), ..Default::default() };
+        state.refresh(if loading { &[] } else { &apps });
+        let mut rows = Vec::new();
+        with_target(LAUNCHER_WIDTH, LAUNCHER_HEIGHT, &format!("launcher_{name}.png"), |dc, fonts| draw_launcher(
+            dc, POINT::default(), fonts, &RenderCache::default(), &palette, &state, &icons, loading, 1., &mut rows,
+        ))?;
+        assert_eq!(rows.len(), state.rows.len().min(VISIBLE_ROWS), "{name}");
+        assert!(rows.windows(2).all(|p| p[0].1.bottom() <= p[1].1.y) && rows.iter().all(|(_, r)| r.bottom() < LAUNCHER_HEIGHT - 20.));
+    }
+    Ok(())
+}
+
+#[test]
 fn icon_position_moves_the_buttons() -> Result<()> {
     let mut config = ShellConfig::default();
     Setting::ApplyPreset("taskbar").apply_fields(&mut config);

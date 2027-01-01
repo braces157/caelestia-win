@@ -98,6 +98,7 @@ To disable automatic startup, turn off the switch in Settings or run `.\caelesti
 | Restart / Exit bar | Session menu, Settings Hub → Behavior, Windows taskbar tray icon menu, or CLI (`--restart`, `--exit`/`--quit`) |
 | Refresh tray icons | Windows taskbar tray icon menu, Settings Hub → Behavior, or CLI (`--refresh-tray`) |
 | Switch to, minimize or start an app | Click its button. Clicking a group again moves to its next window |
+| Find and start an app | **Alt + Shift + Space** once the launcher is on. Arrows or Ctrl + N / P select, Enter starts, Esc closes |
 | Rearrange app buttons | Drag a button along the bar. The order is saved, also for apps that are not pinned |
 | Open a file with an app | Drag it from Explorer onto the app's button |
 | Pin, close or open another window | Hover over or right-click an app button |
@@ -169,6 +170,8 @@ hide_on_fullscreen = true
 - **Presets** — Pick **Caelestia** (classic left frame), **Oyasumi** (top island with black hole mark), **Focus** (three split floating pills), **Minimal** (dots & clock), **Everything** (full-width floating bar with all modules), or **Taskbar** (bottom bar with dock-style app buttons and popups that grow out of it) from Settings.
 - **Modules** — Supported module names are `logo`, `workspaces`, `spacer`, `active_window`, `tasks`, `media`, `visualizer`, `weather`, `sysmon`, `tray`, `clock`, `notifications`, `status_icons` and `power`. Add `"visualizer"` in `config.toml` for a standalone bar visualizer alongside or instead of `"media"`.
 - **Bar order** — Move modules and gaps with the arrows in **Settings → Taskbar → Bar Order**, or edit `modules` directly.
+- **Linux touches** — Pick a logo of 9 distributions or Hyprland (`logo_style = "arch"` and so on), and set `profile_style = "fetch"` under `[appearance]` to list the system on the dashboard like fastfetch.
+- **Launcher** — Turn on **Settings → Taskbar → App launcher**, or set `mode = "builtin"` under `[launcher]` and a key under `[hotkeys]`. Type to search every app in the Start menu, or to run a command.
 - **Themes & glass** — Choose `caelestia`, `sakura` or `light`, set `pinned_seed = "#a8627b"` for a fixed Material You accent, or enable `dynamic_wallpaper = true` for a wallpaper-derived dark palette. `surface_opacity` controls the bar/popup backdrop, `layer_opacity` controls pills and cards, and `blur_sigma_dp = 0` disables backdrop blur.
 - **Portrait** — Place a square `profile.png` beside the config and restart. Without a picture the profile card shows a moon.
 - **Displays** — Edit the generated `monitors` entries. The default for `DISPLAY2` is a compact bar. Set `compact = false` to use the full layout, or supply per-monitor `modules` and `bar_width_dp`.
@@ -199,7 +202,7 @@ max_items = 14                # 3..=30, the rest go into a "more" popup
 this_monitor_only = false     # each bar lists only the windows on its screen
 hover_preview = true
 middle_click = "new"          # new | close | none
-logo_action = "dashboard"     # dashboard | start_menu
+logo_action = "dashboard"     # dashboard | start_menu | launcher
 hide_windows_taskbar = false
 ```
 
