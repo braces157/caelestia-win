@@ -168,10 +168,10 @@ hide_on_fullscreen = true
 ```
 
 - **Presets** — Pick **Caelestia** (classic left frame), **Oyasumi** (top island with black hole mark), **Focus** (three split floating pills), **Minimal** (dots & clock), **Everything** (full-width floating bar with all modules), or **Taskbar** (bottom bar with dock-style app buttons and popups that grow out of it) from Settings.
-- **Modules** — Supported module names are `logo`, `workspaces`, `spacer`, `active_window`, `tasks`, `media`, `visualizer`, `weather`, `sysmon`, `tray`, `clock`, `notifications`, `status_icons` and `power`. Add `"visualizer"` in `config.toml` for a standalone bar visualizer alongside or instead of `"media"`.
+- **Modules** — Supported module names are `logo`, `workspaces`, `spacer`, `active_window`, `tasks`, `search`, `media`, `visualizer`, `weather`, `sysmon`, `tray`, `clock`, `notifications`, `status_icons` and `power`. Add `"visualizer"` in `config.toml` for a standalone bar visualizer alongside or instead of `"media"`.
 - **Bar order** — Move modules and gaps with the arrows in **Settings → Taskbar → Bar Order**, or edit `modules` directly.
 - **Linux touches** — Pick a logo of 9 distributions or Hyprland (`logo_style = "arch"` and so on), and set `profile_style = "fetch"` under `[appearance]` to list the system on the dashboard like fastfetch.
-- **Launcher** — Turn on **Settings → Taskbar → App launcher**, or set `mode = "builtin"` under `[launcher]` and a key under `[hotkeys]`. Type to search every app in the Start menu, or to run a command.
+- **Launcher** — Turn on **Settings → Taskbar → App launcher**, or set `mode = "builtin"` under `[launcher]` and a key under `[hotkeys]`. Type to search every app in the Start menu, or to run a command. The `search` module adds a button for it next to the logo, which works without these settings too.
 - **Themes & glass** — Choose `caelestia`, `sakura` or `light`, set `pinned_seed = "#a8627b"` for a fixed Material You accent, or enable `dynamic_wallpaper = true` for a wallpaper-derived dark palette. `surface_opacity` controls the bar/popup backdrop, `layer_opacity` controls pills and cards, and `blur_sigma_dp = 0` disables backdrop blur.
 - **Portrait** — Place a square `profile.png` beside the config and restart. Without a picture the profile card shows a moon.
 - **Displays** — Edit the generated `monitors` entries. The default for `DISPLAY2` is a compact bar. Set `compact = false` to use the full layout, or supply per-monitor `modules` and `bar_width_dp`.

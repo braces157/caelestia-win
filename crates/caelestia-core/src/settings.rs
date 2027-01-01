@@ -201,7 +201,7 @@ pub const PRESETS: &[PresetSpec] = &[
         workspace_style: "numbers", workspace_anim: "smooth",
         clock_pill: false, show_date: true, show_battery_pct: true, show_signal_bars: false, connected_popups: true,
         modules: &[
-            "logo", "workspaces", "spacer", "tasks", "spacer",
+            "logo", "search", "workspaces", "spacer", "tasks", "spacer",
             "tray", "status_icons", "clock", "notifications", "power",
         ],
     },
@@ -607,7 +607,7 @@ fn align_tasks(list: &mut Vec<String>, centered: bool) {
     if !centered {
         // Without a gap the whole bar would stay in the middle.
         let at = first.unwrap_or_else(|| {
-            let at = list.iter().rposition(|m| m == "logo" || m == "workspaces").map_or(0, |i| i + 1);
+            let at = list.iter().rposition(|m| matches!(m.as_str(), "logo" | "search" | "workspaces")).map_or(0, |i| i + 1);
             list.insert(at, "spacer".into());
             at
         });
@@ -615,7 +615,7 @@ fn align_tasks(list: &mut Vec<String>, centered: bool) {
         return;
     }
     let first = first.unwrap_or_else(|| {
-        let at = list.iter().rposition(|m| m == "logo" || m == "workspaces").map_or(0, |i| i + 1);
+        let at = list.iter().rposition(|m| matches!(m.as_str(), "logo" | "search" | "workspaces")).map_or(0, |i| i + 1);
         list.insert(at, "spacer".into());
         at
     });
@@ -646,8 +646,13 @@ fn show_module(list: &mut Vec<String>, name: &str, show: bool) {
             .iter()
             .position(|m| matches!(m.as_str(), "active_window" | "media"))
             .or_else(|| list.iter().position(|m| m == "workspaces").map(|i| i + 1))
-            .or_else(|| list.iter().position(|m| m == "logo").map(|i| i + 1))
+            .or_else(|| list.iter().rposition(|m| m == "logo" || m == "search").map(|i| i + 1))
             .unwrap_or(0);
+        list.insert(index, name.into());
+        return;
+    }
+    if name == "search" {
+        let index = list.iter().position(|m| m == "logo").map_or(0, |i| i + 1);
         list.insert(index, name.into());
         return;
     }
@@ -666,7 +671,9 @@ fn show_module(list: &mut Vec<String>, name: &str, show: bool) {
                 .map(|(i, _)| i + 1)
         })
         .unwrap_or(0);
-    list.insert(index.min(list.len()), name.into());
+    // The search button stays next to the logo.
+    let after_search = name != "logo" && list.get(index).is_some_and(|m| m == "search");
+    list.insert((index + usize::from(after_search)).min(list.len()), name.into());
 }
 
 /// Rewrites `fields` in the config text with their values from `cfg`, keeping
@@ -878,6 +885,25 @@ mod tests {
     }
 
     #[test]
+    fn the_search_button_stays_next_to_the_logo() {
+        let mut cfg = ShellConfig::default();
+        Setting::Module("search", true).apply(&mut cfg);
+        assert_eq!(cfg.bar.modules[..3], ["logo", "search", "workspaces"]);
+        for name in ["workspaces", "logo"] {
+            let before = cfg.bar.modules.clone();
+            Setting::Module(name, false).apply(&mut cfg);
+            Setting::Module(name, true).apply(&mut cfg);
+            assert_eq!(cfg.bar.modules, before, "{name}");
+        }
+        cfg.bar.modules = vec!["logo".into(), "search".into(), "clock".into()];
+        Setting::Module("tasks", true).apply(&mut cfg);
+        assert_eq!(cfg.bar.modules, ["logo", "search", "tasks", "clock"]);
+        cfg.bar.modules = vec!["clock".into()];
+        Setting::Module("search", true).apply(&mut cfg);
+        assert_eq!(cfg.bar.modules, ["search", "clock"]);
+    }
+
+    #[test]
     fn taskbar_settings_write_their_own_section_and_modules_can_be_reordered() {
         let text = "[bar]\nmodules = [\"logo\", \"spacer\", \"power\"] # mine\n";
         let mut cfg = ShellConfig::parse_str(text).unwrap();
@@ -962,7 +988,7 @@ mod tests {
         Setting::CompactTasks(true).apply(&mut cfg);
         let fields = Setting::TasksCentered(false).apply_fields(&mut cfg);
         assert_eq!(fields, [("bar", "modules"), ("bar", "compact_modules")]);
-        assert_eq!(cfg.bar.modules[..5], ["logo", "workspaces", "tasks", "spacer", "spacer"]);
+        assert_eq!(cfg.bar.modules[..6], ["logo", "search", "workspaces", "tasks", "spacer", "spacer"]);
         assert_eq!(tasks_centered(&cfg.bar.modules), Some(false));
         Setting::TasksCentered(true).apply(&mut cfg);
         assert_eq!(cfg.bar.modules, preset);

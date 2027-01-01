@@ -58,6 +58,8 @@ use crate::services::system::wmo_icon;
 #[derive(Clone, Debug)]
 pub enum BarHitAction {
     Logo,
+    /// The button that opens the app launcher.
+    Search,
     Workspace(String),
     ActiveWindow,
     TrayIcon(usize),
@@ -1291,7 +1293,7 @@ fn draw_bar_inner(
     // Single height lookup shared by measurement and `mod_boxes` passes.
     let raw_mod_h = |name: &str, ws_h: f32| -> Option<f32> {
         let h = match name {
-            "logo" => dp(28.0),
+            "logo" | "search" => dp(28.0),
             "workspaces" => ws_h,
             "tray" => tray_h,
             "tasks" => tasks_h,
@@ -1538,6 +1540,13 @@ fn draw_bar_inner(
                 highlight(r, pal.primary);
                 bar_marks::draw_bar_logo(dc, cache, fonts, r, scale, compact, snap.config.bar.logo_kind(), &snap.config.bar.logo_color, pal)?;
                 push_hit(y, slot_h, BarHitAction::Logo);
+                y += slot_h + mod_spacing;
+            }
+            "search" => {
+                let (slot_h, r) = slot_for(dp(28.0));
+                highlight(r, pal.primary);
+                draw_icon(dc, fonts, "search", dp(if compact { 18.0 } else { 20.0 }), r, pal.on_surface_variant)?;
+                push_hit(y, slot_h, BarHitAction::Search);
                 y += slot_h + mod_spacing;
             }
             "workspaces" => {

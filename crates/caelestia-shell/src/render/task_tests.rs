@@ -414,8 +414,8 @@ fn every_linux_logo_has_ink_in_the_middle_of_its_box() -> Result<()> {
 #[test]
 fn the_fetch_card_and_launcher_render() -> Result<()> {
     use super::dashboard::Dashboard;
-    use caelestia_core::launcher::{AppEntry, LauncherState, VISIBLE_ROWS};
-    use launcher::{draw_launcher, LAUNCHER_HEIGHT, LAUNCHER_WIDTH};
+    use caelestia_core::launcher::{AppEntry, LauncherState};
+    use launcher::{draw_launcher, LauncherLayout, LAUNCHER_HEIGHT};
     let palette = M3DarkPalette::caelestia_default();
     let mut base = Base::default();
     base.9 = SysGaugesState {
@@ -441,12 +441,15 @@ fn the_fetch_card_and_launcher_render() -> Result<()> {
     for (name, query, loading) in [("all", "", false), ("typed", "st", false), ("long", "a very long command line that does not fit into the field of the launcher at all", false), ("loading", "", true)] {
         let mut state = LauncherState { query: query.into(), ..Default::default() };
         state.refresh(if loading { &[] } else { &apps });
-        let mut rows = Vec::new();
-        with_target(LAUNCHER_WIDTH, LAUNCHER_HEIGHT, &format!("launcher_{name}.png"), |dc, fonts| draw_launcher(
-            dc, POINT::default(), fonts, &RenderCache::default(), &palette, &state, &icons, loading, 1., &mut rows,
-        ))?;
-        assert_eq!(rows.len(), state.rows.len().min(VISIBLE_ROWS), "{name}");
-        assert!(rows.windows(2).all(|p| p[0].1.bottom() <= p[1].1.y) && rows.iter().all(|(_, r)| r.bottom() < LAUNCHER_HEIGHT - 20.));
+        let layout = LauncherLayout::new(1.);
+        assert_eq!(layout.height(100), LAUNCHER_HEIGHT);
+        assert!(layout.height(0) == layout.height(1) && layout.height(1) < layout.height(2));
+        let mut cursor = 0.;
+        with_target(layout.width, layout.picture_height(), &format!("launcher_{name}.png"), |dc, fonts| {
+            cursor = draw_launcher(dc, POINT::default(), fonts, &RenderCache::default(), &palette, &state, &icons, loading, &layout)?;
+            Ok(())
+        })?;
+        assert!(cursor >= 50. && cursor < layout.width - 16., "{name}: cursor at {cursor}");
     }
     Ok(())
 }

@@ -67,7 +67,7 @@ use caelestia_core::state::{
     SysGaugesState, TrayIconInfo, WeatherState, WindowIcon, WindowPreview,
 };
 
-use caelestia_core::launcher::{AppEntry, LauncherRow, LauncherState};
+use caelestia_core::launcher::{AppEntry, LauncherRow, LauncherState, ROW_SLOTS};
 use caelestia_core::tasks::{
     apply_badges, bar_changed, build_items, drag_destination, move_app, remember_order, same_app, toggle_pin, TaskDrag, TaskPopout, TaskWindow,
     TaskbarState,
@@ -1703,6 +1703,8 @@ struct ShellApp {
     task_press: Option<TaskPress>,
     watching_app_volumes: bool,
     launcher: Option<LauncherWindow>,
+    /// The launcher while it plays its way out, and when to drop it.
+    launcher_leaving: Option<(LauncherWindow, Instant)>,
     launcher_state: LauncherState,
     /// Apps of the Start menu, `None` until first read.
     launcher_apps: Option<Vec<AppEntry>>,
@@ -1861,6 +1863,7 @@ impl ShellApp {
             task_press: None,
             watching_app_volumes: false,
             launcher: None,
+            launcher_leaving: None,
             launcher_state: LauncherState::default(),
             launcher_apps: None,
             task_jumps: Vec::new(),
@@ -2217,6 +2220,7 @@ impl ShellApp {
 
     fn recover_graphics_device(&mut self) -> Result<()> {
         self.launcher = None;
+        self.launcher_leaving = None;
         self.close_settings_window();
         // Drop all factory-bound D2D stroke styles/geometries tied to the lost GraphicsEngine.
         self.settings_cache = RenderCache::default();
@@ -2681,10 +2685,22 @@ impl ShellApp {
         }
     }
 
-    fn toggle_launcher(&mut self, mon_idx: usize) {
-        if self.launcher.take().is_some() {
+    /// Lets the launcher play its way out. The window is dropped by `check_timers`.
+    fn close_launcher(&mut self, give_focus_back: bool) {
+        let Some(mut win) = self.launcher.take() else { return };
+        match win.leave(&self.gfx, give_focus_back).and_then(|time| self.gfx.commit().map(|()| time)) {
+            Ok(time) => self.launcher_leaving = Some((win, Instant::now() + time)),
+            Err(err) => eprintln!("Could not animate the launcher: {err}"),
+        }
+    }
+
+    /// Opens or closes the launcher. `origin` is the button it comes from, on the screen.
+    fn toggle_launcher(&mut self, mon_idx: usize, origin: Option<(f32, f32)>) {
+        if self.launcher.is_some() {
+            self.close_launcher(true);
             return;
         }
+        self.launcher_leaving = None;
         // Where the pointer is, as the key says nothing about the monitor.
         let mut pt = POINT::default();
         let monitors = enumerate_monitors();
@@ -2693,7 +2709,7 @@ impl ShellApp {
         })).flatten();
         let Some(mon) = under.or_else(|| self.hosts.get(mon_idx).map(|h| &h.desc)).or(monitors.first()).cloned() else { return };
         let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
-        match LauncherWindow::open(self.hinst, &self.gfx, &mon, tint, self.config.appearance.blur_sigma_dp, true) {
+        match LauncherWindow::open(self.hinst, &self.gfx, &mon, &self.palette, tint, self.config.appearance.blur_sigma_dp, origin, true) {
             Ok(win) => self.launcher = Some(win),
             Err(err) => {
                 eprintln!("Could not open the launcher: {err}");
@@ -2709,7 +2725,7 @@ impl ShellApp {
 
     /// Redraws the launcher and asks for the icons it shows now.
     fn launcher_changed(&mut self) {
-        for (_, row) in self.launcher_state.visible() {
+        for (_, row) in (0..ROW_SLOTS).filter_map(|slot| self.launcher_state.slot(slot)) {
             if let LauncherRow::App(app) = row
                 && !self.task_icons.contains_key(&app.path)
             {
@@ -2733,7 +2749,7 @@ impl ShellApp {
                 LauncherInput::Point(index) => { state.selected = index; false }
                 LauncherInput::Click(index) => { state.selected = index; self.launch_selected(); return; }
                 LauncherInput::Accept => { self.launch_selected(); return; }
-                LauncherInput::Close => { self.launcher = None; return; }
+                LauncherInput::Close => { self.close_launcher(true); return; }
             };
             if edited {
                 self.launcher_state.refresh(self.launcher_apps.as_deref().unwrap_or_default());
@@ -2744,7 +2760,8 @@ impl ShellApp {
 
     fn launch_selected(&mut self) {
         let Some(row) = self.launcher_state.rows.get(self.launcher_state.selected).cloned() else { return };
-        self.launcher = None;
+        // Keeps the focus, so Windows lets the new app come to the front.
+        self.close_launcher(false);
         match row {
             LauncherRow::App(app) => {
                 services::tasks::launch(&app.path);
@@ -3462,7 +3479,7 @@ impl ShellApp {
                     self.open_right_panel(idx, RightPanelMode::Notifications);
                 }
             }
-            "launcher" if self.config.launcher.is_builtin() => self.toggle_launcher(idx),
+            "launcher" if self.config.launcher.is_builtin() => self.toggle_launcher(idx, None),
             "launcher" if !self.config.launcher.external_command.is_empty() => {
                 let _ = std::process::Command::new(&self.config.launcher.external_command).spawn();
             }
@@ -3723,7 +3740,16 @@ impl ShellApp {
             }
             BarHitAction::Logo if self.config.taskbar.logo_action_kind() == LogoAction::Launcher => {
                 self.close_all_panels(mon_idx);
-                self.toggle_launcher(mon_idx);
+                self.toggle_launcher(mon_idx, Some((mon_rect.left as f32 + ax, mon_rect.top as f32 + ay)));
+            }
+            BarHitAction::Search => {
+                self.close_all_panels(mon_idx);
+                let launcher = &self.config.launcher;
+                if !launcher.is_builtin() && !launcher.external_command.is_empty() {
+                    self.trigger_action_on(mon_idx, "launcher");
+                } else {
+                    self.toggle_launcher(mon_idx, Some((mon_rect.left as f32 + ax, mon_rect.top as f32 + ay)));
+                }
             }
             BarHitAction::Task(id) if right => self.toggle_task_popout(mon_idx, TaskPopout::App(id), ax, ay),
             // Releasing the button sends the second click of a double click.
@@ -4225,6 +4251,9 @@ impl ShellApp {
     }
 
     fn check_timers(&mut self, now: Instant) {
+        if self.launcher_leaving.as_ref().is_some_and(|(_, until)| now >= *until) {
+            self.launcher_leaving = None;
+        }
         if self.fullscreen_recheck_at.is_some_and(|deadline| now >= deadline) {
             self.fullscreen_recheck_at = None;
             if self.bar_enabled {
@@ -4500,8 +4529,8 @@ impl ShellApp {
             && win.is_dirty()
         {
             let loading = self.launcher_apps.is_none();
-            win.render(|dc, off, scale, rows| draw_launcher(
-                dc, off, &self.fonts, &self.settings_cache, &self.palette, &self.launcher_state, &self.task_icons, loading, scale, rows,
+            win.render(&self.gfx, &self.launcher_state, |dc, off, layout| draw_launcher(
+                dc, off, &self.fonts, &self.settings_cache, &self.palette, &self.launcher_state, &self.task_icons, loading, layout,
             ))?;
             self.gfx.commit()?;
         }
@@ -4908,7 +4937,7 @@ impl ShellApp {
         let deadlines = [
             self.appbar_check, self.fullscreen_recheck_at, self.device_recovery_retry_at,
             self.input_reveal_retry_at, self.gpu_trim_at, self.pending_rebuild_at, self.save_at,
-            self.screenshot_at, self.settings_saved_flash_at,
+            self.screenshot_at, self.settings_saved_flash_at, self.launcher_leaving.as_ref().map(|(_, until)| *until),
         ];
         for deadline in deadlines.into_iter().flatten()
         {

@@ -297,7 +297,7 @@ pub struct BarConfig {
     /// Ordered list of modules for full monitors.
     /// Supported: "logo", "workspaces", "spacer", "active_window", "media", "visualizer",
     /// "weather", "sysmon", "tray", "clock", "notifications", "keyboard_layout", "status_icons", "power",
-    /// "tasks" (pinned and running apps, see `[taskbar]`)
+    /// "tasks" (pinned and running apps, see `[taskbar]`), "search" (a button that opens the app launcher)
     pub modules: Vec<String>,
     /// Ordered list of modules for compact monitors.
     pub compact_modules: Vec<String>,

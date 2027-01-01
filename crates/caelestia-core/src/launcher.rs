@@ -81,6 +81,8 @@ pub enum LauncherRow {
 
 /// Rows the launcher shows at once.
 pub const VISIBLE_ROWS: usize = 8;
+/// Rows that are drawn: those on screen and one on either side, which scrolling slides in.
+pub const ROW_SLOTS: usize = VISIBLE_ROWS + 2;
 const MAX_ROWS: usize = 1000;
 
 /// What the launcher holds while it is open.
@@ -139,6 +141,12 @@ impl LauncherState {
     pub fn visible(&self) -> impl Iterator<Item = (usize, &LauncherRow)> {
         self.rows.iter().enumerate().skip(self.first).take(VISIBLE_ROWS)
     }
+
+    /// The row in one of the `ROW_SLOTS`. Slot 0 is just above the screen.
+    pub fn slot(&self, slot: usize) -> Option<(usize, &LauncherRow)> {
+        let index = (self.first + slot).checked_sub(1)?;
+        self.rows.get(index).filter(|_| slot < ROW_SLOTS).map(|row| (index, row))
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +181,10 @@ mod tests {
         assert_eq!((s.selected, s.first), (0, 0));
         s.step(9);
         assert_eq!(s.visible().map(|(i, _)| i).collect::<Vec<_>>(), (2..10).collect::<Vec<_>>());
+        let slots: Vec<_> = (0..ROW_SLOTS + 1).map(|n| s.slot(n).map(|(i, _)| i)).collect();
+        assert_eq!((slots[0], slots[1], slots[9], slots[10]), (Some(1), Some(2), Some(10), None));
+        s.first = 0;
+        assert!(s.slot(0).is_none(), "nothing above the first row");
         for c in "app 1".chars() { assert!(s.type_char(c)); }
         assert!(!s.type_char('\r'));
         s.refresh(&apps);

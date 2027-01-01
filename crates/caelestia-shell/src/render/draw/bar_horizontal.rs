@@ -54,6 +54,7 @@ impl CachedText {
 
 enum ModKind<'a> {
     Logo,
+    Search,
     Workspaces,
     ActiveWindow { title: &'a str, icon: &'static str, text: CachedText },
     Clock {
@@ -173,8 +174,8 @@ fn measure_module<'a>(
     let dp = |v: f32| v * scale;
     let is_island = matches!(style, BarStyle::Island);
     match id {
-        "logo" => Some(MeasuredMod {
-            kind: ModKind::Logo,
+        "logo" | "search" => Some(MeasuredMod {
+            kind: if id == "logo" { ModKind::Logo } else { ModKind::Search },
             width: dp(if compact { 24.0 } else { 28.0 }),
             min_width: dp(20.0),
             tonal_group: false,
@@ -524,6 +525,11 @@ fn draw_module<'a>(
             highlights.push((hov_pill(x, w, dp(2.0)), pal.primary));
             bar_marks::draw_bar_logo(dc, cache, fonts, rect, scale, compact, snap.config.bar.logo_kind(), &snap.config.bar.logo_color, pal)?;
             push_hit(x, w, BarHitAction::Logo);
+        }
+        ModKind::Search => {
+            highlights.push((hov_pill(x, w, dp(2.0)), pal.primary));
+            draw_icon(dc, fonts, "search", dp(if compact { 18.0 } else { 20.0 }), rect, pal.on_surface_variant)?;
+            push_hit(x, w, BarHitAction::Search);
         }
         ModKind::Workspaces => {
             if let (Some(ink), Some(m)) = (workspace.as_mut(), monitor) {

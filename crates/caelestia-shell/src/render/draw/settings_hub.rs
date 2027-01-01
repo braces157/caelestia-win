@@ -162,8 +162,9 @@ const WS_ANIMS: [Choice<WorkspaceAnimStyle>; 3] = [
     Choice { val: WorkspaceAnimStyle::Snappy, label: "Snappy", desc: "Instant snap" },
 ];
 
-const ALL_MODULES: [Choice<&'static str>; 13] = [
+const ALL_MODULES: [Choice<&'static str>; 14] = [
     Choice { val: "logo", label: "Logo", desc: "auto_awesome" },
+    Choice { val: "search", label: "Search", desc: "search" },
     Choice { val: "workspaces", label: "Workspaces", desc: "grid_view" },
     Choice { val: "active_window", label: "Window", desc: "desktop_windows" },
     Choice { val: "media", label: "Media", desc: "music_note" },
@@ -1773,7 +1774,7 @@ fn draw_page_modules(
 ) -> Result<()> {
     let p = ctx.p;
 
-    // 1. All 13 Bar Modules toggle chip grid (3 cols x 5 rows).
+    // 1. All 14 bar modules toggle chip grid (3 cols x 5 rows).
     let mod_card = r(x, y, w, 275.0);
     ctx.card(mod_card, 18.0)?;
     let my = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "grid_view", "Bar Modules", Some("Toggle which modules appear on your primary monitor"))?;
