@@ -89,6 +89,24 @@ END
     fs::write(&manifest_path, manifest).expect("failed to write application manifest");
     fs::write(&rc_path, rc).expect("failed to write resource script");
 
+    // GNU ld cannot read a .res file, so MinGW builds need a COFF object from windres.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        // GCC links its own default-manifest.o, which would clash with ours. An object
+        // of that name without a manifest, found first through -B, takes its place.
+        fs::write(out_dir.join("empty.rc"), "1 RCDATA { 0 }\n").expect("failed to write resource script");
+        for (source, object) in [("caelestia-shell.rc", "caelestia-shell-res.o"), ("empty.rc", "default-manifest.o")] {
+            let status = Command::new("windres")
+                .current_dir(&out_dir)
+                .args(["--codepage=65001", "-O", "coff", "-i", source, "-o", object])
+                .status()
+                .expect("windres (MinGW-w64 binutils) is required on PATH to embed PE version metadata");
+            assert!(status.success(), "windres failed with {status}");
+        }
+        println!("cargo:rustc-link-arg-bin=caelestia-shell=-B{}", out_dir.display());
+        println!("cargo:rustc-link-arg-bin=caelestia-shell={}", out_dir.join("caelestia-shell-res.o").display());
+        return;
+    }
+
     let rc_exe = find_rc_compiler()
         .expect("Windows SDK rc.exe (or llvm-rc.exe) is required to embed PE version metadata");
 
