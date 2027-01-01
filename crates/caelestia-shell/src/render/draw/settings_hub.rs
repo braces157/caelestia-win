@@ -1843,7 +1843,7 @@ fn draw_page_modules(
 // ============================================================================
 
 const TASK_BUTTONS_H: f32 = 420.0;
-const TASK_BAR_H: f32 = 156.0;
+const TASK_BAR_H: f32 = 252.0;
 const TASK_LOOK_H: f32 = 332.0;
 const TASK_CLICKS_H: f32 = 260.0;
 
@@ -1888,7 +1888,7 @@ impl HubCtx<'_> {
 fn draw_page_taskbar(
     ctx: &HubCtx<'_>, x: f32, mut y: f32, w: f32, cfg: &ShellConfig, hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
-    use caelestia_core::config::{LogoAction, MiddleClick, TaskIndicator};
+    use caelestia_core::config::{LogoAction, MiddleClick, PanelPlace, TaskIndicator};
     let t = &cfg.taskbar;
     let (ix, iw) = (x + 18.0, w - 36.0);
 
@@ -1926,7 +1926,22 @@ fn draw_page_taskbar(
         ("Popups grow out of the bar", "One piece with Edge and Frame bars, instead of floating", cfg.bar.connected_popups, set(Setting::ConnectedPopups(!cfg.bar.connected_popups))),
         ("Hide the bar automatically", "Touch the screen edge to bring it back", cfg.bar.auto_hide, set(Setting::AutoHide(!cfg.bar.auto_hide))),
     ];
-    ctx.toggle_list(ix, cy, iw, 43.0, &rows, hits)?;
+    let end = ctx.toggle_list(ix, cy, iw, 43.0, &rows, hits)?;
+    let horizontal = cfg.bar.bar_position().is_horizontal();
+    let choices = |now: PanelPlace, along_top: bool, set: fn(&'static str) -> Setting| {
+        let (first, last) = if along_top { ("Left", "Right") } else { ("Top", "Bottom") };
+        [("At button", PanelPlace::Button), (first, PanelPlace::Left), ("Center", PanelPlace::Center), (last, PanelPlace::Right)]
+            .map(|(name, place)| (name, now == place, set(place.as_str())))
+    };
+    // The dashboard always opens along the top or bottom edge.
+    ctx.segmented_row(
+        r(ix, end + 2.0, iw, 46.0), "Dashboard position", "Calendar, media, performance and weather", 340.0,
+        &choices(cfg.bar.dashboard_place(), true, Setting::DashboardPosition), hits,
+    )?;
+    ctx.segmented_row(
+        r(ix, end + 50.0, iw, 46.0), "Popup position", "App windows, sound, network and the rest", 340.0,
+        &choices(cfg.bar.popup_place(), horizontal, Setting::PopupPosition), hits,
+    )?;
     y += card.h + 14.0;
 
     // 2. Size and running mark.

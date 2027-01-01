@@ -57,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use caelestia_core::anim::{step_all, AnimCurve, TimedAnim, WorkspaceTrailAnim};
 use caelestia_core::color::M3DarkPalette;
-use caelestia_core::config::{AppearanceConfig, BarPosition, LogoAction, MiddleClick, ShellConfig, TaskbarConfig};
+use caelestia_core::config::{AppearanceConfig, BarPosition, LogoAction, MiddleClick, PanelPlace, ShellConfig, TaskbarConfig};
 use caelestia_core::geometry::{FrameGeometrySpec, PanelProtrusion, RectF};
 use caelestia_core::motionwm::MotionWmState;
 use caelestia_core::state::{
@@ -716,6 +716,9 @@ struct MonitorHost {
     dock_pos: f32,
     dock_amount: TimedAnim,
     dock_moving: bool,
+    /// Middle of the button that opened the dashboard, along a horizontal bar.
+    dash_anchor: Option<f32>,
+    dash_x_anim: TimedAnim,
     /// Popup joined to the bar as last shown, for mapping clicks.
     attached: Option<AttachedPanel>,
     bar_dirty: bool,
@@ -918,6 +921,8 @@ impl MonitorHost {
             dock_pos: 0.,
             dock_amount: TimedAnim::new(0., AnimCurve::Standard),
             dock_moving: false,
+            dash_anchor: None,
+            dash_x_anim: TimedAnim::new(0., AnimCurve::ExpressiveDefaultSpatial),
             attached: None,
             bar_dirty: true,
             panel_dirty: false,
@@ -945,6 +950,7 @@ impl MonitorHost {
         }
         self.bar_feedback.iter().any(|a| a.active)
             || self.hide_anim.active
+            || self.dash_x_anim.active
             || self.dock_moving
             || self.dock_amount.active
             || self.hover_fade.active
@@ -1119,26 +1125,71 @@ impl MonitorHost {
         if self.connects(cfg) { (cfg.appearance.border_smoothing_dp + 6.0) * s } else { 10.0 * s }
     }
 
+    /// Left edge of the dashboard once it has arrived.
+    fn dash_target_x(&self, cfg: &ShellConfig) -> f32 {
+        let (s, w) = (self.desc.scale(), self.desc.width() as f32);
+        let size = self.dashboard.size().0;
+        // The classic frame needs room for its own corners and the panel's.
+        let margin = if self.bar_borderless {
+            self.popout_margin(cfg)
+        } else {
+            (cfg.appearance.border_rounding_dp + cfg.appearance.border_smoothing_dp + 4.0) * s
+        };
+        let (lo, hi) = match self.bar_pos {
+            BarPosition::Left => (self.bar_w_px + margin, w - self.border_t_px - margin),
+            BarPosition::Right => (self.border_t_px + margin, w - self.bar_w_px - margin),
+            BarPosition::Top | BarPosition::Bottom => (margin, w - margin),
+        };
+        let anchor = match self.bar_pos {
+            // Beside a vertical bar, the nearest corner is as close as it gets.
+            BarPosition::Left => 0.0,
+            BarPosition::Right => w,
+            _ => self.dash_anchor.unwrap_or_else(|| {
+                self.bar_hits.iter()
+                    .find(|hr| matches!(hr.action, BarHitAction::Logo | BarHitAction::Clock))
+                    .map_or(w * 0.5, |hr| self.bar_origin.0 as f32 + hr.center_x())
+            }),
+        };
+        cfg.bar.dashboard_place().start(anchor, size, lo, hi)
+    }
+
+    /// Keeps the strip that opens the dashboard by hovering above where it opens.
+    fn place_top_trigger(&self, dash_x: f32) {
+        if self.bar_pos.is_horizontal() {
+            return;
+        }
+        let mut r = RECT::default();
+        unsafe {
+            if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.top_trigger_hwnd, &mut r).is_err() {
+                return;
+            }
+            let x = self.desc.rect.left + (dash_x + self.dashboard.size().0 * 0.5) as i32 - (r.right - r.left) / 2;
+            if x != r.left {
+                let _ = SetWindowPos(self.top_trigger_hwnd, None, x, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        }
+    }
+
     fn clamped_popout_y(&self, center_y: f32, ph: f32, cfg: &ShellConfig) -> f32 {
         let s = self.desc.scale();
         let h = self.desc.height() as f32;
         if self.bar_borderless {
             let min_y = self.popout_margin(cfg);
             let max_y = (h - ph - min_y).max(min_y);
-            return (center_y - ph * 0.5).clamp(min_y, max_y);
+            return cfg.bar.popup_place().start(center_y, ph, min_y, max_y + ph);
         }
         let inner_r = cfg.appearance.border_rounding_dp * s;
         let fillet_r = cfg.appearance.border_smoothing_dp * s;
         let min_y = self.border_t_px + inner_r + fillet_r + 8.0 * s;
         let max_y = (h - self.border_t_px - inner_r - fillet_r - ph - 8.0 * s).max(min_y);
-        (center_y - ph * 0.5).clamp(min_y, max_y)
+        cfg.bar.popup_place().start(center_y, ph, min_y, max_y + ph)
     }
 
     fn clamped_popout_x(&self, center_x: f32, pw: f32, cfg: &ShellConfig) -> f32 {
         let w = self.desc.width() as f32;
         let min_x = self.popout_margin(cfg);
         let max_x = (w - pw - min_x).max(min_x);
-        (center_x - pw * 0.5).clamp(min_x, max_x)
+        cfg.bar.popup_place().start(center_x, pw, min_x, max_x + pw)
     }
 
     fn popout_final_origin(&self, center_x: f32, center_y: f32, pw: f32, ph: f32, cfg: &ShellConfig) -> (f32, f32) {
@@ -1201,13 +1252,7 @@ impl MonitorHost {
         if dash_t > 0.005 {
             let (dash_w, target_h) = self.dashboard.size();
             let dash_h = target_h * dash_t;
-            let cx = match self.bar_pos {
-                BarPosition::Left => (self.bar_w_px + (w - self.border_t_px)) * 0.5,
-                BarPosition::Right => (self.border_t_px + (w - self.bar_w_px)) * 0.5,
-                BarPosition::Top | BarPosition::Bottom => w * 0.5,
-            };
-            let margin = self.popout_margin(cfg);
-            let dash_x = (cx - dash_w * 0.5).clamp(margin, (w - dash_w - margin).max(margin));
+            let (dash_x, dash_final_x) = (self.dash_x_anim.value, self.dash_target_x(cfg));
             let bar_gap = if connects { 0.0 } else { bar_gap };
             let (dash_y, nd) = match self.bar_pos {
                 BarPosition::Top => (self.bar_w_px + bar_gap, (0.0, -1.0)),
@@ -1217,7 +1262,7 @@ impl MonitorHost {
             top_dash = PanelProtrusion { span_start: dash_x, span_end: dash_x + dash_w, depth: dash_h };
             let full = RectF::new(dash_x, dash_y, dash_w, target_h);
             panel_rect = Some(if borderless { full } else { RectF::new(dash_x, dash_y, dash_w, dash_h) });
-            final_target_rect = Some(full);
+            final_target_rect = Some(RectF { x: dash_final_x, ..full });
             target_size = Some((dash_w, target_h));
             let op = (dash_t * 1.4).clamp(0.0, 1.0);
             (glass_opacity, content_opacity, slide_progress, slot, from_top, nudge_dir) = (op, op, dash_t.clamp(0.0, 1.0), ActivePanelSlot::Dashboard, true, nd);
@@ -3241,6 +3286,8 @@ impl ShellApp {
     }
 
     fn trigger_action(&mut self, action: &str) {
+        // From a shortcut, so no button to open at.
+        if let Some(h) = self.hosts.first_mut() { h.dash_anchor = None; }
         self.trigger_action_on(0, action);
     }
 
@@ -3363,6 +3410,7 @@ impl ShellApp {
         }
         let (mut trigger_popout, mut trigger_dash) = (None, false);
         let mut trigger_task = None;
+        let popups_apart = self.config.bar.popup_place() != PanelPlace::Button;
         let mut over_task = None;
         let close_delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
         if let Some(h) = self.hosts.get_mut(mon_idx) {
@@ -3373,6 +3421,7 @@ impl ShellApp {
                 if !hr.rect.contains(x, y) { continue; }
                 found_idx = Some(i);
                 trigger_dash = horizontal && self.config.interaction.hover_dashboard && matches!(hr.action, BarHitAction::Clock);
+                if trigger_dash { h.dash_anchor = Some(ox + hr.center_x()); }
                 over_task = match &hr.action {
                     BarHitAction::Task(id) => Some(TaskPopout::App(id.clone())),
                     BarHitAction::TaskOverflow(ids) => Some(TaskPopout::Overflow(ids.clone())),
@@ -3402,7 +3451,7 @@ impl ShellApp {
                 } else {
                     let my = oy + y; my >= pr.y - 8.0 && my <= pr.bottom() + 8.0
                 });
-                if !in_span && h.hover_close_at.is_none() { h.hover_close_at = Some(Instant::now() + close_delay); }
+                if !in_span && !popups_apart && h.hover_close_at.is_none() { h.hover_close_at = Some(Instant::now() + close_delay); }
             }
             h.hover_bar(found_idx);
             h.point_dock(over_task.is_some().then_some(if horizontal { x } else { y }));
@@ -3490,6 +3539,11 @@ impl ShellApp {
             return;
         };
         let (ax, ay) = (bar_origin.0 as f32 + hr.center_x(), bar_origin.1 as f32 + hr.center_y);
+        if matches!(hr.action, BarHitAction::Logo | BarHitAction::Clock | BarHitAction::Weather | BarHitAction::Sysmon | BarHitAction::Media)
+            && let Some(h) = self.hosts.get_mut(mon_idx)
+        {
+            h.dash_anchor = Some(ax);
+        }
         match hr.action {
             BarHitAction::Logo if right => self.open_settings_window(mon_idx),
             BarHitAction::Logo if self.config.taskbar.logo_action_kind() == LogoAction::StartMenu => {
@@ -4046,6 +4100,7 @@ impl ShellApp {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() { Some(pt) } else { None }
         });
+        let popups_apart = self.config.bar.popup_place() != PanelPlace::Button;
         for i in 0..self.hosts.len() {
             let mut close_hover = false;
             let mut close_right = false;
@@ -4060,7 +4115,9 @@ impl ShellApp {
                     });
                     let (mon_w, mon_h) = (h.desc.width() as f32, h.desc.height() as f32);
                     let in_edge = h.panel_input_target.is_some_and(|r| point_in_edge_strip(h.bar_pos, r, lx, ly, mon_w, mon_h, pad));
-                    let in_trigger = if h.dash_open {
+                    // A panel away from its button has to survive the way there.
+                    let on_way = h.pointer_in_bar && if h.dash_open { h.bar_pos.is_horizontal() } else { popups_apart };
+                    let in_trigger = on_way || if h.dash_open {
                         h.dash_grace_until.is_some_and(|until| now < until) || in_edge
                             || (matches!(h.bar_pos, BarPosition::Left | BarPosition::Right)
                                 && h.panel_input_target.is_some_and(|r| lx >= r.x - pad && lx <= r.right() + pad && ly >= 0.0 && ly <= r.y + pad))
@@ -4271,6 +4328,18 @@ impl ShellApp {
                 dock_motion |= h.dock_amount.step(dt) || h.dock_moving || !jumps.is_empty();
                 let gap = h.dock_target - h.dock_pos;
                 h.dock_pos += gap * (1.0 - (-dt / 0.045).exp());
+                let dash_x = h.dash_target_x(snap.config);
+                if h.dash_anim.value < 0.01 {
+                    if h.dash_x_anim.value != dash_x {
+                        h.dash_x_anim.snap(dash_x);
+                        h.place_top_trigger(dash_x);
+                    }
+                } else if (h.dash_x_anim.to - dash_x).abs() > 0.5 {
+                    // Opened from another button, or moved in the settings.
+                    h.dash_x_anim.set_target(dash_x, 0.34, AnimCurve::ExpressiveDefaultSpatial);
+                    h.place_top_trigger(dash_x);
+                }
+                h.clip_dirty |= h.dash_x_anim.step(dt);
                 if h.dash_anim.step(dt) {
                     h.clip_dirty = true;
                 }

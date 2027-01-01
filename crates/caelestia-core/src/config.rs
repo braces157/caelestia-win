@@ -153,6 +153,27 @@ str_enum!(TaskIndicator {
     None => "none",
 });
 
+str_enum!(PanelPlace {
+    Button => "button",
+    Left => "left",
+    Center => "center",
+    Right => "right",
+});
+
+impl PanelPlace {
+    /// Start of a panel `size` long between `lo` and `hi`. `anchor` is the
+    /// middle of the button it belongs to.
+    pub fn start(self, anchor: f32, size: f32, lo: f32, hi: f32) -> f32 {
+        let last = (hi - size).max(lo);
+        match self {
+            Self::Button => (anchor - size * 0.5).clamp(lo, last),
+            Self::Left => lo,
+            Self::Center => ((lo + hi - size) * 0.5).clamp(lo, last),
+            Self::Right => last,
+        }
+    }
+}
+
 str_enum!(MiddleClick {
     NewWindow => "new",
     Close => "close",
@@ -220,6 +241,11 @@ pub struct BarConfig {
     pub compact_width_dp: f32,
     /// Popups grow out of bars that touch the screen edge instead of floating beside them.
     pub connected_popups: bool,
+    /// Where the dashboard opens: "button" (at what opened it) | "left" | "center" | "right".
+    pub dashboard_position: String,
+    /// Where the popups of bar buttons open, with the same choices. On vertical
+    /// bars "left" is the top and "right" the bottom.
+    pub popup_position: String,
     /// Slide the bar off screen until the pointer touches its edge. Not for the classic frame.
     pub auto_hide: bool,
     /// How long the bar stays after the pointer leaves it.
@@ -486,6 +512,14 @@ impl BarConfig {
         self.connected_popups && !self.is_classic_frame() && matches!(self.bar_style(), BarStyle::Edge | BarStyle::Frame)
     }
 
+    pub fn dashboard_place(&self) -> PanelPlace {
+        PanelPlace::parse(&self.dashboard_position)
+    }
+
+    pub fn popup_place(&self) -> PanelPlace {
+        PanelPlace::parse(&self.popup_position)
+    }
+
     pub fn auto_hides(&self) -> bool {
         self.auto_hide && !self.is_classic_frame()
     }
@@ -503,6 +537,8 @@ impl Default for BarConfig {
             width_dp: 60.0,
             compact_width_dp: 46.0,
             connected_popups: false,
+            dashboard_position: "center".into(),
+            popup_position: "button".into(),
             auto_hide: false,
             auto_hide_delay_ms: 500,
             pill_gap_dp: 8.0,
@@ -827,6 +863,21 @@ mod tests {
         let jcfg = ShellConfig::parse_str(json).unwrap();
         assert_eq!(jcfg.appearance.blur_sigma_dp, 24.0);
         assert_eq!(jcfg.bar.modules, vec!["workspaces", "clock"]);
+    }
+
+    #[test]
+    fn panels_stay_on_screen_wherever_they_are_placed() {
+        use PanelPlace::*;
+        for (place, anchor, want) in [
+            (Button, 500.0, 400.0), (Button, 5.0, 20.0), (Button, 990.0, 780.0),
+            (Left, 500.0, 20.0), (Center, 5.0, 400.0), (Right, 5.0, 780.0),
+        ] {
+            assert_eq!(place.start(anchor, 200.0, 20.0, 980.0), want, "{place:?} at {anchor}");
+            // A panel wider than the room starts at the near end.
+            assert_eq!(place.start(anchor, 2000.0, 20.0, 980.0), 20.0);
+        }
+        let bar = BarConfig::default();
+        assert_eq!((bar.dashboard_place(), bar.popup_place()), (Center, Button));
     }
 
     #[test]

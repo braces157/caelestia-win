@@ -201,13 +201,15 @@ logo_action = "dashboard"     # dashboard | start_menu
 hide_windows_taskbar = false
 ```
 
-Two settings under `[bar]` apply to every style except the classic left frame:
+These settings are under `[bar]`. `connected_popups` and `auto_hide` do not apply to the classic left frame:
 
 ```toml
 [bar]
 connected_popups = false      # popups grow out of edge and frame bars; the Taskbar preset turns it on
 auto_hide = false             # touch the screen edge to bring the bar back
 auto_hide_delay_ms = 500
+dashboard_position = "center"  # button | left | center | right
+popup_position = "button"      # same choices; top and bottom on vertical bars
 ```
 
 - **Badges** count waiting Windows notifications per app, or the number an app puts in its title, such as `(3) Discord`. Apps that flash their taskbar button hop and bring back a hidden bar.
