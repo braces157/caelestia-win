@@ -3,7 +3,7 @@
 
 use super::{MonitorVisualTree, create_layer};
 use super::GraphicsEngine;
-use crate::render::draw::DockIcon;
+use crate::render::draw::{DockIcon, DockLook};
 use caelestia_core::config::BarPosition;
 use caelestia_core::geometry::RectF;
 use caelestia_core::tasks::dock_scale;
@@ -44,11 +44,12 @@ pub struct DockMotion<'a> {
 pub(super) struct Dock {
     pub root: ContainerVisual,
     sprites: Vec<Sprite>,
+    look: Option<DockLook>,
 }
 
 impl Dock {
     pub fn new(root: ContainerVisual) -> Self {
-        Self { root, sprites: Vec::new() }
+        Self { root, sprites: Vec::new(), look: None }
     }
 }
 
@@ -71,10 +72,12 @@ fn anchor(side: BarPosition, r: RectF) -> (f32, f32) {
 impl MonitorVisualTree {
     /// Replaces the icons, repainting only those that look different.
     pub fn set_dock(
-        &mut self, gfx: &GraphicsEngine, icons: Vec<DockIcon>, zoom: f32, horizontal: bool,
+        &mut self, gfx: &GraphicsEngine, icons: Vec<DockIcon>, look: DockLook, zoom: f32, horizontal: bool,
         mut paint: impl FnMut(&ID2D1DeviceContext, POINT, &DockIcon, RectF) -> Result<()>,
     ) -> Result<()> {
         let children = self.dock.root.Children()?;
+        // A new theme changes pixels although the apps are the same.
+        let same_look = self.dock.look.replace(look) == Some(look);
         let mut old = std::mem::take(&mut self.dock.sprites);
         let mut next = Vec::with_capacity(icons.len());
         for icon in icons {
@@ -83,7 +86,7 @@ impl MonitorVisualTree {
             let target = if horizontal { icon.rect.x } else { icon.rect.y };
             let at = found.as_ref().map_or(target, |s| s.at);
             let kept = found.and_then(|s| {
-                if s.full == full && s.icon.looks_like(&icon) {
+                if same_look && s.full == full && s.icon.looks_like(&icon) {
                     return Some(s);
                 }
                 let _ = children.Remove(&s.visual);

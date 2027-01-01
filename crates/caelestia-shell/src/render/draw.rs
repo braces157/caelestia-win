@@ -993,7 +993,7 @@ pub mod bar_visualizer;
 pub mod settings_hub;
 pub mod launcher;
 mod task_buttons;
-pub use task_buttons::{paint_dock_icon, DockIcon};
+pub use task_buttons::{paint_dock_icon, DockIcon, DockLook};
 mod workspaces;
 use workspaces::WorkspaceInk;
 

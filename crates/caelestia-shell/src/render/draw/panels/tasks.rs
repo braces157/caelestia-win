@@ -33,8 +33,8 @@ pub(super) fn draw(
     ui: &Panel<'_>, cache: &RenderCache, snap: &RenderSnapshot<'_>, hover: Hover, hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
     match &snap.tasks.popout {
-        Some(TaskPopout::App(id)) => match snap.tasks.item(id) {
-            Some(item) => draw_app(ui, cache, snap, item, hover, hits),
+        Some(TaskPopout::App(_)) => match snap.tasks.popout_item() {
+            Some(item) => draw_app(ui, cache, snap, &item, hover, hits),
             None => Ok(()),
         },
         Some(TaskPopout::Overflow(ids)) => draw_overflow(ui, cache, snap, ids, hover, hits),
@@ -56,7 +56,7 @@ fn draw_app(
     ui.sub(r(62., 31., w - 62. - PAD, 17.), &status)?;
 
     let mut y = HEADER;
-    for window in item.windows.iter().take(POPOUT_ROWS) {
+    for window in item.windows.iter().skip(snap.tasks.popout_first).take(POPOUT_ROWS) {
         let row = r(PAD, y, w - PAD * 2., ROW - 3.);
         ui.row_bg(row, window.focused, hover.at(hits.len()))?;
         let color = if window.minimized { p.on_surface_variant } else { p.on_surface };
@@ -107,12 +107,12 @@ fn draw_overflow(
     ui: &Panel<'_>, cache: &RenderCache, snap: &RenderSnapshot<'_>, ids: &[String], hover: Hover, hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
     let (p, w) = (ui.p, ui.width());
-    let items: Vec<_> = ids.iter().filter_map(|id| snap.tasks.item(id)).collect();
+    let items: Vec<_> = ids.iter().filter_map(|id| snap.tasks.item_on(id, snap.tasks.popout_device.as_deref())).collect();
     ui.title(r(PAD + 6., 11., w - 40., 21.), "More apps")?;
-    let hidden = items.len().saturating_sub(POPOUT_ROWS);
-    let status = if hidden > 0 { format!("{} apps, {hidden} not listed", items.len()) } else { format!("{} apps", items.len()) };
+    let more = if items.len() > POPOUT_ROWS { ", scroll for the rest" } else { "" };
+    let status = format!("{} apps{more}", items.len());
     ui.sub(r(PAD + 6., 31., w - 40., 17.), &status)?;
-    for (i, item) in items.into_iter().take(POPOUT_ROWS).enumerate() {
+    for (i, item) in items.iter().skip(snap.tasks.popout_first).take(POPOUT_ROWS).enumerate() {
         let row = r(PAD, HEADER + i as f32 * ROW, w - PAD * 2., ROW - 3.);
         ui.row_bg(row, item.focused(), hover.at(hits.len()))?;
         task_buttons::draw_task_icon(ui.dc, ui.fonts, cache, item, ui.px(r(row.x + 10., row.y + 6., 21., 21.)), p)?;

@@ -5,7 +5,8 @@
 //! changes, and a small guard process puts the taskbar back if the shell dies.
 
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::w;
@@ -38,6 +39,19 @@ fn parse_marker(text: &str) -> Option<(u32, u32)> {
 
 fn read_marker() -> Option<(u32, u32)> {
     parse_marker(&std::fs::read_to_string(marker_path()).ok()?)
+}
+
+/// Replaces the record in one step, so there is a whole one at any moment.
+fn write_marker(path: &Path, (owner, state): (u32, u32)) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let staging = path.with_extension("state.new");
+    let mut file = std::fs::File::create(&staging)?;
+    write!(file, "{owner} {state}")?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&staging, path)
 }
 
 fn taskbars() -> Vec<HWND> {
@@ -77,9 +91,10 @@ pub fn hide() {
         return; // Explorer is still starting; registering the AppBars tries again.
     }
     // A marker left by a crash holds the real original state; keep it.
-    let original = read_marker().map_or_else(|| appbar_state(None), |(_, state)| state);
-    let _ = std::fs::create_dir_all(config_dir());
-    if std::fs::write(marker_path(), format!("{} {original}", std::process::id())).is_err() {
+    let marker = read_marker();
+    let original = marker.map_or_else(|| appbar_state(None), |(_, state)| state);
+    let record = (std::process::id(), original);
+    if marker != Some(record) && write_marker(&marker_path(), record).is_err() {
         return; // Without a record there would be no safe way back.
     }
     if !GUARDED.load(Ordering::Acquire) {
@@ -148,7 +163,19 @@ pub fn run_guard(pid: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_marker;
+    use super::{parse_marker, write_marker};
+
+    #[test]
+    fn a_new_record_replaces_the_old_one_whole() {
+        let dir = std::env::temp_dir().join(format!("caelestia-marker-{}", std::process::id()));
+        let path = dir.join("windows-taskbar.state");
+        for record in [(12, 2), (345678, 3)] {
+            write_marker(&path, record).unwrap();
+            assert_eq!(parse_marker(&std::fs::read_to_string(&path).unwrap()), Some(record));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn marker_needs_both_the_owner_and_the_state() {

@@ -27,6 +27,20 @@ impl DockIcon {
     }
 }
 
+/// Everything besides the app that decides how `paint_dock_icon` looks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockLook {
+    badges: bool,
+    colors: [Rgba; 3],
+}
+
+impl DockLook {
+    pub fn of(snap: &RenderSnapshot<'_>) -> Self {
+        let p = snap.palette;
+        Self { badges: snap.config.taskbar.show_badges, colors: [p.surface, p.error, p.on_surface_variant] }
+    }
+}
+
 /// Paints an icon and its badge on a surface of its own.
 pub fn paint_dock_icon(
     dc: &ID2D1DeviceContext, offset: POINT, fonts: &FontEngine, cache: &RenderCache, snap: &RenderSnapshot<'_>, icon: &DockIcon, dst: RectF,
@@ -67,7 +81,7 @@ fn draw_badge(dc: &ID2D1DeviceContext, fonts: &FontEngine, snap: &RenderSnapshot
 
 /// Measured buttons along the bar's long side.
 pub(super) struct TaskStrip<'a> {
-    items: Vec<(&'a TaskItem, f32)>,
+    items: Vec<(std::borrow::Cow<'a, TaskItem>, f32)>,
     shown: usize,
     gap: f32,
     icon: f32,
@@ -85,7 +99,10 @@ impl<'a> TaskStrip<'a> {
         let items: Vec<_> = snap
             .tasks
             .on_monitor(device, cfg)
-            .map(|item| (item, if horizontal && cfg.show_labels && !item.windows.is_empty() { tile + label_w } else { tile }))
+            .map(|item| {
+                let labelled = horizontal && cfg.show_labels && !item.windows.is_empty();
+                (item, if labelled { tile + label_w } else { tile })
+            })
             .collect();
         if items.is_empty() {
             return None;
@@ -141,7 +158,7 @@ impl<'a> TaskStrip<'a> {
         let mut lifted = None;
         for (item, len) in &self.items[..self.shown] {
             match snap.tasks.drag.as_ref().filter(|drag| drag.id == item.id && drag.device == self.device) {
-                Some(drag) => lifted = Some((*item, place(drag.start.min(end - len).max(first), *len))),
+                Some(drag) => lifted = Some((item, place(drag.start.min(end - len).max(first), *len))),
                 None => self.draw_button(dc, fonts, cache, snap, item, place(at, *len), scale, horizontal)?,
             }
             hit(at, *len, BarHitAction::Task(item.id.clone()));

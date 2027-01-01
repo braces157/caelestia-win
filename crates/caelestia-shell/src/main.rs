@@ -40,7 +40,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, IsWindowEnabled, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindow, GW_HWNDPREV,
     GetWindowLongPtrW, GetWindowLongW, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW,
     SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
@@ -91,7 +91,7 @@ use crate::render::compositor::{is_device_lost_err, AttachedPanel, DockMotion, G
 use crate::render::dashboard::{Dashboard, SETTINGS_TAB};
 use crate::render::draw::{
     bar_visualizer::{self, VizAnimState},
-    bluetooth_rows, notification_max_scroll, notification_panel_height, audio_app_rows, paint_dock_icon, wifi_rows, SPECTRUM_BANDS,
+    bluetooth_rows, notification_max_scroll, notification_panel_height, audio_app_rows, paint_dock_icon, DockLook, wifi_rows, SPECTRUM_BANDS,
     RenderCache, PlaybackMotion, audio_bar_key, draw_bar_for_position, draw_dashboard_panel,
     draw_calendar_panel, draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel,
     settings_hub::{draw_settings_hub, SettingsHubState},
@@ -261,6 +261,24 @@ fn hide_input_hwnd(hwnd: HWND) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_FRAMECHANGED,
         );
     }
+}
+
+/// Whether an ordinary window covers one that should stay above all of them.
+/// Windows can move topmost windows down and leave their topmost flag set.
+fn has_sunk(hwnd: HWND) -> bool {
+    let mut above = hwnd;
+    // Above it belong only other topmost windows, of which there are never many.
+    for _ in 0..256 {
+        match unsafe { GetWindow(above, GW_HWNDPREV) } {
+            Ok(next) if !next.is_invalid() => above = next,
+            _ => return false,
+        }
+        let topmost = unsafe { GetWindowLongW(above, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        if !topmost && unsafe { IsWindowVisible(above) }.as_bool() {
+            return true;
+        }
+    }
+    false
 }
 
 fn revealed_input_ex_style(ex: u32, keep_click_through: bool) -> u32 {
@@ -1489,6 +1507,20 @@ impl MonitorHost {
             return;
         }
         hide_input_hwnd(self.panel_input_hwnd);
+    }
+
+    /// Puts the bar and its panels back above the apps if they ended up below.
+    fn stay_on_top(&self) {
+        if self.is_fullscreen || !has_sunk(self.visual_hwnd) {
+            return;
+        }
+        for hwnd in [self.visual_hwnd, self.bar_input_hwnd, self.top_trigger_hwnd, self.panel_input_hwnd] {
+            unsafe {
+                if IsWindowVisible(hwnd).as_bool() {
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
     }
 
     fn apply_fullscreen(&mut self, hide_on_fullscreen: bool) -> bool {
@@ -3605,6 +3637,7 @@ impl ShellApp {
                 self.keyboard_ctl.notify_foreground_changed();
                 // Explorer does not always say so when it brings its taskbar back.
                 win_taskbar::reassert();
+                self.hosts.iter().for_each(MonitorHost::stay_on_top);
             }
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
             UiMsg::LauncherWake => self.handle_launcher_input(),
@@ -3859,7 +3892,7 @@ impl ShellApp {
             BarHitAction::Task(_) if double_click => {}
             BarHitAction::Task(id) => {
                 self.close_all_panels(mon_idx);
-                self.click_task(&id);
+                self.click_task(mon_idx, &id);
                 self.task_hover_muted = Some(id);
             }
             BarHitAction::TaskOverflow(ids) => self.toggle_task_popout(mon_idx, TaskPopout::Overflow(ids), ax, ay),
@@ -4013,6 +4046,7 @@ impl ShellApp {
         let was = (self.taskbar.popout_rows(), self.taskbar.popout_preview());
         let redraw = bar_changed(&self.taskbar.items, &items, self.config.taskbar.show_labels);
         self.taskbar.items = items;
+        self.taskbar.scroll_popout(0);
         if self.any_mod_flags.has_tasks() {
             self.mark_bars_dirty(redraw);
         }
@@ -4034,9 +4068,15 @@ impl ShellApp {
         }
     }
 
+    /// The monitor to limit app buttons to, when each bar lists only its own windows.
+    fn task_device(&self, mon_idx: usize) -> Option<String> {
+        self.hosts.get(mon_idx).filter(|_| self.config.taskbar.this_monitor_only).map(|h| h.desc.device_name.clone())
+    }
+
     /// Activates, minimizes, cycles or starts the app behind a button.
-    fn click_task(&mut self, id: &str) {
-        let Some(item) = self.taskbar.item(id) else { return };
+    fn click_task(&mut self, mon_idx: usize, id: &str) {
+        let device = self.task_device(mon_idx);
+        let Some(item) = self.taskbar.item_on(id, device.as_deref()) else { return };
         match item.windows.as_slice() {
             [] => {
                 services::tasks::launch(&item.target);
@@ -4079,13 +4119,15 @@ impl ShellApp {
     }
 
     fn open_task_popout(&mut self, mon_idx: usize, popout: TaskPopout, center_x: f32, center_y: f32) {
-        let same = self.taskbar.popout.as_ref() == Some(&popout);
+        let device = self.task_device(mon_idx);
+        let same = self.taskbar.popout.as_ref() == Some(&popout) && self.taskbar.popout_device == device;
         let open = self.hosts.get(mon_idx).is_some_and(|h| h.popout_kind == PopoutKind::Tasks && h.popout_anim.to > 0.5);
         if open && same {
             if let Some(h) = self.hosts.get_mut(mon_idx) { h.hover_close_at = None; }
             return;
         }
         self.taskbar.popout = Some(popout);
+        (self.taskbar.popout_device, self.taskbar.popout_first) = (device, 0);
         if open {
             // Slide the open popup over to the next button.
             if let Some(h) = self.hosts.get_mut(mon_idx) {
@@ -4152,6 +4194,11 @@ impl ShellApp {
             h.first_notification = h.first_notification.saturating_add_signed(step).min(last);
             h.hovered_panel_idx = None;
             h.panel_dirty = true;
+        } else if h.popout_kind == PopoutKind::Tasks {
+            if self.taskbar.scroll_popout(step) {
+                h.hovered_panel_idx = None;
+                h.panel_dirty = true;
+            }
         } else if h.popout_kind == PopoutKind::Calendar {
             h.cal_month_offset += step as i32;
             h.hovered_panel_idx = None;
@@ -4335,11 +4382,12 @@ impl ShellApp {
             PanelClickAction::TaskClose(hwnd) => services::tasks::close(hwnd),
             PanelClickAction::TaskCloseAll(id) => {
                 self.close_all_panels(mon_idx);
-                if let Some(item) = self.taskbar.item(&id) {
+                let device = self.taskbar.popout_device.as_deref();
+                if let Some(item) = self.taskbar.item_on(&id, device) {
                     for window in &item.windows { services::tasks::close(window.hwnd); }
                 }
             }
-            PanelClickAction::TaskActivate(id) => { self.close_all_panels(mon_idx); self.click_task(&id); }
+            PanelClickAction::TaskActivate(id) => { self.close_all_panels(mon_idx); self.click_task(mon_idx, &id); }
             PanelClickAction::TaskLaunch(target) => { self.close_all_panels(mon_idx); services::tasks::launch(&target); }
             PanelClickAction::TaskPin(target) => {
                 // Pinning must not move the button out from under the pointer.
@@ -4358,6 +4406,8 @@ impl ShellApp {
         if self.launcher.as_ref().is_some_and(LauncherWindow::is_waiting) && !self.hosts.iter().any(|h| h.dash_open) {
             self.close_launcher(true);
         }
+        // An open panel reaches over the apps, so it is the one that could vanish behind them.
+        self.hosts.iter().filter(|h| !h.panels_closed()).for_each(MonitorHost::stay_on_top);
         win_key::set_usable(self.bar_enabled && self.hosts.iter().any(|h| !h.is_fullscreen));
         if self.launcher_leaving.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.launcher_leaving = None;
@@ -4802,7 +4852,7 @@ impl ShellApp {
                     )
                 })?;
                 let zoom = snap.config.taskbar.hover_zoom;
-                h.tree.set_dock(gfx, cache.take_dock(), zoom, h.bar_pos.is_horizontal(), |dc, off, icon, dst| {
+                h.tree.set_dock(gfx, cache.take_dock(), DockLook::of(snap), zoom, h.bar_pos.is_horizontal(), |dc, off, icon, dst| {
                     paint_dock_icon(dc, off, fonts, cache, snap, icon, dst)
                 })?;
                 if h.bar_hits.len() != prev_hits {

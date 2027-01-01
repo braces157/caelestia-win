@@ -1,6 +1,7 @@
 //! Taskbar model: which app buttons exist, in what order, and what they hold.
 //! Pure data, so grouping, pinning and overflow can be tested without a desktop.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::config::TaskbarConfig;
@@ -44,6 +45,12 @@ pub struct TaskItem {
 }
 
 impl TaskItem {
+    /// The button as a bar that lists only the windows on `device` shows it.
+    pub fn on(&self, device: &str) -> Self {
+        let windows = self.windows.iter().filter(|w| w.monitor == device).cloned().collect();
+        Self { windows, ..self.clone() }
+    }
+
     pub fn wants_attention(&self) -> bool {
         self.windows.iter().any(|w| w.attention)
     }
@@ -99,6 +106,10 @@ pub struct TaskDrag {
 pub struct TaskbarState {
     pub items: Vec<TaskItem>,
     pub popout: Option<TaskPopout>,
+    /// The monitor whose windows the popup lists, or `None` for all of them.
+    pub popout_device: Option<String>,
+    /// First row the popup shows.
+    pub popout_first: usize,
     pub drag: Option<TaskDrag>,
 }
 
@@ -107,20 +118,39 @@ impl TaskbarState {
         self.items.iter().find(|item| item.id == id)
     }
 
-    pub fn popout_item(&self) -> Option<&TaskItem> {
+    /// A button with only its windows on `device`, or all of them for `None`.
+    pub fn item_on(&self, id: &str, device: Option<&str>) -> Option<Cow<'_, TaskItem>> {
+        self.item(id).map(|item| match device {
+            Some(device) => Cow::Owned(item.on(device)),
+            None => Cow::Borrowed(item),
+        })
+    }
+
+    pub fn popout_item(&self) -> Option<Cow<'_, TaskItem>> {
         match self.popout.as_ref()? {
-            TaskPopout::App(id) => self.item(id),
+            TaskPopout::App(id) => self.item_on(id, self.popout_device.as_deref()),
             TaskPopout::Overflow(_) => None,
         }
     }
 
-    pub fn popout_rows(&self) -> usize {
+    fn popout_total(&self) -> usize {
         match &self.popout {
             Some(TaskPopout::App(_)) => self.popout_item().map_or(0, |item| item.windows.len()),
             Some(TaskPopout::Overflow(ids)) => ids.iter().filter(|id| self.item(id).is_some()).count(),
             None => 0,
         }
-        .min(POPOUT_ROWS)
+    }
+
+    /// Rows on screen. The rest is reached by scrolling.
+    pub fn popout_rows(&self) -> usize {
+        self.popout_total().min(POPOUT_ROWS)
+    }
+
+    /// Scrolls the popup, or with 0 keeps it in range. Returns whether it moved.
+    pub fn scroll_popout(&mut self, by: isize) -> bool {
+        let last = self.popout_total().saturating_sub(POPOUT_ROWS);
+        let first = self.popout_first.saturating_add_signed(by).min(last);
+        std::mem::replace(&mut self.popout_first, first) != first
     }
 
     /// The window to show a live thumbnail of: only when there is exactly one.
@@ -131,12 +161,13 @@ impl TaskbarState {
         }
     }
 
-    /// Buttons for the bar on `device`.
-    pub fn on_monitor<'a>(&'a self, device: &'a str, cfg: &TaskbarConfig) -> impl Iterator<Item = &'a TaskItem> + 'a {
+    /// Buttons for the bar on `device`, with the windows they stand for there.
+    pub fn on_monitor<'a>(&'a self, device: &'a str, cfg: &TaskbarConfig) -> impl Iterator<Item = Cow<'a, TaskItem>> + 'a {
         let all = !cfg.this_monitor_only;
         self.items
             .iter()
-            .filter(move |item| all || item.pinned || item.windows.iter().any(|w| w.monitor == device))
+            .map(move |item| if all { Cow::Borrowed(item) } else { Cow::Owned(item.on(device)) })
+            .filter(move |item| all || item.pinned || !item.windows.is_empty())
     }
 }
 
@@ -426,7 +457,36 @@ mod tests {
         let state = TaskbarState { items: build_items(&[win(1, CODE), other], &c, &HashMap::new()), ..Default::default() };
         assert_eq!(state.on_monitor("D1", &c).count(), 3);
         c.this_monitor_only = true;
-        assert_eq!(state.on_monitor("D1", &c).map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Pin", "Code"]);
+        assert_eq!(state.on_monitor("D1", &c).map(|i| i.name.clone()).collect::<Vec<_>>(), ["Pin", "Code"]);
+    }
+
+    #[test]
+    fn a_bar_for_one_monitor_leaves_the_windows_of_others_alone() {
+        let on = |hwnd, monitor: &str| TaskWindow { monitor: monitor.into(), last_focus: hwnd, ..win(hwnd, CODE) };
+        let mut c = cfg(&[], true);
+        c.this_monitor_only = true;
+        let mut state = TaskbarState { items: build_items(&[on(1, "D1"), on(2, "D2"), on(3, "D2")], &c, &HashMap::new()), ..Default::default() };
+        let id = state.items[0].id.clone();
+        let hwnds = |item: &TaskItem| item.windows.iter().map(|w| w.hwnd).collect::<Vec<_>>();
+        assert_eq!(hwnds(&state.on_monitor("D2", &c).next().unwrap()), [2, 3]);
+        assert_eq!(state.item_on(&id, Some("D1")).unwrap().next_window().unwrap().hwnd, 1, "not the one used last, on the other screen");
+        state.popout = Some(TaskPopout::App(id));
+        assert_eq!((state.popout_rows(), state.popout_preview()), (3, None));
+        state.popout_device = Some("D1".into());
+        assert_eq!((state.popout_rows(), state.popout_preview()), (1, Some(1)));
+    }
+
+    #[test]
+    fn a_long_popup_scrolls_to_its_last_row() {
+        let windows: Vec<_> = (1..=30).map(|i| win(i, CODE)).collect();
+        let mut state = TaskbarState { items: build_items(&windows, &cfg(&[], false), &HashMap::new()), ..Default::default() };
+        state.popout = Some(TaskPopout::Overflow(state.items.iter().map(|i| i.id.clone()).collect()));
+        assert_eq!(state.popout_rows(), POPOUT_ROWS);
+        assert!(!state.scroll_popout(-1));
+        for _ in 0..50 { state.scroll_popout(1); }
+        assert_eq!(state.popout_first + state.popout_rows(), 30);
+        state.items.truncate(5);
+        assert!(state.scroll_popout(0) && state.popout_first == 0, "fewer rows pull the list back");
     }
 
     #[test]

@@ -295,11 +295,26 @@ fn hidden_compositor_dock_popup_and_auto_hide() -> Result<()> {
                 let icons = cache.take_dock();
                 assert_eq!(icons.len(), tasks.items.len(), "{side:?}");
                 let mut painted = 0;
-                tree.set_dock(&gfx, icons, config.taskbar.hover_zoom, horizontal, |dc, off, icon, dst| {
+                tree.set_dock(&gfx, icons.clone(), DockLook::of(&snap), config.taskbar.hover_zoom, horizontal, |dc, off, icon, dst| {
                     painted += 1;
                     paint_dock_icon(dc, off, &fonts, &cache, &snap, icon, dst)
                 })?;
                 assert_eq!(painted, if round == 0 { 6 } else { 0 }, "{side:?}: icons repaint only when they change");
+                if round == 2 {
+                    // Another theme, or badges turned off, is a change as well.
+                    let light = M3DarkPalette::light();
+                    let mut plain = config.clone();
+                    plain.taskbar.show_badges = false;
+                    for (config, palette) in [(&config, &light), (&plain, &light), (&config, &palette)] {
+                        let snap = snapshot(config, palette, &tasks, &base);
+                        painted = 0;
+                        tree.set_dock(&gfx, icons.clone(), DockLook::of(&snap), config.taskbar.hover_zoom, horizontal, |dc, off, icon, dst| {
+                            painted += 1;
+                            paint_dock_icon(dc, off, &fonts, &cache, &snap, icon, dst)
+                        })?;
+                        assert_eq!(painted, tasks.items.len(), "{side:?}: a new look repaints every icon");
+                    }
+                }
                 let mut frames = 0;
                 while tree.move_dock(side, &DockMotion { pointer: 600., amount: 1., zoom: 1.35, dt: 1. / 60., jumps: &[("app0".into(), 9.)] })? {
                     gfx.commit()?;
@@ -486,10 +501,12 @@ fn the_popup_has_a_target_for_every_window_and_action() -> Result<()> {
         ("two_windows", TaskPopout::App("app1".into()), 4 + 3),
         ("closed", TaskPopout::App("app3".into()), 2),
         ("overflow", overflow, 12),
+        ("long_overflow", TaskPopout::Overflow((0..30).map(|i| format!("app{i}")).collect()), POPOUT_ROWS),
     ];
     for (name, popout, expected) in cases {
-        let mut tasks = state(12);
+        let mut tasks = state(30);
         tasks.popout = Some(popout);
+        tasks.scroll_popout(99);
         let content = PopoutContent {
             task_rows: tasks.popout_rows(),
             task_preview: tasks.popout_preview().is_some(),
@@ -505,6 +522,9 @@ fn the_popup_has_a_target_for_every_window_and_action() -> Result<()> {
             )
         })?;
         assert_eq!(hits.len(), expected, "{name}");
+        if name == "long_overflow" {
+            assert!(matches!(&hits.last().unwrap().action, PanelClickAction::TaskActivate(id) if id == "app29"), "the last app can be reached");
+        }
         for (i, hit) in hits.iter().enumerate() {
             assert!(hit.rect.x >= 0. && hit.rect.right() <= w && hit.rect.bottom() <= h, "{name}: hit {i} outside");
             for other in &hits[i + 1..] {
