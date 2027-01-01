@@ -926,7 +926,18 @@ pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<W
         }
         let mut wr = RECT::default();
         GetWindowRect(hwnd, &mut wr).ok()?;
-        let (sw, sh) = ((wr.right - wr.left).max(0) as u32, (wr.bottom - wr.top).max(0) as u32);
+        // Windows stretches apps that are not DPI-aware. They draw at their own, smaller
+        // size, and capturing the stretched size would leave black bars.
+        let own_dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+        let monitor = windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
+        let (mut dpi_x, mut dpi_y) = (0, 0);
+        let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(monitor, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let drawn = |px: i32| if own_dpi > 0 && dpi_x > own_dpi {
+            (px as f32 * own_dpi as f32 / dpi_x as f32).round() as u32
+        } else {
+            px.max(0) as u32
+        };
+        let (sw, sh) = (drawn(wr.right - wr.left), drawn(wr.bottom - wr.top));
         if sw < 32 || sh < 32 {
             return None;
         }
