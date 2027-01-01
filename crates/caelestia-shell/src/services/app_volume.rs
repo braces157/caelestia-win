@@ -173,11 +173,15 @@ mod tests {
         let apps = volumes.list(&enumerator);
         println!("{} apps, {} with icons, in {:?}", apps.len(), apps.iter().filter(|a| a.icon.is_some()).count(), started.elapsed());
         assert!(!apps.is_empty());
-        // Setting a row sets all its streams, so take one where that changes nothing.
-        let even = apps.iter().find(|a| volumes.sessions.iter().filter(|s| s.key == a.key).all(|s| (s.level - a.volume).abs() < 1e-3));
-        let Some(app) = even.cloned() else { return };
+        // Setting a row sets all its streams, so put each one back before checking.
+        let app = apps[0].clone();
+        let before: Vec<_> = volumes.sessions.iter().filter(|s| s.key == app.key).map(|s| (s.volume.clone(), s.level)).collect();
         volumes.set_volume(&app.key, app.volume);
-        let again = volumes.list(&enumerator);
-        assert!(again.iter().any(|a| a.key == app.key && (a.volume - app.volume).abs() < 1e-3));
+        let levels: Vec<_> = before.iter().map(|(stream, _)| unsafe { stream.GetMasterVolume() }).collect();
+        for (stream, level) in &before {
+            unsafe { let _ = stream.SetMasterVolume(*level, std::ptr::null()); }
+        }
+        assert!(!levels.is_empty());
+        assert!(levels.iter().all(|level| level.as_ref().is_ok_and(|level| (level - app.volume).abs() < 1e-3)), "{levels:?}");
     }
 }

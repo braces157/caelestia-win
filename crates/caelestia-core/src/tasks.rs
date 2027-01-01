@@ -118,12 +118,13 @@ impl TaskbarState {
         self.items.iter().find(|item| item.id == id)
     }
 
-    /// A button with only its windows on `device`, or all of them for `None`.
+    /// The button the bar on `device` has, with only its windows there, or the
+    /// whole one for `None`.
     pub fn item_on(&self, id: &str, device: Option<&str>) -> Option<Cow<'_, TaskItem>> {
-        self.item(id).map(|item| match device {
-            Some(device) => Cow::Owned(item.on(device)),
-            None => Cow::Borrowed(item),
-        })
+        let item = self.item(id)?;
+        let Some(device) = device else { return Some(Cow::Borrowed(item)) };
+        let item = item.on(device);
+        (item.pinned || !item.windows.is_empty()).then_some(Cow::Owned(item))
     }
 
     pub fn popout_item(&self) -> Option<Cow<'_, TaskItem>> {
@@ -136,7 +137,7 @@ impl TaskbarState {
     fn popout_total(&self) -> usize {
         match &self.popout {
             Some(TaskPopout::App(_)) => self.popout_item().map_or(0, |item| item.windows.len()),
-            Some(TaskPopout::Overflow(ids)) => ids.iter().filter(|id| self.item(id).is_some()).count(),
+            Some(TaskPopout::Overflow(ids)) => ids.iter().filter(|id| self.item_on(id, self.popout_device.as_deref()).is_some()).count(),
             None => 0,
         }
     }
@@ -358,6 +359,9 @@ pub fn drag_destination(middles: &[f32], from: usize, pointer: f32) -> usize {
 /// some apps and only matter when they are shown.
 pub fn bar_changed(old: &[TaskItem], new: &[TaskItem], titles: bool) -> bool {
     let icon = |item: &TaskItem| item.icon.as_ref().map(|i| std::sync::Arc::as_ptr(i) as usize);
+    // A bar that lists only its own windows shows the title of one that is alone there.
+    let alone = |item: &TaskItem, w: &TaskWindow| item.windows.iter().filter(|o| o.monitor == w.monitor).count() == 1;
+    let retitled = |a: &TaskItem, b: &TaskItem| a.windows.iter().zip(&b.windows).any(|(x, y)| x.title != y.title && alone(b, y));
     old.len() != new.len()
         || old.iter().zip(new).any(|(a, b)| {
             a.id != b.id
@@ -366,7 +370,7 @@ pub fn bar_changed(old: &[TaskItem], new: &[TaskItem], titles: bool) -> bool {
                 || icon(a) != icon(b)
                 || a.badge != b.badge
                 || a.wants_attention() != b.wants_attention()
-                || (titles && a.label() != b.label())
+                || (titles && (a.label() != b.label() || retitled(a, b)))
                 || a.windows.iter().zip(&b.windows).any(|(x, y)| x.monitor != y.monitor)
         })
 }
@@ -477,6 +481,14 @@ mod tests {
         assert_eq!((state.popout_rows(), state.popout_preview()), (3, None));
         state.popout_device = Some("D1".into());
         assert_eq!((state.popout_rows(), state.popout_preview()), (1, Some(1)));
+        // Its last window here went to the other screen, and with it the button.
+        let id = state.items[0].id.clone();
+        state.items[0].windows[0].monitor = "D2".into();
+        assert!(state.popout_item().is_none());
+        state.popout = Some(TaskPopout::Overflow(vec![id]));
+        assert_eq!(state.popout_rows(), 0);
+        state.items[0].pinned = true;
+        assert_eq!(state.popout_rows(), 1, "a pinned app can still be started here");
     }
 
     #[test]
@@ -511,6 +523,14 @@ mod tests {
         assert!(!bar_changed(&old, &renamed, false));
         assert!(bar_changed(&old, &renamed, true));
         assert!(bar_changed(&old, &build(TaskWindow { focused: true, ..win(1, CODE) }), false));
+        // Grouped, but each of two monitors can show the title of its own window.
+        let pair = |title: &str, monitor: &str| {
+            let other = TaskWindow { title: title.into(), monitor: monitor.into(), ..win(2, CODE) };
+            build_items(&[win(1, CODE), other], &cfg(&[], true), &HashMap::new())
+        };
+        assert!(bar_changed(&pair("a", "D2"), &pair("b", "D2"), true));
+        let here = win(1, CODE).monitor;
+        assert!(!bar_changed(&pair("a", &here), &pair("b", &here), true), "the group shows its name");
     }
 
     #[test]

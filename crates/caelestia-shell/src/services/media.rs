@@ -715,6 +715,8 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
         if (st.refresh || look_again) && let Some(epoch) = st.init_epoch {
             // Looking for a late cover is no news by itself.
             let mut news = st.refresh || st.timeline;
+            // Whether the title is known, which a saved choice of player includes.
+            let mut read = st.refresh;
             let state = if let Some(idx) = selected_idx {
                 let t = &st.tracked[idx];
                 let s = &t.session;
@@ -747,6 +749,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                     let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
                     let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
                     let key = format!("{app_id}#{occurrence}|{title}|{artist}|{album}");
+                    read = true;
                     let changed = cover.set_track(&key, std::time::Instant::now());
                     let mut state = MediaState {
                         active: !title.is_empty() || !artist.is_empty(),
@@ -784,7 +787,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                 }
             } else {
                 cover.clear();
-                news = true;
+                (news, read) = (true, true);
                 MediaState::default()
             };
             let effective_pin = st.selector.pinned_key().map(|k| PersistedPin {
@@ -792,7 +795,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                 title: state.title.clone(),
             });
             let tagged_pin = (epoch, effective_pin.clone());
-            if news && last_published_pin.as_ref() != Some(&tagged_pin) {
+            if read && last_published_pin.as_ref() != Some(&tagged_pin) {
                 last_published_pin = Some(tagged_pin);
                 worker::publish(Update::Pin { epoch, pin: effective_pin }, &mut sent_art, &mut write_buf);
             }

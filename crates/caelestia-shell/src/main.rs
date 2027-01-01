@@ -3939,7 +3939,8 @@ impl ShellApp {
     fn handle_bar_middle_click(&mut self, mon_idx: usize, x: f32, y: f32) {
         let Some(h) = self.hosts.get(mon_idx) else { return };
         let Some(BarHitAction::Task(id)) = h.bar_hits.iter().find(|hr| hr.rect.contains(x, y)).map(|hr| hr.action.clone()) else { return };
-        let Some(item) = self.taskbar.item(&id) else { return };
+        let device = self.task_device(mon_idx);
+        let Some(item) = self.taskbar.item_on(&id, device.as_deref()) else { return };
         match self.config.taskbar.middle_click_kind() {
             MiddleClick::NewWindow => services::tasks::launch(&item.target),
             MiddleClick::Close => if let Some(w) = item.windows.iter().max_by_key(|w| w.last_focus) { services::tasks::close(w.hwnd) },
@@ -4068,7 +4069,12 @@ impl ShellApp {
             return;
         }
         // The app closed and is not pinned, so its button is gone.
-        if matches!(self.taskbar.popout, Some(TaskPopout::App(_))) && self.taskbar.popout_item().is_none() {
+        let empty = match &self.taskbar.popout {
+            Some(TaskPopout::App(_)) => self.taskbar.popout_item().is_none(),
+            Some(TaskPopout::Overflow(_)) => self.taskbar.popout_rows() == 0,
+            None => false,
+        };
+        if empty {
             for i in 0..self.hosts.len() {
                 if self.hosts[i].popout_kind == PopoutKind::Tasks { self.close_all_panels(i); }
             }
