@@ -72,7 +72,7 @@ use caelestia_core::tasks::{
 };
 
 use crate::event_bus::{EventBus, EventSender};
-use crate::platform::win_taskbar;
+use crate::platform::{file_drop, win_taskbar};
 use crate::platform::appbar::{init_appbar_class, FrameAppBars};
 use crate::platform::control::{
     handle_cli_control, notify_running_instance_wake, ControlHost,
@@ -132,6 +132,10 @@ use crate::services::wallpaper::resolve_palette;
 enum UiMsg {
     BarMouseMove { mon_idx: usize, x: f32, y: f32, left_down: bool },
     BarPress { mon_idx: usize, x: f32, y: f32 },
+    /// Files from another program are over the bar.
+    FileDrag { mon_idx: usize, x: f32, y: f32 },
+    FileDragEnd { mon_idx: usize },
+    FileDrop { mon_idx: usize, x: f32, y: f32, files: Vec<String> },
     /// The bar lost the mouse, so a drag is over.
     BarDragEnd,
     BarMouseLeave { mon_idx: usize },
@@ -162,6 +166,9 @@ impl UiMsg {
             self,
             Self::BarMouseMove { .. }
                 | Self::BarPress { .. }
+                | Self::FileDrag { .. }
+                | Self::FileDragEnd { .. }
+                | Self::FileDrop { .. }
                 | Self::BarMouseLeave { .. }
                 | Self::BarClick { .. }
                 | Self::BarMiddleClick { .. }
@@ -835,6 +842,7 @@ impl MonitorHost {
             tree.set_visible(false)?;
         }
         pending.0.clear();
+        file_drop::register(bar_input_hwnd, mon_idx);
 
         let dash_avail_w = if horizontal {
             (w as f32 - 48. * s).max(200. * s)
@@ -1046,6 +1054,14 @@ impl MonitorHost {
         } else {
             show_input_hwnd(self.bar_input_hwnd, Some(rect));
         }
+    }
+
+    /// The app button at a point of the bar that can open files: `(hit index, id)`.
+    fn task_at(&self, x: f32, y: f32) -> Option<(usize, String)> {
+        self.bar_hits.iter().enumerate().find_map(|(i, hr)| match &hr.action {
+            BarHitAction::Task(id) if hr.rect.contains(x, y) => Some((i, id.clone())),
+            _ => None,
+        })
     }
 
     /// Grows the app icons around the pointer, or lets them settle.
@@ -1541,6 +1557,7 @@ impl MonitorHost {
         drop(self.appbar);
         drop(self.tree);
         unsafe {
+            file_drop::revoke(self.bar_input_hwnd, self.mon_idx);
             let _ = DestroyWindow(self.panel_input_hwnd);
             let _ = DestroyWindow(self.top_trigger_hwnd);
             let _ = DestroyWindow(self.bar_input_hwnd);
@@ -2222,6 +2239,7 @@ impl ShellApp {
 
     fn enter_dashboard_tab(&mut self, tab: u8, entered_media: bool, entered_perf: bool) {
         if entered_perf {
+            services::gpu::want(true);
             let _ = self.gauge_request.try_send((true, true));
             self.last_gauge_sample = Instant::now();
         }
@@ -2254,6 +2272,7 @@ impl ShellApp {
         }
         if !self.hosts.iter().any(|h| h.dash_open) {
             let include_network = self.hosts.get(mon_idx).is_some_and(|h| h.dashboard.tab() == 2);
+            services::gpu::want(self.hosts.get(mon_idx).is_some_and(|h| matches!(h.dashboard.tab(), 0 | 2)));
             let _ = self.gauge_request.try_send((true, include_network));
             self.last_gauge_sample = Instant::now();
         }
@@ -2279,10 +2298,12 @@ impl ShellApp {
         };
         let init_cpu = self.gauges.cpu_pct;
         let init_disk = self.gauges.disk_used_pct;
+        let init_gpu = self.gauges.gpu_pct.unwrap_or(0.0);
         if let Some(h) = self.hosts.get_mut(mon_idx) {
             h.cpu_anim.set_target(init_cpu, 0.25, AnimCurve::StandardDecel);
             h.ram_anim.set_target(init_ram_pct, 0.25, AnimCurve::StandardDecel);
             h.disk_anim.set_target(init_disk, 0.25, AnimCurve::StandardDecel);
+            h.gpu_anim.set_target(init_gpu, 0.25, AnimCurve::StandardDecel);
             h.clear_inactive_panels(true, false, false);
             if h.bar_pos.is_horizontal() { h.set_bar_hidden(false); }
             h.dash_open = true;
@@ -3377,6 +3398,7 @@ impl ShellApp {
             UiMsg::TopTriggerEnter { mon_idx } | UiMsg::BarMouseMove { mon_idx, .. }
             | UiMsg::BarMouseLeave { mon_idx } | UiMsg::BarClick { mon_idx, .. }
             | UiMsg::BarMiddleClick { mon_idx, .. } | UiMsg::BarPress { mon_idx, .. }
+            | UiMsg::FileDrag { mon_idx, .. } | UiMsg::FileDragEnd { mon_idx } | UiMsg::FileDrop { mon_idx, .. }
             | UiMsg::BarWheel { mon_idx, .. } | UiMsg::PanelMouseMove { mon_idx, .. }
             | UiMsg::PanelMouseLeave { mon_idx } | UiMsg::PanelClick { mon_idx, .. }
             | UiMsg::PanelWheel { mon_idx, .. }
@@ -3387,6 +3409,19 @@ impl ShellApp {
             }
             UiMsg::TopTriggerEnter { .. } => {}
             UiMsg::BarPress { mon_idx, x, y } => self.press_task(mon_idx, x, y),
+            UiMsg::FileDrag { mon_idx, x, y } => self.drag_files(mon_idx, x, y),
+            UiMsg::FileDragEnd { mon_idx } => if let Some(h) = self.hosts.get_mut(mon_idx) {
+                h.pointer_in_bar = false;
+                h.hover_bar(None);
+                h.point_dock(None);
+            },
+            UiMsg::FileDrop { mon_idx, x, y, files } => {
+                let id = self.hosts.get(mon_idx).and_then(|h| h.task_at(x, y)).map(|(_, id)| id);
+                if let Some(item) = id.and_then(|id| self.taskbar.item(&id)) {
+                    services::tasks::open_files(&item.target, files);
+                    self.jump(item.id.clone());
+                }
+            }
             UiMsg::BarDragEnd => { self.end_task_drag(); }
             UiMsg::BarMouseMove { mon_idx, x, y, left_down } => {
                 if !left_down { self.end_task_drag(); }
@@ -3625,6 +3660,20 @@ impl ShellApp {
         }
         self.close_all_panels(mon_idx);
         self.task_hover_muted = Some(id);
+    }
+
+    /// Files are over the bar: show which app would open them.
+    fn drag_files(&mut self, mon_idx: usize, x: f32, y: f32) {
+        let Some(h) = self.hosts.get_mut(mon_idx) else { return };
+        if h.bar_hidden {
+            h.set_bar_hidden(false);
+            return;
+        }
+        h.pointer_in_bar = true;
+        let over = h.task_at(x, y).map(|(index, _)| index);
+        h.hover_bar(over);
+        let along = if h.bar_pos.is_horizontal() { x } else { y };
+        h.point_dock(over.map(|_| along));
     }
 
     fn press_task(&mut self, mon_idx: usize, x: f32, y: f32) {
@@ -4132,6 +4181,7 @@ impl ShellApp {
         let mut need_gauge_refresh = ((self.bar_enabled && self.any_mod_flags.has_sysmon()) || about_open)
             && now.duration_since(self.last_gauge_sample) >= Duration::from_secs(2);
         let mut need_network = false;
+        services::gpu::want(self.hosts.iter().any(|h| h.dash_open && matches!(h.dashboard.tab(), 0 | 2)));
         let close_delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
         let cursor_pt = std::cell::LazyCell::new(|| unsafe {
             let mut pt = POINT::default();
@@ -4476,6 +4526,8 @@ impl ShellApp {
                     h.bar_feedback.clear();
                 }
                 h.bar_dirty = false;
+                let slots = h.bar_hits.iter().filter(|hr| matches!(hr.action, BarHitAction::Task(_))).map(|hr| hr.rect).collect();
+                file_drop::set_slots(h.mon_idx, slots);
             }
 
             if bar_motion {
@@ -5127,6 +5179,8 @@ fn run_main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // For files dropped on the bar. The bar works without it.
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
 
     let _dq: DispatcherQueueController = unsafe {

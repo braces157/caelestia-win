@@ -99,6 +99,7 @@ To disable automatic startup, turn off the switch in Settings or run `.\caelesti
 | Refresh tray icons | Windows taskbar tray icon menu, Settings Hub → Behavior, or CLI (`--refresh-tray`) |
 | Switch to, minimize or start an app | Click its button. Clicking a group again moves to its next window |
 | Rearrange app buttons | Drag a button along the bar. The order is saved, also for apps that are not pinned |
+| Open a file with an app | Drag it from Explorer onto the app's button |
 | Pin, close or open another window | Hover over or right-click an app button |
 | Open a new window (or close, or nothing) | Middle-click an app button; choose the action in Settings → Taskbar |
 | Switch MotionWM workspaces | Click a workspace or scroll over the workspace list |

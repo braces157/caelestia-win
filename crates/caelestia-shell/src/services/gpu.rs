@@ -1,8 +1,9 @@
 //! GPU load and memory from the same Windows counters Task Manager uses.
-//! Opened when the Performance page needs them and closed again after it.
+//! Opened while the dashboard shows them and closed again after it.
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::core::{w, PCWSTR};
@@ -24,6 +25,7 @@ pub struct Adapter {
 }
 
 static ADAPTER: OnceLock<Adapter> = OnceLock::new();
+static WANTED: AtomicBool = AtomicBool::new(false);
 static COUNTERS: Mutex<Option<Counters>> = Mutex::new(None);
 
 pub fn set_adapter(adapter: Adapter) {
@@ -128,6 +130,15 @@ pub fn sample() -> Option<GpuReading> {
 
 pub fn temperature() -> Option<f32> {
     super::temperature::gpu(ADAPTER.get()?.luid)
+}
+
+/// Says whether a page that shows the GPU is open. Nothing is measured otherwise.
+pub fn want(wanted: bool) {
+    WANTED.store(wanted, Ordering::Relaxed);
+}
+
+pub fn wanted() -> bool {
+    WANTED.load(Ordering::Relaxed)
 }
 
 /// Closes the counters until the next `sample`.

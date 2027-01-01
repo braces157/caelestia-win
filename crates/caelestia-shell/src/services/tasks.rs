@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
+    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
@@ -32,7 +32,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, ShellExecuteW, ShellLink,
+    ApplicationActivationManager, IApplicationActivationManager, IShellItem, IShellItemArray,
+    IShellItemImageFactory, IShellLinkW, SHCreateShellItemArrayFromShellItem, SHCreateItemFromParsingName, ShellExecuteW, ShellLink,
     SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -489,6 +490,40 @@ pub fn close(hwnd: u64) {
     }
 }
 
+/// Command line arguments that open `files`, quoted the way Windows splits them.
+fn file_arguments(files: &[String]) -> String {
+    files.iter().map(|file| {
+        // A backslash before the closing quote, as in "C:\\", would escape it.
+        let end = if file.ends_with('\\') { "\\" } else { "" };
+        format!("\"{file}{end}\"")
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// Opens files with an app, whether or not it is already running.
+pub fn open_files(target: &str, files: Vec<String>) {
+    if target.is_empty() || files.is_empty() {
+        return;
+    }
+    let target = target.to_string();
+    let _ = std::thread::Builder::new().name("task-open".into()).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Some(app_id) = target.strip_prefix(APPS_FOLDER) {
+            // Store apps take files through activation, not a command line.
+            let Ok(manager) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL) else { return };
+            for file in &files {
+                let items = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(file), None)
+                    .and_then(|item| SHCreateShellItemArrayFromShellItem::<_, IShellItemArray>(&item));
+                if let Ok(items) = items {
+                    let _ = manager.ActivateForFile(&HSTRING::from(app_id), &items, w!("open"));
+                }
+            }
+            return;
+        }
+        let path = resolve_path(&target);
+        ShellExecuteW(None, w!("open"), &HSTRING::from(path), &HSTRING::from(file_arguments(&files)), None, SW_SHOWNORMAL);
+    });
+}
+
 /// Starts an app without blocking the bar.
 pub fn launch(target: &str) {
     if target.is_empty() {
@@ -559,6 +594,20 @@ mod tests {
         assert!(ok(Traits { owned: true, ex_style: WS_EX_APPWINDOW.0, ..normal }, "X"), "asks for a button");
         assert!(!ok(normal, "Progman"));
         assert!(!belongs_on_taskbar(normal, "X", ""));
+    }
+
+    #[test]
+    fn dropped_files_reach_the_app_as_separate_arguments() {
+        let files = [r"C:\My files\a b.txt".to_string(), r"D:\".to_string(), r"C:\รูป\1.png".to_string()];
+        let line = file_arguments(&files);
+        // Let Windows itself split the line, as the started app will.
+        let wide = HSTRING::from(format!("app.exe {line}"));
+        let mut count = 0;
+        let args: Vec<String> = unsafe {
+            let list = windows::Win32::UI::Shell::CommandLineToArgvW(&wide, &mut count);
+            (0..count as usize).map(|i| (*list.add(i)).to_string().unwrap()).collect()
+        };
+        assert_eq!(args[1..], files);
     }
 
     #[test]

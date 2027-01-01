@@ -3,6 +3,8 @@ use caelestia_core::{anim::{AnimCurve, TimedAnim}, geometry::RectF};
 
 const WIDTH: f32 = 870.;
 const HEIGHT: f32 = 510.;
+/// Width of the card with the processor, memory, GPU and storage meters, in dp.
+pub const OVERVIEW_METERS_W: f32 = 136.0;
 /// Dashboard, Media, Performance, Weather and Settings.
 pub const TABS: usize = 5;
 /// The pages with a tab in the header. Settings opens from the avatar instead.
@@ -113,7 +115,7 @@ impl Dashboard {
         }
         let (left, _) = self.overview_widths();
         let x = 14. * self.scale + left;
-        let edge = if gauges { x - 106. * self.scale } else { x + 12. * self.scale };
+        let edge = if gauges { x - OVERVIEW_METERS_W * self.scale } else { x + 12. * self.scale };
         (edge - 6. * self.scale).floor().max(0.) as i32
     }
     pub fn active(&self) -> bool {

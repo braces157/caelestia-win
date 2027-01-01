@@ -2024,8 +2024,8 @@ pub fn draw_dashboard_panel(
             draw_centered_text(dc, fonts, day_tag.as_str(), FAMILY_SANS, dp(14.0), FontEngine::weight_medium(), RectF::new(dt_rect.x, dt_rect.bottom() - dp(50.0), dt_w, dp(20.0)), pal.tertiary)?;
         }
 
-        // The three meters share a baseline.
-        let res_w = dp(106.0);
+        // The four meters share a baseline.
+        let res_w = dp(crate::render::dashboard::OVERVIEW_METERS_W);
         let res_x = pad + left_area_w - res_w;
         let res_rect = RectF::new(res_x, row1_y, res_w, row1_h);
         if res_rect.right() + 2. > left {
@@ -2033,6 +2033,7 @@ pub fn draw_dashboard_panel(
             let meters = [
                 ("memory", smooth_cpu, pal.primary),
                 ("memory_alt", smooth_ram, pal.tertiary),
+                ("desktop_windows", smooth_gpu, mix_rgba(pal.primary, pal.tertiary, 0.5)),
                 ("hard_drive", smooth_disk, pal.secondary),
             ];
             for (i, (glyph, pct, accent)) in meters.into_iter().enumerate() {
