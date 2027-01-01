@@ -343,6 +343,9 @@ pub struct SysGaugesState {
     /// `None` until measured, or when Windows cannot tell.
     pub gpu_pct: Option<f32>,
     pub gpu_mem_used_gb: f32,
+    pub gpu_temp_c: Option<f32>,
+    /// Only while a tool that can read it is running.
+    pub cpu_temp_c: Option<f32>,
     /// Zero for GPUs that share system memory.
     pub gpu_mem_total_gb: f32,
     pub net_down_bps: f32,
@@ -426,6 +429,7 @@ pub enum PopoutKind {
     Notifications,
     /// Windows of an app button, or the buttons that do not fit.
     Tasks,
+    Calendar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

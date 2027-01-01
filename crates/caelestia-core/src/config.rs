@@ -180,6 +180,11 @@ str_enum!(MiddleClick {
     None => "none",
 });
 
+str_enum!(ClockAction {
+    Dashboard => "dashboard",
+    Calendar => "calendar",
+});
+
 str_enum!(LogoAction {
     Dashboard => "dashboard",
     StartMenu => "start_menu",
@@ -286,6 +291,8 @@ pub struct BarConfig {
     pub clock_show_icon: bool,
     pub clock_24h: bool,
     pub clock_show_seconds: bool,
+    /// What the clock opens: "dashboard" | "calendar" (a popup of its own).
+    pub clock_action: String,
     /// Bar audio visualizer style: "cava" | "mirror" | "ribbon" | "led" | "matrix" | "dual" | "pulse" | "waveform".
     pub viz_style: String,
     /// Bar audio visualizer color mode: "theme" | "gradient" | "spectrum" | "album" | "heat" | "mono".
@@ -516,6 +523,10 @@ impl BarConfig {
         PanelPlace::parse(&self.dashboard_position)
     }
 
+    pub fn clock_action_kind(&self) -> ClockAction {
+        ClockAction::parse(&self.clock_action)
+    }
+
     pub fn popup_place(&self) -> PanelPlace {
         PanelPlace::parse(&self.popup_position)
     }
@@ -559,6 +570,7 @@ impl Default for BarConfig {
             clock_show_icon: true,
             clock_24h: true,
             clock_show_seconds: false,
+            clock_action: "dashboard".into(),
             viz_style: "cava".into(),
             viz_color: "theme".into(),
             viz_reactivity: "balanced".into(),

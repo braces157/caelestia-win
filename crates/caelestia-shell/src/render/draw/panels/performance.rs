@@ -17,14 +17,18 @@ pub(in crate::render::draw) fn draw_performance(
     let g = snap.gauges;
     let split = h * 0.588;
     let radius = (w * 0.092).min(split * 0.33);
+    let mut graphics = match g.gpu_pct {
+        None => "No reading yet".into(),
+        Some(_) if g.gpu_mem_total_gb > 0. => format!("{:.1} / {:.0} GiB", g.gpu_mem_used_gb, g.gpu_mem_total_gb),
+        Some(_) => "GPU usage".into(),
+    };
+    if let Some(t) = g.gpu_temp_c {
+        graphics = format!("{t:.0}°C · {graphics}");
+    }
     let metrics = [
         ("Memory", "memory_alt", p.tertiary, format!("{:.1} / {:.0} GiB", g.ram_used_gb, g.ram_total_gb)),
-        ("Processor", "memory", p.primary, "CPU usage".into()),
-        ("Graphics", "desktop_windows", mix(p.primary, p.tertiary, 0.5), match g.gpu_pct {
-            None => "No reading yet".into(),
-            Some(_) if g.gpu_mem_total_gb > 0. => format!("{:.1} / {:.0} GiB", g.gpu_mem_used_gb, g.gpu_mem_total_gb),
-            Some(_) => "GPU usage".into(),
-        }),
+        ("Processor", "memory", p.primary, g.cpu_temp_c.map_or_else(|| "CPU usage".into(), |t| format!("{t:.0}°C"))),
+        ("Graphics", "desktop_windows", mix(p.primary, p.tertiary, 0.5), graphics),
         ("Storage", "hard_drive", p.secondary, format!("{:.0} / {:.0} GiB", g.disk_used_gb, g.disk_total_gb)),
     ];
     for (i, (label, icon, color, detail)) in metrics.into_iter().enumerate() {

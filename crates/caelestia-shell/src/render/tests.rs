@@ -63,6 +63,8 @@ fn render_shell() -> Result<()> {
             gpu_name: "NVIDIA GeForce RTX".into(),
             gpu_pct: Some(27.),
             gpu_mem_used_gb: 2.6,
+            gpu_temp_c: Some(46.),
+            cpu_temp_c: Some(54.),
             gpu_mem_total_gb: 8.,
             uptime_secs: 6432,
             ram_used_gb: 9.8,

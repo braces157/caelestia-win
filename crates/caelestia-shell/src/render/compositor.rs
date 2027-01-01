@@ -564,6 +564,8 @@ pub struct AttachedPanel {
     pub region: RectF,
     /// Where the full-size content sits.
     pub content: RectF,
+    /// Room from each end of the region to the end of the screen along the bar.
+    pub gaps: (f32, f32),
 }
 
 pub struct MonitorVisualTree {
@@ -1243,15 +1245,17 @@ impl MonitorVisualTree {
             self.panel_attached = true;
             if let Some((_, attached)) = &self.panel_clips { self.panel_glass.group.SetClip(attached)?; }
         }
-        let (cmds, f) = build_attached_path(side, span, depth, fillet_r, corner_r);
-        let path: IGeometrySource2D = D2DGeometrySource { geometry: gfx.path_from(cmds)?.cast()? }.into();
+        let outline = build_attached_path(side, span, depth, panel.gaps, fillet_r, corner_r);
+        let (before, longer, rise) = (outline.before, outline.before + outline.after, outline.rise);
+        let path: IGeometrySource2D = D2DGeometrySource { geometry: gfx.path_from(outline.path)?.cast()? }.into();
         self.frame_path.SetPath(&CompositionPath::Create(&path)?)?;
         self.panel_glass.group.SetScale(one)?;
         self.panel_glass.group.SetOpacity(1.0)?;
-        self.panel_glass.place(if side.is_horizontal() {
-            RectF::new(r.x - f, r.y, r.w + 2.0 * f, r.h)
-        } else {
-            RectF::new(r.x, r.y - f, r.w, r.h + 2.0 * f)
+        self.panel_glass.place(match side {
+            BarPosition::Top => RectF::new(r.x - before, r.y, r.w + longer, r.h + rise),
+            BarPosition::Bottom => RectF::new(r.x - before, r.y - rise, r.w + longer, r.h + rise),
+            BarPosition::Left => RectF::new(r.x, r.y - before, r.w + rise, r.h + longer),
+            BarPosition::Right => RectF::new(r.x - rise, r.y - before, r.w + rise, r.h + longer),
         })?;
         if let Some(clip) = &self.panel_visual_clip {
             let (x0, y0) = (r.x.max(c.x), r.y.max(c.y));

@@ -171,15 +171,16 @@ fn joined_popups_line_up_with_the_bar() -> Result<()> {
     let content = PopoutContent { task_rows: 2, task_actions: true, ..Default::default() };
     let (pw, ph) = popout_size(PopoutKind::Tasks, content);
     let (w, bar, h) = (1280f32, 48f32, ph + 48. + 30.);
-    with_target(w, h, "joined_popup.png", |dc, fonts| unsafe {
+    for (name, x, gaps) in [("joined_popup.png", (w - pw) * 0.5, (400., 400.)), ("joined_popup_left.png", 0., (0., 900.)), ("joined_popup_right.png", w - pw, (900., 0.))] {
+    with_target(w, h, name, |dc, fonts| unsafe {
         // Same surface colour for both, as the shared tint brush gives.
         let fill = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.08, g: 0.07, b: 0.10, a: 1. }, None)?;
         dc.FillRectangle(&D2D_RECT_F { left: 0., top: h - bar, right: w, bottom: h }, &fill);
-        let (cmds, f) = build_attached_path(BarPosition::Bottom, pw, ph, 20., 28.);
+        let outline = build_attached_path(BarPosition::Bottom, pw, ph, gaps, 20., 28.);
         let path = dc.GetFactory()?.CreatePathGeometry()?;
         let sink = path.Open()?;
-        let (ox, oy) = ((w - pw) * 0.5 - f, h - bar - ph);
-        for cmd in cmds {
+        let (ox, oy) = (x - outline.before, h - bar - ph - outline.rise);
+        for cmd in outline.path {
             match cmd {
                 PathCmd::BeginOuter(p) | PathCmd::BeginCutout(p) => sink.BeginFigure(Vector2::new(ox + p.x, oy + p.y), D2D1_FIGURE_BEGIN_FILLED),
                 PathCmd::LineTo(p) => sink.AddLine(Vector2::new(ox + p.x, oy + p.y)),
@@ -198,6 +199,7 @@ fn joined_popups_line_up_with_the_bar() -> Result<()> {
         let _ = fonts;
         Ok(())
     })?;
+    }
     // The popup itself must not paint an outline that would show as a seam.
     let count = |config: &ShellConfig| -> Result<Vec<u8>> {
         let snap = snapshot(config, &palette, &tasks, &base);
@@ -315,7 +317,7 @@ fn hidden_compositor_dock_popup_and_auto_hide() -> Result<()> {
                     BarPosition::Left => (RectF::new(48., 300., depth, 316.), RectF::new(48. + depth - 260., 300., 260., 316.)),
                     BarPosition::Right => (RectF::new(1232. - depth, 300., depth, 316.), RectF::new(1232. - depth, 300., 260., 316.)),
                 };
-                tree.set_attached_panel(&gfx, &AttachedPanel { side, region, content }, 1., 20., 28.)?;
+                tree.set_attached_panel(&gfx, &AttachedPanel { side, region, content, gaps: if step % 2 == 0 { (300., 300.) } else { (0., 300.) } }, 1., 20., 28.)?;
                 let away = depth / 260. * 54.;
                 tree.set_bar_placement(windows_numerics::Vector2::new(origin.0, origin.1 + if side == BarPosition::Bottom { away } else { -away }), horizontal)?;
                 gfx.commit()?;
@@ -326,6 +328,23 @@ fn hidden_compositor_dock_popup_and_auto_hide() -> Result<()> {
             drop(tree);
             DestroyWindow(hwnd)?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_calendar_popup_has_working_month_buttons() -> Result<()> {
+    let palette = M3DarkPalette::caelestia_default();
+    let (config, base, tasks) = (ShellConfig::default(), Base::default(), TaskbarState::default());
+    let (w, h) = popout_size(PopoutKind::Calendar, PopoutContent::default());
+    for offset in [0, 1, -13] {
+        let mut hits = Vec::new();
+        with_target(w, h, &format!("calendar_{offset}.png"), |dc, fonts| {
+            draw_calendar_panel(dc, POINT::default(), fonts, &snapshot(&config, &palette, &tasks, &base), w, h, 1., offset, None, &mut hits)
+        })?;
+        let actions: Vec<_> = hits.iter().map(|hit| hit.action.clone()).collect();
+        assert_eq!(actions, [PanelClickAction::CalendarPrev, PanelClickAction::CalendarToday, PanelClickAction::CalendarNext]);
+        assert!(hits.iter().all(|hit| hit.rect.x >= 0. && hit.rect.right() <= w));
     }
     Ok(())
 }

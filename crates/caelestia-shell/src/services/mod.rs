@@ -11,5 +11,6 @@ pub mod startup;
 pub mod notifications;
 pub mod system;
 pub mod tasks;
+pub mod temperature;
 pub mod tray;
 pub mod wallpaper;

@@ -127,36 +127,64 @@ impl FrameGeometrySpec {
     }
 }
 
-/// Outline of a panel that grows out of a flush bar on `side`, and how far its
-/// concave corners reach past each end of `span`. The box starts at the origin,
-/// `span` plus both corners long and `depth` deep, and touches the bar with one
-/// whole edge.
-pub fn build_attached_path(side: BarPosition, span: f32, depth: f32, fillet_r: f32, panel_r: f32) -> (Vec<PathCmd>, f32) {
-    let f = fillet_r.min(depth * 0.5).max(0.0);
-    let pr = panel_r.min(depth - f).min(span * 0.45).max(0.0);
-    let (near, far, len) = (f, f + span, span + 2.0 * f);
-    // (along the bar, away from it) to panel coordinates.
+/// Outline of a panel joined to a bar, in a box of its own.
+pub struct AttachedOutline {
+    pub path: Vec<PathCmd>,
+    /// How far the box starts before the panel along the bar.
+    pub before: f32,
+    /// How far it ends after the panel.
+    pub after: f32,
+    /// How far it reaches beyond the panel's outer edge.
+    pub rise: f32,
+}
+
+/// Builds the outline of a panel that grows out of a flush bar on `side`.
+/// `gaps` is the room from each end of `span` to the end of the screen. Where
+/// there is room, the panel meets the bar in a concave corner. Without any, it
+/// joins the screen edge too, and the concave corner moves to its outer side.
+pub fn build_attached_path(side: BarPosition, span: f32, depth: f32, gaps: (f32, f32), fillet_r: f32, panel_r: f32) -> AttachedOutline {
+    let fillet = fillet_r.min(depth * 0.5).max(0.0);
+    let corner = panel_r.min(depth - fillet).min(span * 0.45).max(0.0);
+    // Near the screen edge both corners give way, so docking there is gradual.
+    let end = |gap: f32| {
+        let room = (gap / fillet_r.max(1.0)).clamp(0.0, 1.0);
+        (gap < 0.5, fillet.min(gap.max(0.0)), corner * room)
+    };
+    let ((start_docked, before, start_r), (end_docked, after, end_r)) = (end(gaps.0), end(gaps.1));
+    let rise = if start_docked || end_docked { fillet } else { 0.0 };
+    let (near, far, len) = (before, before + span, before + span + after);
+    let deep = depth + rise;
+    // (along the bar, away from it) to box coordinates.
     let at = |along: f32, out: f32| match side {
         BarPosition::Top => Point2::new(along, out),
-        BarPosition::Bottom => Point2::new(along, depth - out),
+        BarPosition::Bottom => Point2::new(along, deep - out),
         BarPosition::Left => Point2::new(out, along),
-        BarPosition::Right => Point2::new(depth - out, along),
+        BarPosition::Right => Point2::new(deep - out, along),
     };
     // Two of these mirror the outline, which reverses every arc.
     let mirrored = matches!(side, BarPosition::Bottom | BarPosition::Left);
     let arc = |end: Point2, radius: f32, clockwise: bool| PathCmd::ArcTo { end, radius, clockwise: clockwise != mirrored };
-    let cmds = vec![
-        PathCmd::BeginOuter(at(0.0, 0.0)),
-        arc(at(near, f), f, true),
-        PathCmd::LineTo(at(near, depth - pr)),
-        arc(at(near + pr, depth), pr, false),
-        PathCmd::LineTo(at(far - pr, depth)),
-        arc(at(far, depth - pr), pr, false),
-        PathCmd::LineTo(at(far, f)),
-        arc(at(len, 0.0), f, true),
-        PathCmd::EndClosed,
-    ];
-    (cmds, f)
+    let mut path = vec![PathCmd::BeginOuter(at(0.0, 0.0))];
+    if start_docked {
+        path.push(PathCmd::LineTo(at(0.0, deep)));
+        path.push(arc(at(fillet, depth), fillet, true));
+    } else {
+        path.push(arc(at(near, before), before, true));
+        path.push(PathCmd::LineTo(at(near, depth - start_r)));
+        path.push(arc(at(near + start_r, depth), start_r, false));
+    }
+    if end_docked {
+        path.push(PathCmd::LineTo(at(len - fillet, depth)));
+        path.push(arc(at(len, deep), fillet, true));
+        path.push(PathCmd::LineTo(at(len, 0.0)));
+    } else {
+        path.push(PathCmd::LineTo(at(far - end_r, depth)));
+        path.push(arc(at(far, depth - end_r), end_r, false));
+        path.push(PathCmd::LineTo(at(far, after)));
+        path.push(arc(at(len, 0.0), after, true));
+    }
+    path.push(PathCmd::EndClosed);
+    AttachedOutline { path, before, after, rise }
 }
 
 /// Builds the exact Caelestia frame + concave-fillet cutout vector commands
@@ -333,40 +361,44 @@ mod tests {
     }
 
     #[test]
-    fn attached_panels_meet_the_bar_with_a_full_edge_on_every_side() {
+    fn attached_panels_meet_the_bar_and_screen_edges_on_every_side() {
         for side in [BarPosition::Top, BarPosition::Bottom, BarPosition::Left, BarPosition::Right] {
             for depth in [0.5, 12.0, 300.0] {
-                let (cmds, f) = build_attached_path(side, 200.0, depth, 20.0, 28.0);
-                let len = 200.0 + 2.0 * f;
-                let (w, h) = if side.is_horizontal() { (len, depth) } else { (depth, len) };
-                let mut cur = Point2::new(0.0, 0.0);
-                let mut on_bar = 0;
-                for cmd in &cmds {
-                    let (p, arc) = match *cmd {
-                        PathCmd::BeginOuter(p) | PathCmd::LineTo(p) => (p, None),
-                        PathCmd::ArcTo { end, radius, clockwise } => (end, Some((radius, clockwise))),
-                        _ => continue,
-                    };
-                    assert!(p.x >= -1e-3 && p.x <= w + 1e-3 && p.y >= -1e-3 && p.y <= h + 1e-3, "{side:?} {p:?}");
-                    if let Some((radius, _)) = arc {
-                        assert!(((p.x - cur.x).abs() - radius).abs() < 1e-3 && ((p.y - cur.y).abs() - radius).abs() < 1e-3);
+                for gaps in [(500.0, 500.0), (0.0, 500.0), (500.0, 0.0), (0.0, 0.0), (7.0, 500.0)] {
+                    let o = build_attached_path(side, 200.0, depth, gaps, 20.0, 28.0);
+                    let (len, deep) = (200.0 + o.before + o.after, depth + o.rise);
+                    let (w, h) = if side.is_horizontal() { (len, deep) } else { (deep, len) };
+                    let case = format!("{side:?} depth {depth} gaps {gaps:?}");
+                    assert_eq!(o.rise > 0.0, gaps.0 == 0.0 || gaps.1 == 0.0, "{case}");
+                    assert!(o.before <= gaps.0 && o.after <= gaps.1, "{case}: leaves the screen");
+                    let (mut cur, mut on_bar) = (Point2::new(0.0, 0.0), 0);
+                    for cmd in &o.path {
+                        let (p, radius) = match *cmd {
+                            PathCmd::BeginOuter(p) | PathCmd::LineTo(p) => (p, None),
+                            PathCmd::ArcTo { end, radius, .. } => (end, Some(radius)),
+                            _ => continue,
+                        };
+                        assert!(p.x >= -1e-3 && p.x <= w + 1e-3 && p.y >= -1e-3 && p.y <= h + 1e-3, "{case}: {p:?}");
+                        if let Some(radius) = radius {
+                            assert!(((p.x - cur.x).abs() - radius).abs() < 1e-3 && ((p.y - cur.y).abs() - radius).abs() < 1e-3, "{case}");
+                        }
+                        let out = match side {
+                            BarPosition::Top => p.y,
+                            BarPosition::Bottom => h - p.y,
+                            BarPosition::Left => p.x,
+                            BarPosition::Right => w - p.x,
+                        };
+                        on_bar += usize::from(out.abs() < 1e-3);
+                        cur = p;
                     }
-                    let out = match side {
-                        BarPosition::Top => p.y,
-                        BarPosition::Bottom => h - p.y,
-                        BarPosition::Left => p.x,
-                        BarPosition::Right => w - p.x,
-                    };
-                    on_bar += usize::from(out.abs() < 1e-3);
-                    cur = p;
+                    assert_eq!(on_bar, 2, "{case}: both ends of the base lie on the bar");
                 }
-                assert_eq!(on_bar, 2, "{side:?}: both ends of the base lie on the bar");
             }
         }
-        // The corner by the bar curves away from the panel, the outer one around it.
-        let (cmds, _) = build_attached_path(BarPosition::Bottom, 200.0, 300.0, 20.0, 28.0);
-        assert!(matches!(cmds[1], PathCmd::ArcTo { clockwise: false, .. }));
-        assert!(matches!(cmds[3], PathCmd::ArcTo { clockwise: true, .. }));
+        // By the bar the corner curves away from the panel, outside it curves around it.
+        let free = build_attached_path(BarPosition::Bottom, 200.0, 300.0, (500.0, 500.0), 20.0, 28.0).path;
+        assert!(matches!(free[1], PathCmd::ArcTo { clockwise: false, .. }));
+        assert!(matches!(free[3], PathCmd::ArcTo { clockwise: true, .. }));
     }
 
     #[test]

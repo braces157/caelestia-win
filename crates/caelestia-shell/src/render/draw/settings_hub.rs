@@ -1845,7 +1845,7 @@ fn draw_page_modules(
 const TASK_BUTTONS_H: f32 = 420.0;
 const TASK_BAR_H: f32 = 252.0;
 const TASK_LOOK_H: f32 = 332.0;
-const TASK_CLICKS_H: f32 = 260.0;
+const TASK_CLICKS_H: f32 = 308.0;
 
 fn order_card_height(cfg: &ShellConfig) -> f32 {
     112.0 + cfg.bar.modules.len().div_ceil(ORDER_COLS).max(1) as f32 * 42.0
@@ -1888,7 +1888,7 @@ impl HubCtx<'_> {
 fn draw_page_taskbar(
     ctx: &HubCtx<'_>, x: f32, mut y: f32, w: f32, cfg: &ShellConfig, hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
-    use caelestia_core::config::{LogoAction, MiddleClick, PanelPlace, TaskIndicator};
+    use caelestia_core::config::{ClockAction, LogoAction, MiddleClick, PanelPlace, TaskIndicator};
     let t = &cfg.taskbar;
     let (ix, iw) = (x + 18.0, w - 36.0);
 
@@ -1978,11 +1978,15 @@ fn draw_page_taskbar(
     let logos = [("Dashboard", LogoAction::Dashboard), ("Start menu", LogoAction::StartMenu)]
         .map(|(name, kind)| (name, logo == kind, Setting::LogoAction(kind.as_str())));
     ctx.segmented_row(r(ix, cy + 48.0, iw, 46.0), "Logo click", "Right-click always opens Settings", 300.0, &logos, hits)?;
+    let clock = cfg.bar.clock_action_kind();
+    let clocks = [("Dashboard", ClockAction::Dashboard), ("Calendar", ClockAction::Calendar)]
+        .map(|(name, kind)| (name, clock == kind, Setting::ClockAction(kind.as_str())));
+    ctx.segmented_row(r(ix, cy + 96.0, iw, 46.0), "Clock click", "Calendar opens as a small popup of its own", 300.0, &clocks, hits)?;
     ctx.toggle_row(
-        r(ix, cy + 98.0, iw, 44.0), "Hide the Windows taskbar", Some("Comes back when the bar is off, exits or crashes"),
+        r(ix, cy + 146.0, iw, 44.0), "Hide the Windows taskbar", Some("Comes back when the bar is off, exits or crashes"),
         t.hide_windows_taskbar, set(Setting::HideWindowsTaskbar(!t.hide_windows_taskbar)), hits,
     )?;
-    let import = r(ix, cy + 150.0, 268.0, 36.0);
+    let import = r(ix, cy + 198.0, 268.0, 36.0);
     ctx.action_button(import, 12.0, "add", "Import Windows taskbar pins", None, 12.2, false, hits, PanelClickAction::ImportPins)?;
     let pins = match t.pinned.len() {
         0 => "No pinned apps yet".to_string(),

@@ -1805,6 +1805,43 @@ pub fn draw_popout_panel(
     draw_floating_card_rim(dc, w, h, scale, snap)
 }
 
+/// The calendar as a popup of its own, under the time and date.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_calendar_panel(
+    dc: &ID2D1DeviceContext,
+    offset: POINT,
+    fonts: &FontEngine,
+    snap: &RenderSnapshot<'_>,
+    w: f32,
+    h: f32,
+    scale: f32,
+    month_offset: i32,
+    hovered: Option<usize>,
+    hits: &mut Vec<PanelHitRegion>,
+) -> Result<()> {
+    hits.clear();
+    let _brushes = BrushScope::enter(dc);
+    unsafe {
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+        dc.Clear(Some(&D2D1_COLOR_F::default()));
+    }
+    let (dp, pal) = (|v: f32| v * scale, snap.palette);
+    let now = unsafe { GetLocalTime() };
+    let time = fmt_clock_time(&now, snap.config.bar.clock_24h, false);
+    let date = format!("{}, {} {} {}", WEEKDAY_NAMES[(now.wDayOfWeek as usize).min(6)], now.wDay, MONTHS[(now.wMonth.clamp(1, 12) - 1) as usize], now.wYear);
+    draw_centered_text(dc, fonts, time.as_str(), FAMILY_RUBIK, dp(34.0), FontEngine::weight_semibold(), RectF::new(0., dp(12.0), w, dp(42.0)), pal.primary)?;
+    draw_centered_text(dc, fonts, &date, FAMILY_SANS, dp(13.0), FontEngine::weight_medium(), RectF::new(0., dp(54.0), w, dp(20.0)), pal.on_surface_variant)?;
+    let a = &snap.config.appearance;
+    let card = RectF::new(dp(12.0), dp(84.0), w - dp(24.0), h - dp(96.0));
+    fill_rr(dc, card, dp(20.0), pal.layer_surface(pal.surface_container, a.surface_opacity, a.layer_opacity, snap.wall_luminance))?;
+    draw_calendar_card(dc, fonts, pal, card, scale, month_offset, hovered, hits, 0.0)?;
+    draw_floating_card_rim(dc, w, h, scale, snap)
+}
+
+const WEEKDAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_session_panel(
     dc: &ID2D1DeviceContext,

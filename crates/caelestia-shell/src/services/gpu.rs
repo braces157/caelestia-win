@@ -126,6 +126,10 @@ pub fn sample() -> Option<GpuReading> {
     Some(GpuReading { load_pct: busiest_engine(&loads, &counters.luid), memory_used, memory_total: adapter.memory })
 }
 
+pub fn temperature() -> Option<f32> {
+    super::temperature::gpu(ADAPTER.get()?.luid)
+}
+
 /// Closes the counters until the next `sample`.
 pub fn stop() {
     if let Ok(mut slot) = COUNTERS.lock() {

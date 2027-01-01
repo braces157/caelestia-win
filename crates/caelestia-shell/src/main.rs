@@ -57,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use caelestia_core::anim::{step_all, AnimCurve, TimedAnim, WorkspaceTrailAnim};
 use caelestia_core::color::M3DarkPalette;
-use caelestia_core::config::{AppearanceConfig, BarPosition, LogoAction, MiddleClick, PanelPlace, ShellConfig, TaskbarConfig};
+use caelestia_core::config::{AppearanceConfig, BarPosition, ClockAction, LogoAction, MiddleClick, PanelPlace, ShellConfig, TaskbarConfig};
 use caelestia_core::geometry::{FrameGeometrySpec, PanelProtrusion, RectF};
 use caelestia_core::motionwm::MotionWmState;
 use caelestia_core::state::{
@@ -90,7 +90,7 @@ use crate::render::draw::{
     bar_visualizer::{self, VizAnimState},
     bluetooth_rows, notification_max_scroll, notification_panel_height, paint_dock_icon, wifi_rows, SPECTRUM_BANDS,
     RenderCache, PlaybackMotion, audio_bar_key, draw_bar_for_position, draw_dashboard_panel,
-    draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel,
+    draw_calendar_panel, draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel,
     settings_hub::{draw_settings_hub, SettingsHubState},
     BarHitAction, HitRegion, PanelClickAction, PanelHitRegion, PopoutContent, RenderSnapshot,
 };
@@ -1122,6 +1122,20 @@ impl MonitorHost {
         self.panel_dirty = true;
     }
 
+    /// A joined panel that would stop just short of a screen edge goes all the
+    /// way, and then grows out of that edge as well.
+    fn dock_to_edge(&self, start: f32, size: f32, (lo, hi): (f32, f32), screen: f32, cfg: &ShellConfig) -> f32 {
+        if !self.connects(cfg) {
+            start
+        } else if start <= lo + 0.5 {
+            0.0
+        } else if start + size >= hi - 0.5 {
+            (screen - size).max(0.0)
+        } else {
+            start
+        }
+    }
+
     /// How close to the end of the bar a popup may sit. Joined ones need room for their corners.
     fn popout_margin(&self, cfg: &ShellConfig) -> f32 {
         let s = self.desc.scale();
@@ -1153,7 +1167,9 @@ impl MonitorHost {
                     .map_or(w * 0.5, |hr| self.bar_origin.0 as f32 + hr.center_x())
             }),
         };
-        cfg.bar.dashboard_place().start(anchor, size, lo, hi)
+        let x = cfg.bar.dashboard_place().start(anchor, size, lo, hi);
+        // Above a vertical bar the dashboard floats, so it keeps its distance.
+        if self.bar_pos.is_horizontal() { self.dock_to_edge(x, size, (lo, hi), w, cfg) } else { x }
     }
 
     /// Keeps the strip that opens the dashboard by hovering above where it opens.
@@ -1179,7 +1195,8 @@ impl MonitorHost {
         if self.bar_borderless {
             let min_y = self.popout_margin(cfg);
             let max_y = (h - ph - min_y).max(min_y);
-            return cfg.bar.popup_place().start(center_y, ph, min_y, max_y + ph);
+            let y = cfg.bar.popup_place().start(center_y, ph, min_y, max_y + ph);
+            return self.dock_to_edge(y, ph, (min_y, max_y + ph), h, cfg);
         }
         let inner_r = cfg.appearance.border_rounding_dp * s;
         let fillet_r = cfg.appearance.border_smoothing_dp * s;
@@ -1192,7 +1209,8 @@ impl MonitorHost {
         let w = self.desc.width() as f32;
         let min_x = self.popout_margin(cfg);
         let max_x = (w - pw - min_x).max(min_x);
-        cfg.bar.popup_place().start(center_x, pw, min_x, max_x + pw)
+        let x = cfg.bar.popup_place().start(center_x, pw, min_x, max_x + pw);
+        self.dock_to_edge(x, pw, (min_x, max_x + pw), w, cfg)
     }
 
     fn popout_final_origin(&self, center_x: f32, center_y: f32, pw: f32, ph: f32, cfg: &ShellConfig) -> (f32, f32) {
@@ -1362,9 +1380,13 @@ impl MonitorHost {
     /// little narrow and widens as it comes out.
     fn attach(&self, (cw, ch): (f32, f32), along: f32, span: f32, depth: f32, t: f32) -> AttachedPanel {
         let (w, h, bar) = (self.desc.width() as f32, self.desc.height() as f32, self.bar_w_px);
-        let span = span * (1.0 - 0.16 * (1.0 - t.clamp(0.0, 1.0)));
-        let depth = depth * t;
-        let from = along - span * 0.5;
+        let screen = if self.bar_pos.is_horizontal() { w } else { h };
+        // An end at the screen edge stays there, also while a spring overshoots.
+        let (docked_start, docked_end) = (along - span * 0.5 < 0.5, along + span * 0.5 > screen - 0.5);
+        let tuck = span * 0.08 * (1.0 - t.clamp(0.0, 1.0));
+        let from = if docked_start { 0.0 } else { along - span * 0.5 + tuck };
+        let to = if docked_end { screen } else { along + span * 0.5 - tuck };
+        let (span, depth) = ((to - from).max(1.0), depth * t);
         // The content hangs on the outer edge of the region and moves with it.
         let (region, content) = match self.bar_pos {
             BarPosition::Top => (RectF::new(from, bar, span, depth), RectF::new(along - cw * 0.5, bar + depth - ch, cw, ch)),
@@ -1372,7 +1394,7 @@ impl MonitorHost {
             BarPosition::Left => (RectF::new(bar, from, depth, span), RectF::new(bar + depth - cw, along - ch * 0.5, cw, ch)),
             BarPosition::Right => (RectF::new(w - bar - depth, from, depth, span), RectF::new(w - bar - depth, along - ch * 0.5, cw, ch)),
         };
-        AttachedPanel { side: self.bar_pos, region, content }
+        AttachedPanel { side: self.bar_pos, region, content, gaps: (from, screen - to) }
     }
 
     // Input stays at the final HWND location to avoid resizing a layered window
@@ -2309,6 +2331,7 @@ impl ShellApp {
             if kind == PopoutKind::Notifications {
                 h.layout_notifications(&self.notifications, cfg);
             }
+            if kind == PopoutKind::Calendar { h.cal_month_offset = 0; }
             let (tw, th) = h.popout_target_dims_px(kind, cfg, content);
             let (tx, ty) = h.popout_final_origin(center_x, center_y, tw, th, cfg);
             h.switch_anim.snap(switch);
@@ -3274,7 +3297,7 @@ impl ShellApp {
             ShellEvent::ClockTick => {
                 for h in &mut self.hosts {
                     h.bar_dirty = true;
-                    h.panel_dirty |= h.dash_open && h.dashboard.tab() == 0;
+                    h.panel_dirty |= (h.dash_open && h.dashboard.tab() == 0) || h.popout_kind == PopoutKind::Calendar;
                 }
             }
             ShellEvent::ExplorerRestarted => {
@@ -3413,6 +3436,7 @@ impl ShellApp {
             if h.bar_revealed_at.elapsed() < Duration::from_millis(220) { return; }
         }
         let (mut trigger_popout, mut trigger_dash) = (None, false);
+        let calendar = self.config.bar.clock_action_kind() == ClockAction::Calendar;
         let mut trigger_task = None;
         let popups_apart = self.config.bar.popup_place() != PanelPlace::Button;
         let mut over_task = None;
@@ -3424,7 +3448,7 @@ impl ShellApp {
             for (i, hr) in h.bar_hits.iter().enumerate() {
                 if !hr.rect.contains(x, y) { continue; }
                 found_idx = Some(i);
-                trigger_dash = horizontal && self.config.interaction.hover_dashboard && matches!(hr.action, BarHitAction::Clock);
+                trigger_dash = horizontal && self.config.interaction.hover_dashboard && matches!(hr.action, BarHitAction::Clock) && !calendar;
                 if trigger_dash { h.dash_anchor = Some(ox + hr.center_x()); }
                 over_task = match &hr.action {
                     BarHitAction::Task(id) => Some(TaskPopout::App(id.clone())),
@@ -3439,6 +3463,7 @@ impl ShellApp {
                     let kind = match hr.action {
                         BarHitAction::ActiveWindow => Some(PopoutKind::ActiveWindow),
                         BarHitAction::Status(k) if k != PopoutKind::None => Some(k),
+                        BarHitAction::Clock if calendar => Some(PopoutKind::Calendar),
                         BarHitAction::TrayOverflow => Some(PopoutKind::TrayOverflow),
                         BarHitAction::Notifications => Some(PopoutKind::Notifications),
                         _ => None,
@@ -3572,6 +3597,9 @@ impl ShellApp {
                 let pt = POINT { x: mon_rect.left + bar_origin.0 + x as i32, y: mon_rect.top + bar_origin.1 + y as i32 };
                 dispatch_tray_click(ic, pt, right, double_click);
             },
+            BarHitAction::Clock if !right && self.config.bar.clock_action_kind() == ClockAction::Calendar => {
+                self.toggle_popout(mon_idx, PopoutKind::Calendar, ax, ay);
+            }
             BarHitAction::Clock => self.trigger_action_on(mon_idx, if right { "notifications" } else { "dashboard" }),
             BarHitAction::Status(k) if right && k == PopoutKind::Audio => self.audio_ctl.toggle_mute(),
             BarHitAction::Status(k) if right && k == PopoutKind::KeyboardLayout => self.keyboard_ctl.cycle_layout(true),
@@ -3833,6 +3861,10 @@ impl ShellApp {
         if h.right_mode == RightPanelMode::Notifications || h.popout_kind == PopoutKind::Notifications {
             let last = notification_max_scroll(&self.notifications, &h.expanded_apps, h.notification_height);
             h.first_notification = h.first_notification.saturating_add_signed(step).min(last);
+            h.hovered_panel_idx = None;
+            h.panel_dirty = true;
+        } else if h.popout_kind == PopoutKind::Calendar {
+            h.cal_month_offset += step as i32;
             h.hovered_panel_idx = None;
             h.panel_dirty = true;
         } else if h.dash_open && h.dashboard.tab() == 1 && h.dashboard.lyrics_open {
@@ -4130,6 +4162,7 @@ impl ShellApp {
                         let on_mod = h.pointer_in_bar && h.hovered_bar_idx.and_then(|idx| h.bar_hits.get(idx)).is_some_and(|hr| match hr.action {
                             BarHitAction::ActiveWindow => h.popout_kind == PopoutKind::ActiveWindow,
                             BarHitAction::TrayOverflow => h.popout_kind == PopoutKind::TrayOverflow,
+                            BarHitAction::Clock => h.popout_kind == PopoutKind::Calendar,
                             BarHitAction::Notifications => h.popout_kind == PopoutKind::Notifications,
                             BarHitAction::Task(_) | BarHitAction::TaskOverflow(_) => h.popout_kind == PopoutKind::Tasks,
                             BarHitAction::Status(k) => k == h.popout_kind,
@@ -4628,7 +4661,9 @@ impl ShellApp {
                                         RightPanelMode::None => Ok(()),
                                     },
                                     ActivePanelSlot::Popout => {
-                                        if pop_kind == PopoutKind::Notifications {
+                                        if pop_kind == PopoutKind::Calendar {
+                                            draw_calendar_panel(dc, off, fonts, snap, tw, th, tw / render::draw::popout_size(pop_kind, content).0, cal_off, hov_panel, panel_hits)
+                                        } else if pop_kind == PopoutKind::Notifications {
                                             draw_notifications_panel(
                                                 dc, off, fonts, &h.render_cache, snap, None, &h.expanded_apps,
                                                 h.first_notification, tw, th, scale, hover, panel_hits,

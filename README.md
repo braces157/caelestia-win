@@ -210,8 +210,10 @@ auto_hide = false             # touch the screen edge to bring the bar back
 auto_hide_delay_ms = 500
 dashboard_position = "center"  # button | left | center | right
 popup_position = "button"      # same choices; top and bottom on vertical bars
+clock_action = "dashboard"     # dashboard | calendar (a popup of its own)
 ```
 
+- Joined popups that reach the end of the bar grow out of the screen edge as well.
 - **Badges** count waiting Windows notifications per app, or the number an app puts in its title, such as `(3) Discord`. Apps that flash their taskbar button hop and bring back a hidden bar.
 - **Icon position** puts app icons on the left (or top) or in the center by moving `"tasks"` between the gaps in `modules`.
 - **Import Windows taskbar pins** copies desktop apps. Pin Store apps from their button instead.
@@ -242,6 +244,7 @@ The window preview captures the focused window locally. Notifications depend on 
 
 - **No bar on one monitor?** Exit fullscreen or set `hide_on_fullscreen = false`. Check that the monitor is enabled in the config.
 - **Two bars appear after sign-in?** Check the startup settings of any other bar you have installed.
+- **No processor temperature on the Performance page?** Windows only gives it to drivers. Caelestia reads it from MSI Afterburner (turn on **CPU temperature** under Monitoring) or Core Temp while one of them runs.
 - **No media controls or notifications?** Use an app that exposes a Windows media session. Notification access varies by Windows installation.
 - **Updating or removing Caelestia?** Disable startup first if removing it. End `caelestia-shell.exe` in Task Manager, then replace or remove the extracted folder. Settings stay in `%APPDATA%\caelestia-win`.
 

@@ -100,6 +100,7 @@ pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
         ),
         PopoutKind::Notifications => (380., content.notification_height.max(150.)),
         PopoutKind::Tasks => tasks::size(content.task_rows, content.task_preview, content.task_actions),
+        PopoutKind::Calendar => (344., 404.),
         PopoutKind::None => (0., 0.),
     }
 }
@@ -625,7 +626,7 @@ pub fn draw_popout_panel(
             }
         }
         PopoutKind::Tasks => tasks::draw(&ui, cache, snap, hover, hits)?,
-        PopoutKind::Notifications | PopoutKind::None => {}
+        PopoutKind::Calendar | PopoutKind::Notifications | PopoutKind::None => {}
     }
     Ok(())
 }

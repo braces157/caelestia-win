@@ -837,6 +837,8 @@ pub fn sample_sys_gauges_with_network(include_network: bool) -> SysGaugesState {
         cpu_name: read_cpu_name().to_string(),
         gpu_name: cached_gpu_name(),
         gpu_pct: gpu.map(|g| g.load_pct),
+        gpu_temp_c: if include_network { super::gpu::temperature() } else { None },
+        cpu_temp_c: if include_network { super::temperature::cpu() } else { None },
         gpu_mem_used_gb: gpu.map_or(0.0, |g| g.memory_used as f32 / GIB),
         gpu_mem_total_gb: gpu.map_or(0.0, |g| if g.memory_total as f32 >= 0.5 * GIB { g.memory_total as f32 / GIB } else { 0.0 }),
         net_down_bps,
