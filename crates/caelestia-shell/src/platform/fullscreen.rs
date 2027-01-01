@@ -135,6 +135,9 @@ impl FullscreenWatcher {
                         if len > 0 {
                             const SWITCHER: &str = "Shell_InputSwitchTopLevelWindow";
                             let slice = &class[..len as usize];
+                            if event == EVENT_OBJECT_SHOW && super::win_taskbar::is_hidden() && is_taskbar_class(slice) {
+                                crate::push_ui(crate::UiMsg::TaskbarShown);
+                            }
                             if slice.len() == SWITCHER.len()
                                 && slice.iter().zip(SWITCHER.bytes()).all(|(&w, b)| w == u16::from(b))
                             {
@@ -321,6 +324,10 @@ const SHELL_CLASSES: &[&str] = &[
 #[cfg(test)]
 fn shell_class(name: &str) -> bool {
     SHELL_CLASSES.contains(&name)
+}
+
+fn is_taskbar_class(name: &[u16]) -> bool {
+    ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"].iter().any(|cls| name.iter().copied().eq(cls.encode_utf16()))
 }
 
 fn shell_class_utf16(name: &[u16]) -> bool {

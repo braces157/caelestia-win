@@ -40,7 +40,7 @@ fn is_default_or_theme(color_key: &str) -> bool {
 }
 
 #[inline]
-fn logo_accent(color_key: &str, pal: &M3DarkPalette) -> Rgba {
+pub(super) fn logo_accent(color_key: &str, pal: &M3DarkPalette) -> Rgba {
     if is_default_or_theme(color_key) {
         pal.primary
     } else {

@@ -5,6 +5,8 @@
 //! outer monitor frame minus the inner desktop cutout, smoothly indented by any active
 //! attached panels (left-bar popout, top-center dashboard, right-edge OSD/session/notifs).
 
+use crate::config::BarPosition;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point2 {
     pub x: f32,
@@ -123,6 +125,38 @@ impl FrameGeometrySpec {
         }
         false
     }
+}
+
+/// Outline of a panel that grows out of a flush bar on `side`, and how far its
+/// concave corners reach past each end of `span`. The box starts at the origin,
+/// `span` plus both corners long and `depth` deep, and touches the bar with one
+/// whole edge.
+pub fn build_attached_path(side: BarPosition, span: f32, depth: f32, fillet_r: f32, panel_r: f32) -> (Vec<PathCmd>, f32) {
+    let f = fillet_r.min(depth * 0.5).max(0.0);
+    let pr = panel_r.min(depth - f).min(span * 0.45).max(0.0);
+    let (near, far, len) = (f, f + span, span + 2.0 * f);
+    // (along the bar, away from it) to panel coordinates.
+    let at = |along: f32, out: f32| match side {
+        BarPosition::Top => Point2::new(along, out),
+        BarPosition::Bottom => Point2::new(along, depth - out),
+        BarPosition::Left => Point2::new(out, along),
+        BarPosition::Right => Point2::new(depth - out, along),
+    };
+    // Two of these mirror the outline, which reverses every arc.
+    let mirrored = matches!(side, BarPosition::Bottom | BarPosition::Left);
+    let arc = |end: Point2, radius: f32, clockwise: bool| PathCmd::ArcTo { end, radius, clockwise: clockwise != mirrored };
+    let cmds = vec![
+        PathCmd::BeginOuter(at(0.0, 0.0)),
+        arc(at(near, f), f, true),
+        PathCmd::LineTo(at(near, depth - pr)),
+        arc(at(near + pr, depth), pr, false),
+        PathCmd::LineTo(at(far - pr, depth)),
+        arc(at(far, depth - pr), pr, false),
+        PathCmd::LineTo(at(far, f)),
+        arc(at(len, 0.0), f, true),
+        PathCmd::EndClosed,
+    ];
+    (cmds, f)
 }
 
 /// Builds the exact Caelestia frame + concave-fillet cutout vector commands
@@ -296,6 +330,43 @@ mod tests {
         }
         // 4 inner corners + 4 arcs per active panel (top + left + right = 12) = 16 quarter-arcs
         assert_eq!(arc_count, 16);
+    }
+
+    #[test]
+    fn attached_panels_meet_the_bar_with_a_full_edge_on_every_side() {
+        for side in [BarPosition::Top, BarPosition::Bottom, BarPosition::Left, BarPosition::Right] {
+            for depth in [0.5, 12.0, 300.0] {
+                let (cmds, f) = build_attached_path(side, 200.0, depth, 20.0, 28.0);
+                let len = 200.0 + 2.0 * f;
+                let (w, h) = if side.is_horizontal() { (len, depth) } else { (depth, len) };
+                let mut cur = Point2::new(0.0, 0.0);
+                let mut on_bar = 0;
+                for cmd in &cmds {
+                    let (p, arc) = match *cmd {
+                        PathCmd::BeginOuter(p) | PathCmd::LineTo(p) => (p, None),
+                        PathCmd::ArcTo { end, radius, clockwise } => (end, Some((radius, clockwise))),
+                        _ => continue,
+                    };
+                    assert!(p.x >= -1e-3 && p.x <= w + 1e-3 && p.y >= -1e-3 && p.y <= h + 1e-3, "{side:?} {p:?}");
+                    if let Some((radius, _)) = arc {
+                        assert!(((p.x - cur.x).abs() - radius).abs() < 1e-3 && ((p.y - cur.y).abs() - radius).abs() < 1e-3);
+                    }
+                    let out = match side {
+                        BarPosition::Top => p.y,
+                        BarPosition::Bottom => h - p.y,
+                        BarPosition::Left => p.x,
+                        BarPosition::Right => w - p.x,
+                    };
+                    on_bar += usize::from(out.abs() < 1e-3);
+                    cur = p;
+                }
+                assert_eq!(on_bar, 2, "{side:?}: both ends of the base lie on the bar");
+            }
+        }
+        // The corner by the bar curves away from the panel, the outer one around it.
+        let (cmds, _) = build_attached_path(BarPosition::Bottom, 200.0, 300.0, 20.0, 28.0);
+        assert!(matches!(cmds[1], PathCmd::ArcTo { clockwise: false, .. }));
+        assert!(matches!(cmds[3], PathCmd::ArcTo { clockwise: true, .. }));
     }
 
     #[test]

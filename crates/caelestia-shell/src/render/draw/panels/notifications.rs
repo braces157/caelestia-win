@@ -984,7 +984,7 @@ mod tests {
             gauges: &Default::default(),
             notifications: &items,
             tray_icons: &[],
-            active_icon: None,
+            tasks: &Default::default(), active_icon: None,
             active_preview: None,
             brightness_pct: 0.6,
             wifi_radio: Some(true),

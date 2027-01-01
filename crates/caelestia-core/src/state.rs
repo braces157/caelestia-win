@@ -419,6 +419,8 @@ pub enum PopoutKind {
     KeyboardLayout,
     TrayOverflow,
     Notifications,
+    /// Windows of an app button, or the buttons that do not fit.
+    Tasks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,6 +459,10 @@ pub enum ShellEvent {
     NotificationsUpdated { items: Vec<NotificationItem>, newest_toast: Option<NotificationItem> },
     TrayUpdated(Vec<TrayIconInfo>),
     WindowIconReady(WindowIcon),
+    /// Every window that belongs on a taskbar, in the order they appeared.
+    TaskWindowsUpdated(Vec<crate::tasks::TaskWindow>),
+    /// The icon of a launch target, `None` when it has none.
+    TaskIconReady { target: String, icon: Option<SharedBitmap> },
     WindowPreviewReady(WindowPreview),
     FullscreenChanged { monitor_device: String, is_fullscreen: bool },
     HotkeyTriggered(String),

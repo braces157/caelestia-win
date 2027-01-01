@@ -11,6 +11,7 @@ use std::collections::HashMap;
 pub struct ShellConfig {
     pub appearance: AppearanceConfig,
     pub bar: BarConfig,
+    pub taskbar: TaskbarConfig,
     pub monitors: HashMap<String, MonitorOverride>,
     pub interaction: InteractionConfig,
     pub hotkeys: HotkeyConfig,
@@ -145,6 +146,24 @@ str_enum!(LogoStyle {
     Apps => "apps",
 });
 
+str_enum!(TaskIndicator {
+    Dot => "dot",
+    Line => "line",
+    Pill => "pill",
+    None => "none",
+});
+
+str_enum!(MiddleClick {
+    NewWindow => "new",
+    Close => "close",
+    None => "none",
+});
+
+str_enum!(LogoAction {
+    Dashboard => "dashboard",
+    StartMenu => "start_menu",
+});
+
 str_enum!(VisualizerStyle {
     Cava => "cava",
     Mirror => "mirror",
@@ -199,11 +218,18 @@ pub struct BarConfig {
     pub width_dp: f32,
     /// Compact bar width in dp (used by default on secondary portrait monitor).
     pub compact_width_dp: f32,
+    /// Popups grow out of bars that touch the screen edge instead of floating beside them.
+    pub connected_popups: bool,
+    /// Slide the bar off screen until the pointer touches its edge. Not for the classic frame.
+    pub auto_hide: bool,
+    /// How long the bar stays after the pointer leaves it.
+    pub auto_hide_delay_ms: u64,
     /// Floating margin from screen edge in dp for floating/island/islands/pills styles.
     pub pill_gap_dp: f32,
     /// Ordered list of modules for full monitors.
     /// Supported: "logo", "workspaces", "spacer", "active_window", "media", "visualizer",
-    /// "weather", "sysmon", "tray", "clock", "notifications", "keyboard_layout", "status_icons", "power"
+    /// "weather", "sysmon", "tray", "clock", "notifications", "keyboard_layout", "status_icons", "power",
+    /// "tasks" (pinned and running apps, see `[taskbar]`)
     pub modules: Vec<String>,
     /// Ordered list of modules for compact monitors.
     pub compact_modules: Vec<String>,
@@ -252,6 +278,45 @@ pub struct BarConfig {
     pub viz_glow: bool,
     /// Collapse the standalone `visualizer` module when system audio is silent.
     pub viz_hide_when_silent: bool,
+}
+
+/// The `tasks` bar module and how the bar relates to the Windows taskbar.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskbarConfig {
+    /// Pinned apps in order: executable paths, or "shell:AppsFolder\\<app id>" for Store apps.
+    pub pinned: Vec<String>,
+    /// Button order set by dragging, as launch targets. Apps not listed follow after.
+    pub order: Vec<String>,
+    /// One button per app instead of one per window.
+    pub group: bool,
+    /// Show titles beside the icons of running apps (top and bottom bars).
+    pub show_labels: bool,
+    pub label_width_dp: f32,
+    pub icon_size_dp: f32,
+    pub spacing_dp: f32,
+    /// Running-app mark: "dot" | "line" | "pill" | "none".
+    pub indicator: String,
+    /// Color of the running mark: "theme" | "white" | "gold" | "ice" | "rose" | "violet".
+    pub mark_color: String,
+    /// Corner radius of the button behind an icon.
+    pub button_rounding_dp: f32,
+    /// How much icons grow under the pointer, like a dock (1 = not at all).
+    pub hover_zoom: f32,
+    /// Show unread counts on icons, and mark apps that ask for attention.
+    pub show_badges: bool,
+    /// Most buttons on a bar; the rest move into an overflow popup.
+    pub max_items: usize,
+    /// Each bar lists only the windows on its own monitor.
+    pub this_monitor_only: bool,
+    /// Show the window list and preview when hovering over a button.
+    pub hover_preview: bool,
+    /// Middle click on a button: "new" | "close" | "none".
+    pub middle_click: String,
+    /// Click on the bar logo: "dashboard" | "start_menu".
+    pub logo_action: String,
+    /// Hide the Windows taskbar while the bar is on. It comes back on exit.
+    pub hide_windows_taskbar: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -348,6 +413,7 @@ impl Default for ShellConfig {
         Self {
             appearance: AppearanceConfig::default(),
             bar: BarConfig::default(),
+            taskbar: TaskbarConfig::default(),
             monitors,
             interaction: InteractionConfig::default(),
             hotkeys: HotkeyConfig::default(),
@@ -410,6 +476,20 @@ impl BarConfig {
         VisualizerReactivity::parse(&self.viz_reactivity)
     }
 
+    /// The classic frame, whose border runs around the whole screen.
+    pub fn is_classic_frame(&self) -> bool {
+        self.bar_style().has_frame() && self.bar_position() == BarPosition::Left
+    }
+
+    /// Whether popups join a borderless bar. The classic frame always does this its own way.
+    pub fn popups_connect(&self) -> bool {
+        self.connected_popups && !self.is_classic_frame() && matches!(self.bar_style(), BarStyle::Edge | BarStyle::Frame)
+    }
+
+    pub fn auto_hides(&self) -> bool {
+        self.auto_hide && !self.is_classic_frame()
+    }
+
     pub fn is_island(&self) -> bool {
         !self.bar_style().has_frame()
     }
@@ -422,6 +502,9 @@ impl Default for BarConfig {
             position: "left".into(),
             width_dp: 60.0,
             compact_width_dp: 46.0,
+            connected_popups: false,
+            auto_hide: false,
+            auto_hide_delay_ms: 500,
             pill_gap_dp: 8.0,
             modules: DEFAULT_MODULES.iter().copied().map(String::from).collect(),
             compact_modules: DEFAULT_COMPACT_MODULES.iter().copied().map(String::from).collect(),
@@ -449,6 +532,45 @@ impl Default for BarConfig {
             viz_peak_hold: true,
             viz_glow: true,
             viz_hide_when_silent: false,
+        }
+    }
+}
+
+impl TaskbarConfig {
+    pub fn indicator_kind(&self) -> TaskIndicator {
+        TaskIndicator::parse(&self.indicator)
+    }
+
+    pub fn middle_click_kind(&self) -> MiddleClick {
+        MiddleClick::parse(&self.middle_click)
+    }
+
+    pub fn logo_action_kind(&self) -> LogoAction {
+        LogoAction::parse(&self.logo_action)
+    }
+}
+
+impl Default for TaskbarConfig {
+    fn default() -> Self {
+        Self {
+            pinned: Vec::new(),
+            order: Vec::new(),
+            group: true,
+            show_labels: false,
+            label_width_dp: 120.0,
+            icon_size_dp: 22.0,
+            spacing_dp: 4.0,
+            indicator: "dot".into(),
+            mark_color: "theme".into(),
+            button_rounding_dp: 8.0,
+            hover_zoom: 1.35,
+            show_badges: true,
+            max_items: 14,
+            this_monitor_only: false,
+            hover_preview: true,
+            middle_click: "new".into(),
+            logo_action: "dashboard".into(),
+            hide_windows_taskbar: false,
         }
     }
 }
@@ -574,8 +696,19 @@ impl ShellConfig {
         clamp_f32(&mut b.pill_gap_dp, bd.pill_gap_dp, 2.0, 20.0);
         b.workspace_max_icons = b.workspace_max_icons.min(8);
         b.viz_bars = b.viz_bars.clamp(4, 24);
+        b.auto_hide_delay_ms = b.auto_hide_delay_ms.min(5000);
         clamp_f32(&mut b.viz_width_dp, bd.viz_width_dp, 28.0, 180.0);
         clamp_f32(&mut b.viz_sensitivity, bd.viz_sensitivity, 0.5, 2.0);
+
+        let td = TaskbarConfig::default();
+        let t = &mut self.taskbar;
+        clamp_f32(&mut t.icon_size_dp, td.icon_size_dp, 14.0, 40.0);
+        clamp_f32(&mut t.spacing_dp, td.spacing_dp, 0.0, 16.0);
+        clamp_f32(&mut t.label_width_dp, td.label_width_dp, 40.0, 240.0);
+        clamp_f32(&mut t.button_rounding_dp, td.button_rounding_dp, 0.0, 20.0);
+        clamp_f32(&mut t.hover_zoom, td.hover_zoom, 1.0, 1.6);
+        t.max_items = t.max_items.clamp(3, 30);
+        t.order.truncate(crate::tasks::MAX_ORDER);
 
         self.interaction.hover_close_delay_ms = self.interaction.hover_close_delay_ms.min(5000);
 
@@ -607,9 +740,11 @@ impl ShellConfig {
             || framed_now != framed_next
             || self.bar.bar_position() != next.bar.bar_position()
             || self.bar.width_dp != next.bar.width_dp
+            || self.bar.auto_hides() != next.bar.auto_hides()
             || self.bar.compact_width_dp != next.bar.compact_width_dp
             || frame_geom_changed
             || a.panel_rounding_dp != b.panel_rounding_dp
+            || self.taskbar.hide_windows_taskbar != next.taskbar.hide_windows_taskbar
             || self.motionwm.outer_gap_compensation_dp != next.motionwm.outer_gap_compensation_dp
     }
 

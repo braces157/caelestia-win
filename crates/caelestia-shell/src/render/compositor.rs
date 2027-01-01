@@ -4,7 +4,10 @@
 //! The bar, workspace ink and live panel use retained Direct2D surfaces.
 //! Page snapshots are owned by the current dashboard transition.
 
+mod dock;
 mod slide;
+
+pub use dock::DockMotion;
 
 use super::dashboard::Dashboard;
 use super::draw::{BarLayers, PanelHitRegion};
@@ -27,7 +30,7 @@ use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionColorBrush, CompositionDrawingSurface, CompositionEffectBrush,
-    CompositionEffectSourceParameter, CompositionGeometry, CompositionGraphicsDevice,
+    CompositionEffectSourceParameter, CompositionGeometricClip, CompositionGeometry, CompositionGraphicsDevice,
     CompositionPath, CompositionPathGeometry, CompositionStretch, CompositionSurfaceBrush,
     Compositor, ContainerVisual, SpriteVisual,
 };
@@ -66,7 +69,8 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
 use windows_numerics::{Vector2, Vector3};
 
 use caelestia_core::color::Rgba;
-use caelestia_core::geometry::{build_frame_path, FrameGeometrySpec, PathCmd, RectF};
+use caelestia_core::config::BarPosition;
+use caelestia_core::geometry::{build_attached_path, build_frame_path, FrameGeometrySpec, PathCmd, RectF};
 
 // ============================================================================
 // WinRT Interop COM implementations
@@ -294,7 +298,10 @@ impl GraphicsEngine {
     }
 
     pub fn build_d2d_path(&self, spec: &FrameGeometrySpec) -> Result<ID2D1PathGeometry> {
-        let cmds = build_frame_path(spec);
+        self.path_from(build_frame_path(spec))
+    }
+
+    fn path_from(&self, cmds: Vec<PathCmd>) -> Result<ID2D1PathGeometry> {
         let path = unsafe { self.d2d_factory.CreatePathGeometry()? };
         let sink = unsafe { path.Open()? };
         unsafe {
@@ -409,7 +416,8 @@ impl Bleed {
         let y = (r.y - self.margin).max(0.);
         let right = (r.right() + self.margin).min(self.screen.X);
         let bottom = (r.bottom() + self.margin).min(self.screen.Y);
-        RectF::new(x, y, right - x, bottom - y)
+        // A bar that has slid off screen has nothing to blur.
+        RectF::new(x, y, (right - x).max(0.), (bottom - y).max(0.))
     }
 }
 
@@ -544,6 +552,16 @@ impl Glass {
     }
 }
 
+/// A popup that is one piece with a bar on the screen edge `side`, in screen pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttachedPanel {
+    pub side: BarPosition,
+    /// What has come out of the bar so far. Touches the bar.
+    pub region: RectF,
+    /// Where the full-size content sits.
+    pub content: RectF,
+}
+
 pub struct MonitorVisualTree {
     _target: DesktopWindowTarget,
     pub root: ContainerVisual,
@@ -558,6 +576,10 @@ pub struct MonitorVisualTree {
     panel_round: Option<CompositionRoundedRectangleGeometry>,
     panel_visual_clip: Option<CompositionRoundedRectangleGeometry>,
     panel_visual_geom_clip: Option<windows::UI::Composition::CompositionGeometricClip>,
+    /// Clips of a borderless panel's glass: floating card and joined to the bar.
+    panel_clips: Option<(CompositionGeometricClip, CompositionGeometricClip)>,
+    panel_attached: bool,
+    dock: dock::Dock,
     last_clip: RefCell<Option<(FrameGeometrySpec, RectF)>>,
     panel_brush: CompositionSurfaceBrush,
     pub tint_brush: CompositionColorBrush,
@@ -666,6 +688,17 @@ impl MonitorVisualTree {
             (None, None)
         };
         children.InsertAtTop(&panel_visual)?;
+        let panel_clips = match &panel_round {
+            Some(round) => {
+                let clips = (c.CreateGeometricClipWithGeometry(round)?, c.CreateGeometricClipWithGeometry(&frame_path)?);
+                panel_glass.group.SetClip(&clips.0)?;
+                Some(clips)
+            }
+            None => None,
+        };
+        // Above the bar and its highlights, below popups.
+        let dock_root = c.CreateContainerVisual()?;
+        children.InsertBelow(&dock_root, &panel_visual)?;
         let tray_highlight = Capsule::new(c, &root)?;
         let tray_highlight_brush = c.CreateColorBrush()?;
         tray_highlight.visual.SetBrush(&tray_highlight_brush)?;
@@ -673,6 +706,7 @@ impl MonitorVisualTree {
         Ok(Self {
             _target: target, root, panel_glass, frame_glass, pill_glass: Vec::new(), blur_brush,
             island_round, frame_path, panel_round, panel_visual_clip, panel_visual_geom_clip,
+            panel_clips, panel_attached: false, dock: dock::Dock::new(dock_root),
             last_clip: RefCell::new(None), panel_brush, tint_brush, bar_visual, bar_surface,
             bar_size: (bw, bh), viz_visual, viz_surface, viz_size: (1, 1),
             bar_origin: Vector2::new(0.0, 0.0), bar_horizontal: false, layers: BarLayers::default(),
@@ -748,6 +782,7 @@ impl MonitorVisualTree {
             self.viz_visual.SetOffset(Vector3::new(origin.X + vr.x.floor(), origin.Y + vr.y.floor(), 0.0))?;
         }
         self.indicator.visual.SetOffset(offset)?;
+        self.dock.root.SetOffset(offset)?;
         for (h, _) in &self.highlights { h.visual.SetOffset(offset)?; }
         if (dx != 0.0 || dy != 0.0) && self.panel_round.is_some() {
             for (g, r) in &mut self.frame_glass { g.shift_keep_vis(r, dx, dy)?; }
@@ -1152,6 +1187,11 @@ impl MonitorVisualTree {
             self.end_slide()?;
             return self.hide_panel_visuals();
         };
+        if self.panel_attached {
+            self.panel_attached = false;
+            if let Some((floating, _)) = &self.panel_clips { self.panel_glass.group.SetClip(floating)?; }
+            if let Some(clip) = &self.panel_visual_clip { clip.SetOffset(Vector2::new(0.0, 0.0))?; }
+        }
         self.reserve_panel((r.w, r.h))?;
         let p = progress.clamp(0.0, 1.0);
         let rad = corner_r.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
@@ -1176,6 +1216,50 @@ impl MonitorVisualTree {
             v.SetIsVisible(true)?;
         }
         self.panel_visual.SetSize(size)?;
+        self.panel_brush.SetOffset(Vector2::new(0.0, 0.0))?;
+        if let Some(slide) = &self.slide { slide.position(0.0)?; }
+        Ok(())
+    }
+
+    /// Shows a panel that grows out of the bar. The glass covers `panel.region`
+    /// plus the curves where it meets the bar; the content keeps its full size
+    /// and is uncovered as the region grows.
+    pub fn set_attached_panel(
+        &mut self, gfx: &GraphicsEngine, panel: &AttachedPanel, content_opacity: f32, fillet_r: f32, corner_r: f32,
+    ) -> Result<()> {
+        let (r, c, side) = (panel.region, panel.content, panel.side);
+        let (span, depth) = if side.is_horizontal() { (r.w, r.h) } else { (r.h, r.w) };
+        if span < 8.0 || depth < 1.0 || c.w < 1.0 || c.h < 1.0 {
+            self.end_slide()?;
+            return self.hide_panel_visuals();
+        }
+        self.reserve_panel((c.w, c.h))?;
+        let one = Vector3::new(1.0, 1.0, 1.0);
+        if !self.panel_attached {
+            self.panel_attached = true;
+            if let Some((_, attached)) = &self.panel_clips { self.panel_glass.group.SetClip(attached)?; }
+        }
+        let (cmds, f) = build_attached_path(side, span, depth, fillet_r, corner_r);
+        let path: IGeometrySource2D = D2DGeometrySource { geometry: gfx.path_from(cmds)?.cast()? }.into();
+        self.frame_path.SetPath(&CompositionPath::Create(&path)?)?;
+        self.panel_glass.group.SetScale(one)?;
+        self.panel_glass.group.SetOpacity(1.0)?;
+        self.panel_glass.place(if side.is_horizontal() {
+            RectF::new(r.x - f, r.y, r.w + 2.0 * f, r.h)
+        } else {
+            RectF::new(r.x, r.y - f, r.w, r.h + 2.0 * f)
+        })?;
+        if let Some(clip) = &self.panel_visual_clip {
+            let (x0, y0) = (r.x.max(c.x), r.y.max(c.y));
+            clip.SetOffset(Vector2::new(x0 - c.x, y0 - c.y))?;
+            clip.SetSize(Vector2::new((r.right().min(c.right()) - x0).max(0.0), (r.bottom().min(c.bottom()) - y0).max(0.0)))?;
+            clip.SetCornerRadius(Vector2::new(0.0, 0.0))?;
+        }
+        self.panel_visual.SetScale(one)?;
+        self.panel_visual.SetSize(Vector2::new(c.w, c.h))?;
+        self.panel_visual.SetOffset(Vector3::new(c.x, c.y, 0.0))?;
+        self.panel_visual.SetOpacity(content_opacity.clamp(0.0, 1.0))?;
+        self.panel_visual.SetIsVisible(true)?;
         self.panel_brush.SetOffset(Vector2::new(0.0, 0.0))?;
         if let Some(slide) = &self.slide { slide.position(0.0)?; }
         Ok(())

@@ -22,6 +22,7 @@ fn gradient(
 }
 
 mod devices;
+mod tasks;
 mod notifications;
 mod performance;
 mod settings_page;
@@ -65,6 +66,11 @@ pub struct PopoutContent {
     pub keyboard_layouts: usize,
     /// Logical height of the notifications popout when anchored to the bar.
     pub notification_height: f32,
+    /// Rows in the app button popup.
+    pub task_rows: usize,
+    pub task_preview: bool,
+    /// Whether that popup belongs to one app and so has actions.
+    pub task_actions: bool,
 }
 
 pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
@@ -93,6 +99,7 @@ pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
             TRAY_TOP + content.tray_icons.div_ceil(TRAY_COLUMNS).max(1) as f32 * TRAY_CELL + TRAY_PAD,
         ),
         PopoutKind::Notifications => (380., content.notification_height.max(150.)),
+        PopoutKind::Tasks => tasks::size(content.task_rows, content.task_preview, content.task_actions),
         PopoutKind::None => (0., 0.),
     }
 }
@@ -617,6 +624,7 @@ pub fn draw_popout_panel(
                 hits.push(PanelHitRegion { rect: ui.px(tile), action: PanelClickAction::TrayClick(i) });
             }
         }
+        PopoutKind::Tasks => tasks::draw(&ui, cache, snap, hover, hits)?,
         PopoutKind::Notifications | PopoutKind::None => {}
     }
     Ok(())

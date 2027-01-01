@@ -62,6 +62,10 @@ pub enum BarHitAction {
     ActiveWindow,
     TrayIcon(usize),
     TrayOverflow,
+    /// An app button, by `TaskItem::id`.
+    Task(String),
+    /// The app buttons that do not fit, by id.
+    TaskOverflow(Vec<String>),
     Clock,
     Weather,
     Sysmon,
@@ -95,6 +99,18 @@ pub enum PanelClickAction {
     MediaPlayPause,
     MediaNext,
     SessionAction(&'static str),
+    /// Brings a window forward.
+    TaskFocus(u64),
+    TaskClose(u64),
+    /// Closes every window of an app button.
+    TaskCloseAll(String),
+    /// Clicks an app button that is in the overflow popup.
+    TaskActivate(String),
+    TaskLaunch(String),
+    /// Pins or unpins a launch target.
+    TaskPin(String),
+    /// Copies the apps pinned to the Windows taskbar.
+    ImportPins,
     NotifDismiss(u32),
     NotifClearAll,
     TrayClick(usize),
@@ -206,6 +222,7 @@ pub struct RenderSnapshot<'a> {
     pub gauges: &'a SysGaugesState,
     pub notifications: &'a [NotificationItem],
     pub tray_icons: &'a [TrayIconInfo],
+    pub tasks: &'a caelestia_core::tasks::TaskbarState,
     pub active_icon: Option<&'a SharedBitmap>,
     pub active_preview: Option<&'a WindowPreview>,
     pub brightness_pct: f32,
@@ -637,6 +654,8 @@ pub struct RenderCache {
     /// Gradient ramps are small textures. Building one costs more than
     /// everything it fills, so each set of stops is built once.
     ramps: RefCell<Vec<(Vec<D2D1_GRADIENT_STOP>, ID2D1GradientStopCollection)>>,
+    /// App icons for the compositor while a bar with a dock is being drawn.
+    dock: RefCell<Option<Vec<DockIcon>>>,
     album: OnceCell<ID2D1Bitmap1>,
     companion: OnceCell<std::cell::RefCell<media_scene::Companion>>,
     portrait: OnceCell<ID2D1Bitmap1>,
@@ -784,6 +803,25 @@ impl RenderCache {
             crescent
         };
         Ok(self.unit_crescent.get_or_init(|| path))
+    }
+
+    /// From now until `take_dock`, app icons are collected instead of drawn.
+    pub fn begin_dock(&self) {
+        *self.dock.borrow_mut() = Some(Vec::new());
+    }
+
+    pub fn take_dock(&self) -> Vec<DockIcon> {
+        self.dock.borrow_mut().take().unwrap_or_default()
+    }
+
+    fn push_dock(&self, icon: impl FnOnce() -> DockIcon) -> bool {
+        match self.dock.borrow_mut().as_mut() {
+            Some(list) => {
+                list.push(icon());
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn clear_album(&mut self) {
@@ -937,6 +975,8 @@ pub(super) mod bar_marks;
 pub(super) mod bar_horizontal;
 pub mod bar_visualizer;
 pub mod settings_hub;
+mod task_buttons;
+pub use task_buttons::{paint_dock_icon, DockIcon};
 mod workspaces;
 use workspaces::WorkspaceInk;
 
@@ -1036,7 +1076,8 @@ fn draw_floating_card_rim(
     scale: f32,
     snap: &RenderSnapshot<'_>,
 ) -> Result<()> {
-    if (snap.config.bar.bar_style().has_frame() && snap.config.bar.bar_position() == BarPosition::Left)
+    if snap.config.bar.is_classic_frame()
+        || snap.config.bar.popups_connect()
         || w < 4.0
         || h < 4.0
     {
@@ -1191,6 +1232,14 @@ fn draw_bar_inner(
         dp(8.0) + rows as f32 * tray_item_sz + (rows.saturating_sub(1)) as f32 * tray_gap
     };
 
+    // App buttons get at most 45% of the bar; the rest go to their overflow popup.
+    let tasks = modules.iter().any(|m| m == "tasks").then(|| {
+        let mut strip = task_buttons::TaskStrip::measure(snap, device_name, inner_w, scale, false)?;
+        strip.fit(mon_h_px * 0.45);
+        Some(strip)
+    }).flatten();
+    let tasks_h = tasks.as_ref().map_or(0.0, |strip| strip.length());
+
     // Clock height (honors clock_pill & show_date toggles as well as Island mode).
     // Vertical bars stack month/day and HH/MM so narrow bars (e.g. 42 dp Island) never clip with "...".
     let use_clock_pill = snap.config.bar.clock_pill || is_island;
@@ -1240,6 +1289,7 @@ fn draw_bar_inner(
             "logo" => dp(28.0),
             "workspaces" => ws_h,
             "tray" => tray_h,
+            "tasks" => tasks_h,
             "clock" => clock_h,
             "weather" => weather_h,
             "sysmon" => sysmon_h,
@@ -1394,7 +1444,8 @@ fn draw_bar_inner(
                 unsafe { dc.FillRectangle(&rect_d2d(bar_r), &fill) };
             }
             let line_x = if matches!(pos, BarPosition::Right) { 0.5 * scale } else { bar_w_px - 0.5 * scale };
-            let div = brush(dc, pal.on_surface.with_alpha(0.12))?;
+            // A line here would cut off popups that grow out of the bar.
+            let div = brush(dc, pal.on_surface.with_alpha(if snap.config.bar.popups_connect() { 0.0 } else { 0.12 }))?;
             unsafe {
                 dc.DrawLine(Vector2::new(line_x, 0.0), Vector2::new(line_x, mon_h_px), &div, scale, None);
             }
@@ -1533,6 +1584,15 @@ fn draw_bar_inner(
                 }
                 push_hit(top, r.h, BarHitAction::ActiveWindow);
                 y += active_win_h + mod_spacing;
+            }
+            "tasks" if tasks_h > 0.0 => {
+                let Some(strip) = &tasks else { continue };
+                let (slot_h, area) = slot_for(tasks_h);
+                strip.draw(dc, fonts, cache, snap, (left_x, area.y), inner_w, scale, false, |at, len, action| {
+                    highlight(RectF::new(left_x, at, inner_w, len), pal.primary);
+                    push_hit(at, len, action);
+                })?;
+                y += slot_h + mod_spacing;
             }
             "tray" if tray_h > 0.0 => {
                 let (slot_h, pill_r) = slot_for(tray_h);

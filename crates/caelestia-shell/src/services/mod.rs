@@ -9,5 +9,6 @@ pub mod spectrum;
 pub mod startup;
 pub mod notifications;
 pub mod system;
+pub mod tasks;
 pub mod tray;
 pub mod wallpaper;

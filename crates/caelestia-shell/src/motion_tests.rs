@@ -333,7 +333,7 @@ fn visible_motion() -> Result<()> {
                 gauges: &SysGaugesState::default(),
                 notifications: &notices,
                 tray_icons: &tray,
-                active_icon: None,
+                tasks: &Default::default(), active_icon: None,
                 active_preview: Some(&preview),
                 brightness_pct: 0.7,
                 wifi_radio: Some(true),
@@ -353,7 +353,7 @@ fn visible_motion() -> Result<()> {
                     ((id / 256) * 40 + 26) as u8
                 },
             })?;
-            ShellApp::render_hosts(&mut hosts, &gfx, &fonts, &snap, dt, dt, true)?;
+            ShellApp::render_hosts(&mut hosts, &gfx, &fonts, &snap, dt, dt, true, &[])?;
             // The marker is owned by this test caller, so commit it even when
             // production render dirtiness is otherwise idle.
             gfx.commit()?;

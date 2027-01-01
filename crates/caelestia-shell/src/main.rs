@@ -13,6 +13,7 @@ mod verify;
 pub(crate) use verify::write_png;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::env;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
@@ -35,7 +36,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    EnableWindow, IsWindowEnabled, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -45,10 +46,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HTTRANSPARENT, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MA_NOACTIVATEANDEAT, MSG,
     MWMO_INPUTAVAILABLE, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, SPI_SETDESKWALLPAPER,
-    SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
     WM_INPUTLANGCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_CAPTURECHANGED, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETTINGCHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -56,16 +57,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use caelestia_core::anim::{step_all, AnimCurve, TimedAnim, WorkspaceTrailAnim};
 use caelestia_core::color::M3DarkPalette;
-use caelestia_core::config::{AppearanceConfig, BarPosition, ShellConfig};
+use caelestia_core::config::{AppearanceConfig, BarPosition, LogoAction, MiddleClick, ShellConfig, TaskbarConfig};
 use caelestia_core::geometry::{FrameGeometrySpec, PanelProtrusion, RectF};
 use caelestia_core::motionwm::MotionWmState;
 use caelestia_core::state::{
     AudioState, BatteryState, BluetoothState, KeyboardLayoutState, LockKeysState, MediaState,
-    NetworkState, NotificationItem, OsdKind, PopoutKind, ShellControlCommand, ShellEvent,
+    NetworkState, NotificationItem, OsdKind, PopoutKind, SharedBitmap, ShellControlCommand, ShellEvent,
     SysGaugesState, TrayIconInfo, WeatherState, WindowIcon, WindowPreview,
 };
 
+use caelestia_core::tasks::{
+    apply_badges, bar_changed, build_items, drag_destination, move_app, remember_order, same_app, toggle_pin, TaskDrag, TaskPopout, TaskWindow,
+    TaskbarState,
+};
+
 use crate::event_bus::{EventBus, EventSender};
+use crate::platform::win_taskbar;
 use crate::platform::appbar::{init_appbar_class, FrameAppBars};
 use crate::platform::control::{
     handle_cli_control, notify_running_instance_wake, ControlHost,
@@ -77,11 +84,11 @@ use crate::platform::instance::{
     spawn_restart_self, SingleInstanceGuard, SHUTDOWN_REQUESTED,
 };
 use crate::platform::monitors::{enumerate_monitors, MonitorDesc};
-use crate::render::compositor::{is_device_lost_err, GraphicsEngine, MonitorVisualTree};
+use crate::render::compositor::{is_device_lost_err, AttachedPanel, DockMotion, GraphicsEngine, MonitorVisualTree};
 use crate::render::dashboard::{Dashboard, SETTINGS_TAB};
 use crate::render::draw::{
     bar_visualizer::{self, VizAnimState},
-    bluetooth_rows, notification_max_scroll, notification_panel_height, wifi_rows, SPECTRUM_BANDS,
+    bluetooth_rows, notification_max_scroll, notification_panel_height, paint_dock_icon, wifi_rows, SPECTRUM_BANDS,
     RenderCache, PlaybackMotion, audio_bar_key, draw_bar_for_position, draw_dashboard_panel,
     draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel,
     settings_hub::{draw_settings_hub, SettingsHubState},
@@ -110,6 +117,7 @@ use crate::services::system::{
     spawn_brightness_service, spawn_network_and_bluetooth_services, spawn_weather_service,
     spawn_window_icons, set_keep_awake, RadioController, RadioSwitch,
 };
+use crate::services::tasks::{focused_window, open_start_menu, spawn_task_icons, spawn_task_service};
 use crate::services::tray::{
     cancel_pending_tray_start, dispatch_tray_click, explorer_tray_ready, is_tray_service_active,
     mark_cached_icons_stale, refresh_tray_icons, spawn_tray_service, stop_tray_service,
@@ -122,9 +130,13 @@ use crate::services::wallpaper::resolve_palette;
 
 #[derive(Clone, Debug)]
 enum UiMsg {
-    BarMouseMove { mon_idx: usize, x: f32, y: f32 },
+    BarMouseMove { mon_idx: usize, x: f32, y: f32, left_down: bool },
+    BarPress { mon_idx: usize, x: f32, y: f32 },
+    /// The bar lost the mouse, so a drag is over.
+    BarDragEnd,
     BarMouseLeave { mon_idx: usize },
     BarClick { mon_idx: usize, x: f32, y: f32, right: bool, double_click: bool },
+    BarMiddleClick { mon_idx: usize, x: f32, y: f32 },
     BarWheel { mon_idx: usize, x: f32, y: f32, delta: i16 },
     PanelWheel { mon_idx: usize, delta: i16 },
     TopTriggerEnter { mon_idx: usize },
@@ -136,6 +148,8 @@ enum UiMsg {
     FullscreenProbe,
     ForegroundChanged,
     WorkAreaChanged,
+    /// Explorer showed its taskbar again.
+    TaskbarShown,
     WallpaperChanged,
     BrightnessChanged { hwnd: HWND, level: u8 },
     PowerChanged,
@@ -147,8 +161,10 @@ impl UiMsg {
         matches!(
             self,
             Self::BarMouseMove { .. }
+                | Self::BarPress { .. }
                 | Self::BarMouseLeave { .. }
                 | Self::BarClick { .. }
+                | Self::BarMiddleClick { .. }
                 | Self::BarWheel { .. }
                 | Self::PanelWheel { .. }
                 | Self::TopTriggerEnter { .. }
@@ -381,7 +397,7 @@ unsafe extern "system" fn shell_wnd_proc(
             let left_down = (wparam.0 & 0x0001) != 0; // MK_LBUTTON
             track_leave(hwnd);
             match role {
-                1 => push_ui(UiMsg::BarMouseMove { mon_idx, x, y }),
+                1 => push_ui(UiMsg::BarMouseMove { mon_idx, x, y, left_down }),
                 2 => push_ui(UiMsg::TopTriggerEnter { mon_idx }),
                 3 => push_ui(UiMsg::PanelMouseMove { mon_idx, x, y, left_down }),
                 _ => {}
@@ -403,6 +419,13 @@ unsafe extern "system" fn shell_wnd_proc(
             if is_monitor_input_hidden(mon_idx) {
                 return LRESULT(0);
             }
+            if role == 1 {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                push_ui(UiMsg::BarPress { mon_idx, x, y });
+                // Keep following a drag that slips off the thin bar.
+                unsafe { SetCapture(hwnd); }
+            }
             if role == 3 {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -419,9 +442,28 @@ unsafe extern "system" fn shell_wnd_proc(
             let right = msg == WM_RBUTTONUP;
             let double_click = msg == WM_LBUTTONDBLCLK;
             match role {
-                1 => push_ui(UiMsg::BarClick { mon_idx, x, y, right, double_click }),
+                1 => {
+                    push_ui(UiMsg::BarClick { mon_idx, x, y, right, double_click });
+                    if msg == WM_LBUTTONUP {
+                        unsafe { let _ = ReleaseCapture(); }
+                    }
+                }
                 3 => push_ui(UiMsg::PanelClick { mon_idx, x, y, right, double_click }),
                 _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            if role == 1 {
+                push_ui(UiMsg::BarDragEnd);
+            }
+            return LRESULT(0);
+        }
+        WM_MBUTTONUP => {
+            if role == 1 && !is_monitor_input_hidden(mon_idx) {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                push_ui(UiMsg::BarMiddleClick { mon_idx, x, y });
             }
             return LRESULT(0);
         }
@@ -474,6 +516,7 @@ impl ModuleFlags {
     const MEDIA: u8 = 1 << 2;
     const VISUALIZER: u8 = 1 << 3;
     const NOTIFICATIONS: u8 = 1 << 4;
+    const TASKS: u8 = 1 << 5;
 
     fn from_modules(modules: &[String]) -> Self {
         let mut bits = 0u8;
@@ -484,6 +527,7 @@ impl ModuleFlags {
                 "media" => Self::MEDIA,
                 "visualizer" => Self::VISUALIZER,
                 "notifications" => Self::NOTIFICATIONS,
+                "tasks" => Self::TASKS,
                 _ => 0,
             };
         }
@@ -498,10 +542,29 @@ impl ModuleFlags {
     const fn has_sysmon(self) -> bool { (self.0 & Self::SYSMON) != 0 }
     const fn has_media(self) -> bool { (self.0 & Self::MEDIA) != 0 }
     const fn has_visualizer(self) -> bool { (self.0 & Self::VISUALIZER) != 0 }
+    const fn has_tasks(self) -> bool { (self.0 & Self::TASKS) != 0 }
     const fn has_notifications(self) -> bool { (self.0 & Self::NOTIFICATIONS) != 0 }
 }
 
+/// The left button is down on an app button.
+struct TaskPress {
+    mon_idx: usize,
+    id: String,
+    /// Pointer position along the bar when pressed.
+    from: f32,
+    /// How far into the button that is, so it does not jump to the pointer.
+    grab: f32,
+    /// Moved far enough to be a drag rather than a click.
+    dragging: bool,
+}
+
+/// What is left of a hidden bar to touch, in pixels.
+const BAR_EDGE_STRIP: i32 = 2;
+/// How long an app button hops.
+const JUMP_S: f32 = 0.95;
+
 struct FrameLayout {
+    attached: Option<AttachedPanel>,
     spec: FrameGeometrySpec,
     panel_rect: Option<RectF>,
     final_target_rect: Option<RectF>,
@@ -640,6 +703,21 @@ struct MonitorHost {
     is_fullscreen: bool,
     pending_input_reveal: bool,
     visibility_dirty: bool,
+    /// The bar slides away when unused.
+    auto_hides: bool,
+    /// Where the bar is going: off screen or not.
+    bar_hidden: bool,
+    bar_hide_at: Option<Instant>,
+    bar_revealed_at: Instant,
+    /// 0 on screen, 1 off screen.
+    hide_anim: TimedAnim,
+    /// Where the pointer is along the app icons, and how far their growth has faded in.
+    dock_target: f32,
+    dock_pos: f32,
+    dock_amount: TimedAnim,
+    dock_moving: bool,
+    /// Popup joined to the bar as last shown, for mapping clicks.
+    attached: Option<AttachedPanel>,
     bar_dirty: bool,
     panel_dirty: bool,
     clip_dirty: bool,
@@ -831,6 +909,16 @@ impl MonitorHost {
             is_fullscreen: initial_fullscreen,
             pending_input_reveal: !initial_fullscreen,
             visibility_dirty: !initial_fullscreen,
+            auto_hides: cfg.bar.auto_hides(),
+            bar_hidden: false,
+            bar_hide_at: None,
+            bar_revealed_at: Instant::now(),
+            hide_anim: TimedAnim::new(0., AnimCurve::Standard),
+            dock_target: 0.,
+            dock_pos: 0.,
+            dock_amount: TimedAnim::new(0., AnimCurve::Standard),
+            dock_moving: false,
+            attached: None,
             bar_dirty: true,
             panel_dirty: false,
             clip_dirty: true,
@@ -856,6 +944,9 @@ impl MonitorHost {
             return false;
         }
         self.bar_feedback.iter().any(|a| a.active)
+            || self.hide_anim.active
+            || self.dock_moving
+            || self.dock_amount.active
             || self.hover_fade.active
             || self.switch_anim.active
             || self.playback.active()
@@ -884,6 +975,81 @@ impl MonitorHost {
 
     fn is_animating(&self, _media_playing: bool) -> bool {
         self.is_motion_animating()
+    }
+
+    fn connects(&self, cfg: &ShellConfig) -> bool {
+        self.bar_borderless && cfg.bar.popups_connect()
+    }
+
+    /// Off screen and staying there, so nothing on the bar needs to move.
+    fn bar_out_of_sight(&self) -> bool {
+        self.bar_hidden && !self.hide_anim.active
+    }
+
+    /// How far the bar has slid toward its screen edge.
+    fn slide_bar(&mut self) -> Result<()> {
+        let far = (self.bar_w_px + 6.0 * self.desc.scale()) * self.hide_anim.value;
+        let (dx, dy) = match self.bar_pos {
+            BarPosition::Left => (-far, 0.),
+            BarPosition::Right => (far, 0.),
+            BarPosition::Top => (0., -far),
+            BarPosition::Bottom => (0., far),
+        };
+        self.tree.set_bar_placement(
+            windows_numerics::Vector2::new(self.bar_origin.0 as f32 + dx, self.bar_origin.1 as f32 + dy),
+            self.bar_pos.is_horizontal(),
+        )
+    }
+
+    /// Slides the bar in or out. While out, a thin strip at the edge waits for the pointer.
+    fn set_bar_hidden(&mut self, hidden: bool) {
+        self.bar_hide_at = None;
+        if self.bar_hidden == hidden {
+            return;
+        }
+        self.bar_hidden = hidden;
+        if hidden {
+            self.hide_anim.set_target(1., 0.30, AnimCurve::Standard);
+            self.hover_bar(None);
+            self.dock_amount.set_target(0., 0.18, AnimCurve::Standard);
+            self.pointer_in_bar = false;
+        } else {
+            self.bar_revealed_at = Instant::now();
+            self.hide_anim.set_target(0., 0.34, AnimCurve::ExpressiveDefaultSpatial);
+        }
+        let (w, h) = self.bar_surface_size;
+        let (x, y) = (self.desc.rect.left + self.bar_origin.0, self.desc.rect.top + self.bar_origin.1);
+        let rect = if hidden {
+            match self.bar_pos {
+                BarPosition::Left => (x, y, BAR_EDGE_STRIP, h),
+                BarPosition::Right => (x + w - BAR_EDGE_STRIP, y, BAR_EDGE_STRIP, h),
+                BarPosition::Top => (x, y, w, BAR_EDGE_STRIP),
+                BarPosition::Bottom => (x, y + h - BAR_EDGE_STRIP, w, BAR_EDGE_STRIP),
+            }
+        } else {
+            (x, y, w, h)
+        };
+        if self.is_fullscreen || self.pending_input_reveal {
+            // Resized while invisible; the reveal after the next frame shows it.
+            unsafe {
+                let _ = SetWindowPos(self.bar_input_hwnd, None, rect.0, rect.1, rect.2, rect.3, SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        } else {
+            show_input_hwnd(self.bar_input_hwnd, Some(rect));
+        }
+    }
+
+    /// Grows the app icons around the pointer, or lets them settle.
+    fn point_dock(&mut self, along: Option<f32>) {
+        match along {
+            Some(at) => {
+                if self.dock_amount.value < 0.02 { self.dock_pos = at; }
+                self.dock_target = at;
+                self.dock_amount.set_target(1., 0.16, AnimCurve::Standard);
+                self.dock_moving = true;
+            }
+            None => self.dock_amount.set_target(0., 0.22, AnimCurve::Standard),
+        }
     }
 
     fn hover_bar(&mut self, index: Option<usize>) {
@@ -947,12 +1113,18 @@ impl MonitorHost {
         self.panel_dirty = true;
     }
 
+    /// How close to the end of the bar a popup may sit. Joined ones need room for their corners.
+    fn popout_margin(&self, cfg: &ShellConfig) -> f32 {
+        let s = self.desc.scale();
+        if self.connects(cfg) { (cfg.appearance.border_smoothing_dp + 6.0) * s } else { 10.0 * s }
+    }
+
     fn clamped_popout_y(&self, center_y: f32, ph: f32, cfg: &ShellConfig) -> f32 {
         let s = self.desc.scale();
         let h = self.desc.height() as f32;
         if self.bar_borderless {
-            let min_y = 10.0 * s;
-            let max_y = (h - ph - 10.0 * s).max(min_y);
+            let min_y = self.popout_margin(cfg);
+            let max_y = (h - ph - min_y).max(min_y);
             return (center_y - ph * 0.5).clamp(min_y, max_y);
         }
         let inner_r = cfg.appearance.border_rounding_dp * s;
@@ -962,11 +1134,10 @@ impl MonitorHost {
         (center_y - ph * 0.5).clamp(min_y, max_y)
     }
 
-    fn clamped_popout_x(&self, center_x: f32, pw: f32) -> f32 {
-        let s = self.desc.scale();
+    fn clamped_popout_x(&self, center_x: f32, pw: f32, cfg: &ShellConfig) -> f32 {
         let w = self.desc.width() as f32;
-        let min_x = 10.0 * s;
-        let max_x = (w - pw - 10.0 * s).max(min_x);
+        let min_x = self.popout_margin(cfg);
+        let max_x = (w - pw - min_x).max(min_x);
         (center_x - pw * 0.5).clamp(min_x, max_x)
     }
 
@@ -974,12 +1145,12 @@ impl MonitorHost {
         let s = self.desc.scale();
         let w = self.desc.width() as f32;
         let h = self.desc.height() as f32;
-        let gap = if self.bar_borderless { 6.0 * s } else { 0.0 };
+        let gap = if self.bar_borderless && !self.connects(cfg) { 6.0 * s } else { 0.0 };
         match self.bar_pos {
             BarPosition::Left => (self.bar_w_px + gap, self.clamped_popout_y(center_y, ph, cfg)),
             BarPosition::Right => (w - self.bar_w_px - gap - pw, self.clamped_popout_y(center_y, ph, cfg)),
-            BarPosition::Top => (self.clamped_popout_x(center_x, pw), self.bar_w_px + gap),
-            BarPosition::Bottom => (self.clamped_popout_x(center_x, pw), h - self.bar_w_px - gap - ph),
+            BarPosition::Top => (self.clamped_popout_x(center_x, pw, cfg), self.bar_w_px + gap),
+            BarPosition::Bottom => (self.clamped_popout_x(center_x, pw, cfg), h - self.bar_w_px - gap - ph),
         }
     }
 
@@ -1020,6 +1191,10 @@ impl MonitorHost {
         let edge_inset = if borderless { 10.0 * s } else { self.border_t_px };
         let bar_gap = if borderless { 6.0 * s } else { 0.0 };
 
+        let connects = self.connects(cfg);
+        let mut attached = None;
+        // Comes in just behind the glass, so text never shows outside it.
+        let emerge = |t: f32| ((t - 0.12) / 0.55).clamp(0.0, 1.0);
         let dash_t = self.dash_anim.value.max(0.0);
         let pop_t = self.popout_anim.value.max(0.0);
         let right_t = self.right_anim.value.max(0.0);
@@ -1031,7 +1206,9 @@ impl MonitorHost {
                 BarPosition::Right => (self.border_t_px + (w - self.bar_w_px)) * 0.5,
                 BarPosition::Top | BarPosition::Bottom => w * 0.5,
             };
-            let dash_x = (cx - dash_w * 0.5).clamp(10.0 * s, (w - dash_w - 10.0 * s).max(10.0 * s));
+            let margin = self.popout_margin(cfg);
+            let dash_x = (cx - dash_w * 0.5).clamp(margin, (w - dash_w - margin).max(margin));
+            let bar_gap = if connects { 0.0 } else { bar_gap };
             let (dash_y, nd) = match self.bar_pos {
                 BarPosition::Top => (self.bar_w_px + bar_gap, (0.0, -1.0)),
                 BarPosition::Bottom => ((h - self.bar_w_px - bar_gap - target_h).max(10.0 * s), (0.0, 1.0)),
@@ -1044,6 +1221,12 @@ impl MonitorHost {
             target_size = Some((dash_w, target_h));
             let op = (dash_t * 1.4).clamp(0.0, 1.0);
             (glass_opacity, content_opacity, slide_progress, slot, from_top, nudge_dir) = (op, op, dash_t.clamp(0.0, 1.0), ActivePanelSlot::Dashboard, true, nd);
+            if connects && self.bar_pos.is_horizontal() {
+                let panel = self.attach((dash_w, target_h), dash_x + dash_w * 0.5, dash_w, target_h, dash_t);
+                panel_rect = Some(panel.region);
+                content_opacity = emerge(dash_t);
+                attached = Some(panel);
+            }
         } else if pop_t > 0.005 && self.popout_kind != PopoutKind::None {
             let (target_w, target_h) = self.popout_target_dims_px(self.popout_kind, cfg, content);
             let (morph_w, morph_h) = (self.popout_w_anim.value.max(40.0), self.popout_h_anim.value.max(40.0));
@@ -1068,6 +1251,17 @@ impl MonitorHost {
             content_opacity = glass_opacity * self.popout_content.value;
             slide_progress = pop_t.clamp(0.0, 1.0);
             slot = ActivePanelSlot::Popout;
+            if connects {
+                let (along, span, depth) = if self.bar_pos.is_horizontal() {
+                    (cur_x + morph_w * 0.5, morph_w, morph_h)
+                } else {
+                    (cur_y + morph_h * 0.5, morph_h, morph_w)
+                };
+                let panel = self.attach((target_w, target_h), along, span, depth, pop_t);
+                panel_rect = Some(panel.region);
+                content_opacity = emerge(pop_t) * self.popout_content.value;
+                attached = Some(panel);
+            }
         } else if right_t > 0.005 && self.right_mode != RightPanelMode::None {
             let (rw_dp, rh_dp, top_anchor) = match self.right_mode {
                 RightPanelMode::Osd(OsdKind::Volume | OsdKind::Microphone | OsdKind::Brightness) => (68.0, 210.0, false),
@@ -1113,7 +1307,24 @@ impl MonitorHost {
             width: w, height: h, bar_w: self.bar_w_px, border_t: self.border_t_px, inner_r, fillet_r, panel_r,
             top_dashboard: top_dash, left_popout: left_pop, right_panel: right_pan, bottom_launcher: PanelProtrusion::default(),
         };
-        FrameLayout { spec, panel_rect, final_target_rect, target_size, glass_opacity, content_opacity, slide_progress, slot, from_right, from_top, nudge_dir }
+        FrameLayout { attached, spec, panel_rect, final_target_rect, target_size, glass_opacity, content_opacity, slide_progress, slot, from_right, from_top, nudge_dir }
+    }
+
+    /// A panel `t` of the way out of the bar, centered on `along`. It starts a
+    /// little narrow and widens as it comes out.
+    fn attach(&self, (cw, ch): (f32, f32), along: f32, span: f32, depth: f32, t: f32) -> AttachedPanel {
+        let (w, h, bar) = (self.desc.width() as f32, self.desc.height() as f32, self.bar_w_px);
+        let span = span * (1.0 - 0.16 * (1.0 - t.clamp(0.0, 1.0)));
+        let depth = depth * t;
+        let from = along - span * 0.5;
+        // The content hangs on the outer edge of the region and moves with it.
+        let (region, content) = match self.bar_pos {
+            BarPosition::Top => (RectF::new(from, bar, span, depth), RectF::new(along - cw * 0.5, bar + depth - ch, cw, ch)),
+            BarPosition::Bottom => (RectF::new(from, h - bar - depth, span, depth), RectF::new(along - cw * 0.5, h - bar - depth, cw, ch)),
+            BarPosition::Left => (RectF::new(bar, from, depth, span), RectF::new(bar + depth - cw, along - ch * 0.5, cw, ch)),
+            BarPosition::Right => (RectF::new(w - bar - depth, from, depth, span), RectF::new(w - bar - depth, along - ch * 0.5, cw, ch)),
+        };
+        AttachedPanel { side: self.bar_pos, region, content }
     }
 
     // Input stays at the final HWND location to avoid resizing a layered window
@@ -1126,6 +1337,10 @@ impl MonitorHost {
         if self.bar_borderless {
             if !(self.dash_open || (self.popout_anim.to > 0.5 && self.popout_content.value > 0.5) || self.right_anim.to > 0.5) {
                 return None;
+            }
+            if let Some(panel) = &self.attached {
+                let (px, py) = (x + target.x.floor(), y + target.y.floor());
+                return panel.region.contains(px, py).then_some((px - panel.content.x, py - panel.content.y));
             }
             // Exact inverse of `set_floating_panel_bounds`: directional 8px nudge + center-anchored scale.
             if let Some((prog, nd)) = self.floating_panel_xform {
@@ -1384,6 +1599,19 @@ struct ShellApp {
     window_icons: Vec<WindowIcon>,
     icon_request: std::sync::mpsc::Sender<(String, u64)>,
     active_preview: Option<WindowPreview>,
+    /// Windows that belong on a taskbar, tracked without a window manager.
+    task_windows: Vec<TaskWindow>,
+    /// Icons by launch target; `None` while loading or when there is none.
+    task_icons: HashMap<String, Option<SharedBitmap>>,
+    task_icon_request: std::sync::mpsc::Sender<String>,
+    taskbar: TaskbarState,
+    /// The button just clicked: its popup stays away until the pointer leaves it.
+    task_hover_muted: Option<String>,
+    task_press: Option<TaskPress>,
+    /// Buttons hopping because their app starts or asks for attention.
+    task_jumps: Vec<(String, Instant)>,
+    /// Pinned apps or their order changed and are not written to the file yet.
+    pins_unsaved: bool,
     brightness_pct: f32,
     // Controllers
     motionwm_ctl: MotionWmController,
@@ -1527,6 +1755,14 @@ impl ShellApp {
             window_icons: Vec::new(),
             icon_request: spawn_window_icons(sender.clone()),
             active_preview: None,
+            task_windows: Vec::new(),
+            task_icons: HashMap::new(),
+            task_icon_request: spawn_task_icons(sender.clone()),
+            taskbar: TaskbarState::default(),
+            task_hover_muted: None,
+            task_press: None,
+            task_jumps: Vec::new(),
+            pins_unsaved: false,
             brightness_pct: 0.75,
             motionwm_ctl,
             audio_ctl,
@@ -1563,7 +1799,9 @@ impl ShellApp {
             preview_pending_hwnd: Arc::new(AtomicU64::new(0)),
             preview_worker_running: Arc::new(AtomicBool::new(false)),
         };
+        app.rebuild_tasks();
         app.rebuild_monitors()?;
+        spawn_task_service(app.bus.sender());
         Ok(app)
     }
 
@@ -1665,6 +1903,8 @@ impl ShellApp {
     fn destroy_hosts(&mut self) {
         // SHAppBarMessage must find Explorer's Shell_TrayWnd before our proxy.
         stop_tray_service();
+        self.task_press = None;
+        self.taskbar.drag = None;
         for h in self.hosts.drain(..) {
             h.destroy();
         }
@@ -1683,6 +1923,12 @@ impl ShellApp {
         self.pending_monitor_rebuild = false;
         self.pending_appbar_check = false;
         self.appbar_check = None;
+        // Our tray proxy is stopped here, so shell messages reach Explorer.
+        if self.hides_windows_taskbar() {
+            win_taskbar::hide();
+        } else {
+            win_taskbar::restore();
+        }
         if !self.bar_enabled {
             return Ok(());
         }
@@ -1727,6 +1973,10 @@ impl ShellApp {
         Ok(())
     }
 
+    fn hides_windows_taskbar(&self) -> bool {
+        self.bar_enabled && self.register_appbars && self.config.taskbar.hide_windows_taskbar
+    }
+
     fn schedule_appbar_check(&mut self) {
         if self.bar_enabled && self.register_appbars && !self.pending_appbar_check {
             self.appbar_check.get_or_insert_with(|| Instant::now() + APPBAR_SETTLE);
@@ -1747,6 +1997,7 @@ impl ShellApp {
             return;
         }
         self.pending_appbar_check = false;
+        let hide_taskbar = self.hides_windows_taskbar() && !win_taskbar::is_hidden();
         let mut missing = self.hosts.iter_mut().filter(|h| {
             let Some(bars) = &h.appbar else { return true };
             monitors.iter().find(|m| m.hmon == h.desc.hmon)
@@ -1764,13 +2015,18 @@ impl ShellApp {
         // The logon task can run before Explorer has a taskbar. Do not let
         // our proxy become the only Shell_TrayWnd in that interval.
         if explorer_tray_ready() && stop_tray_service() {
+            // At sign-in Explorer had no taskbar yet when the bar was created.
+            if hide_taskbar {
+                win_taskbar::hide();
+            }
             let bar_pos = self.config.bar.bar_position();
             for h in missing {
                 // Explorer may have discarded the registration itself. Remove
                 // any surviving edges before issuing a fresh ABM_NEW for each.
                 h.appbar = None;
                 let gap = (self.config.motionwm.outer_gap_compensation_dp * h.desc.scale()).round() as i32;
-                let primary_px = (h.bar_w_px as i32 - gap).max(1);
+                // A bar that slides away leaves the whole screen to windows.
+                let primary_px = if h.auto_hides { 0 } else { (h.bar_w_px as i32 - gap).max(1) };
                 let border_px = if h.bar_borderless { 0 } else { (h.border_t_px as i32 - gap).max(1) };
                 match FrameAppBars::register_for_position(self.hinst, &h.desc, bar_pos, primary_px, border_px) {
                     Ok(bars) => h.appbar = Some(bars),
@@ -1815,6 +2071,7 @@ impl ShellApp {
             self.input_reveal_failures = 0;
             self.device_recovery_retry_at = None;
             self.destroy_hosts();
+            win_taskbar::restore();
             cancel_pending_tray_start();
             mark_cached_icons_stale();
             self.sync_spectrum();
@@ -1877,13 +2134,16 @@ impl ShellApp {
     }
 
     fn close_all_panels(&mut self, mon_idx: usize) {
+        // A joined popup has farther to go back.
+        let connects = self.hosts.get(mon_idx).is_some_and(|h| h.connects(&self.config));
+        let (dash_s, popout_s) = if connects { (0.28, 0.26) } else { (0.22, 0.20) };
         if let Some(h) = self.hosts.get_mut(mon_idx) {
             // The dashboard is already painted. Its closing slide only moves
             // the clip and surface brush. Preserve pending real invalidations.
             h.panel_dirty |= !h.dash_open;
             h.dash_open = false;
-            h.dash_anim.set_target(0.0, 0.22, AnimCurve::Standard);
-            h.popout_anim.set_target(0.0, 0.20, AnimCurve::Standard);
+            h.dash_anim.set_target(0.0, dash_s, AnimCurve::Standard);
+            h.popout_anim.set_target(0.0, popout_s, AnimCurve::Standard);
             h.right_anim.set_target(0.0, 0.20, AnimCurve::Standard);
             h.hover_close_at = None;
             h.clip_dirty = true;
@@ -1954,6 +2214,7 @@ impl ShellApp {
             h.ram_anim.set_target(init_ram_pct, 0.25, AnimCurve::StandardDecel);
             h.disk_anim.set_target(init_disk, 0.25, AnimCurve::StandardDecel);
             h.clear_inactive_panels(true, false, false);
+            if h.bar_pos.is_horizontal() { h.set_bar_hidden(false); }
             h.dash_open = true;
             h.playback = PlaybackMotion::new(self.media.playing);
             h.render_cache.prewarm_media();
@@ -2003,6 +2264,7 @@ impl ShellApp {
             let (tw, th) = h.popout_target_dims_px(kind, cfg, content);
             let (tx, ty) = h.popout_final_origin(center_x, center_y, tw, th, cfg);
             h.switch_anim.snap(switch);
+            h.set_bar_hidden(false);
             h.clear_inactive_panels(false, true, false);
             // Let the incoming labels emerge as the shell reaches the new anchor.
             if was_open && kind != h.popout_kind {
@@ -2028,7 +2290,7 @@ impl ShellApp {
                 h.popout_w_anim.snap(tw);
                 h.popout_h_anim.snap(th);
             }
-            h.popout_anim.set_target(1.0, 0.32, AnimCurve::ExpressiveDefaultSpatial);
+            h.popout_anim.set_target(1.0, if h.connects(cfg) { 0.42 } else { 0.32 }, AnimCurve::ExpressiveDefaultSpatial);
         }
         if kind == PopoutKind::ActiveWindow
             && let Some(hwnd) = self.motionwm.focused_window.as_ref().map(|w| w.handle)
@@ -2056,6 +2318,9 @@ impl ShellApp {
             bluetooth_rows: bluetooth_rows(&self.bluetooth_devices, self.bluetooth.powered),
             keyboard_layouts: self.keyboard_layout.layouts.len(),
             notification_height: 0.0,
+            task_rows: self.taskbar.popout_rows(),
+            task_preview: self.taskbar.popout_preview().is_some(),
+            task_actions: matches!(self.taskbar.popout, Some(TaskPopout::App(_))),
         }
     }
 
@@ -2152,6 +2417,9 @@ impl ShellApp {
             return;
         }
         let old = std::mem::replace(&mut self.config, next);
+        if old.taskbar != self.config.taskbar {
+            self.rebuild_tasks();
+        }
         if old.media.preferred_players != self.config.media.preferred_players {
             self.media_ctl.set_preferred_players(self.config.media.preferred_players.clone());
         }
@@ -2258,10 +2526,13 @@ impl ShellApp {
 
     fn save_settings(&mut self) {
         self.save_at = None;
-        if self.unsaved.is_empty() && !self.reset_pending {
+        if self.unsaved.is_empty() && !self.reset_pending && !self.pins_unsaved {
             return;
         }
         let mut fields = Vec::new();
+        if self.pins_unsaved {
+            fields.extend([("taskbar", "pinned"), ("taskbar", "order")]);
+        }
         if self.reset_pending {
             fields.extend_from_slice(caelestia_core::settings::reset_defaults_fields());
         }
@@ -2282,6 +2553,7 @@ impl ShellApp {
         match save_fields(&self.config, &fields) {
             Ok(rev) => {
                 self.unsaved.clear();
+                self.pins_unsaved = false;
                 self.reset_pending = false;
                 self.save_retries = 0;
                 self.saved_config_rev = rev;
@@ -2348,6 +2620,12 @@ impl ShellApp {
         next.appearance = defaults.appearance;
         next.appearance.profile_name = profile_name;
         next.interaction = defaults.interaction;
+        // Pinned apps and their order are the user's own, not a look.
+        next.taskbar = TaskbarConfig {
+            pinned: std::mem::take(&mut next.taskbar.pinned),
+            order: std::mem::take(&mut next.taskbar.order),
+            ..defaults.taskbar
+        };
         next.media.lyrics = defaults.media.lyrics;
         self.apply_config(next);
         self.unsaved.clear();
@@ -2406,6 +2684,7 @@ impl ShellApp {
                         self.save_settings();
                         let _ = std::process::Command::new("notepad.exe").arg(config_file_path()).spawn();
                     }
+                    PanelClickAction::ImportPins => self.import_windows_pins(),
                     PanelClickAction::ResetDefaults => {
                         self.reset_bar_defaults();
                     }
@@ -2719,13 +2998,34 @@ impl ShellApp {
                 if save_revision < self.saved_config_rev { return; }
                 let mut next = *new_cfg;
                 for setting in &self.unsaved { setting.apply_fields(&mut next); }
-                if !self.unsaved.is_empty() {
+                if self.pins_unsaved {
+                    next.taskbar.pinned.clone_from(&self.config.taskbar.pinned);
+                    next.taskbar.order.clone_from(&self.config.taskbar.order);
+                }
+                if !self.unsaved.is_empty() || self.pins_unsaved {
                     self.save_retries = 0;
                     self.save_at = Some(Instant::now() + SAVE_DELAY);
                 }
                 self.apply_config(next);
             }
-            ShellEvent::MotionWmUpdated(st) => {
+            ShellEvent::TaskWindowsUpdated(windows) => {
+                self.task_windows = windows;
+                self.rebuild_tasks();
+                if !self.motionwm.connected {
+                    self.handle_shell_event(ShellEvent::MotionWmUpdated(self.motionwm.clone()));
+                }
+            }
+            ShellEvent::TaskIconReady { target, icon } => {
+                self.task_icons.insert(target, icon);
+                self.rebuild_tasks();
+                self.mark_bars_dirty(true);
+                self.mark_popout_dirty(PopoutKind::ActiveWindow);
+            }
+            ShellEvent::MotionWmUpdated(mut st) => {
+                // Without a window manager, Windows itself says what has focus.
+                if !st.connected {
+                    st.focused_window = focused_window(&self.task_windows);
+                }
                 let was_fullscreen = self.any_fullscreen();
                 let focus_changed = self.motionwm.focused_window != st.focused_window;
                 if let Some(window) = &st.focused_window {
@@ -2866,6 +3166,7 @@ impl ShellApp {
             ShellEvent::NotificationsUpdated { items, newest_toast } => {
                 let on_bar = self.any_mod_flags.has_notifications();
                 self.notifications = items;
+                self.rebuild_tasks();
                 for h in &mut self.hosts {
                     h.bar_dirty |= on_bar;
                     if h.right_mode == RightPanelMode::Notifications || h.popout_kind == PopoutKind::Notifications {
@@ -2904,6 +3205,7 @@ impl ShellApp {
             ShellEvent::WindowPreviewReady(prev) => {
                 self.active_preview = Some(prev);
                 self.mark_popout_dirty(PopoutKind::ActiveWindow);
+                self.mark_popout_dirty(PopoutKind::Tasks);
             }
             ShellEvent::FullscreenChanged { monitor_device, is_fullscreen } => {
                 let mut entered_fs = false;
@@ -2926,7 +3228,15 @@ impl ShellApp {
                     h.panel_dirty |= h.dash_open && h.dashboard.tab() == 0;
                 }
             }
-            ShellEvent::ExplorerRestarted => self.schedule_appbar_check(),
+            ShellEvent::ExplorerRestarted => {
+                // The new taskbar starts out visible. Rebuilding hides it while
+                // our tray proxy is out of the way.
+                if self.hides_windows_taskbar() {
+                    self.pending_rebuild_at = Some(Instant::now() + Duration::from_millis(1200));
+                } else {
+                    self.schedule_appbar_check();
+                }
+            }
         }
     }
 
@@ -2973,6 +3283,7 @@ impl ShellApp {
             }
             UiMsg::ForegroundChanged => self.keyboard_ctl.notify_foreground_changed(),
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
+            UiMsg::TaskbarShown => win_taskbar::reassert(),
             UiMsg::WallpaperChanged if self.config.appearance.dynamic_wallpaper => {
                 self.palette_generation = self.palette_generation.wrapping_add(1);
                 spawn_wallpaper_palette_resolve(self.config.appearance.clone(), self.bus.sender(), self.palette_generation);
@@ -2991,6 +3302,7 @@ impl ShellApp {
             // Input queued before SW_HIDE can arrive after a fullscreen probe.
             UiMsg::TopTriggerEnter { mon_idx } | UiMsg::BarMouseMove { mon_idx, .. }
             | UiMsg::BarMouseLeave { mon_idx } | UiMsg::BarClick { mon_idx, .. }
+            | UiMsg::BarMiddleClick { mon_idx, .. } | UiMsg::BarPress { mon_idx, .. }
             | UiMsg::BarWheel { mon_idx, .. } | UiMsg::PanelMouseMove { mon_idx, .. }
             | UiMsg::PanelMouseLeave { mon_idx } | UiMsg::PanelClick { mon_idx, .. }
             | UiMsg::PanelWheel { mon_idx, .. }
@@ -3000,12 +3312,19 @@ impl ShellApp {
                 if let Some(h) = self.hosts.get_mut(mon_idx) { h.dash_grace_until = None; }
             }
             UiMsg::TopTriggerEnter { .. } => {}
-            UiMsg::BarMouseMove { mon_idx, x, y } => self.handle_bar_hover(mon_idx, x, y),
+            UiMsg::BarPress { mon_idx, x, y } => self.press_task(mon_idx, x, y),
+            UiMsg::BarDragEnd => { self.end_task_drag(); }
+            UiMsg::BarMouseMove { mon_idx, x, y, left_down } => {
+                if !left_down { self.end_task_drag(); }
+                if !self.drag_task(mon_idx, x, y) { self.handle_bar_hover(mon_idx, x, y); }
+            }
             UiMsg::BarMouseLeave { mon_idx } => {
+                self.task_hover_muted = None;
                 let delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
                 if let Some(h) = self.hosts.get_mut(mon_idx) {
                     h.pointer_in_bar = false;
                     h.hover_bar(None);
+                    h.point_dock(None);
                     if !h.pointer_in_panel && (h.popout_anim.to > 0.5 || h.dash_open) {
                         h.hover_close_at = Some(Instant::now() + delay);
                     }
@@ -3024,6 +3343,7 @@ impl ShellApp {
                 }
             }
             UiMsg::BarClick { mon_idx, x, y, right, double_click } => self.handle_bar_click(mon_idx, x, y, right, double_click),
+            UiMsg::BarMiddleClick { mon_idx, x, y } => self.handle_bar_middle_click(mon_idx, x, y),
             UiMsg::PanelClick { mon_idx, x, y, right, double_click } => self.handle_panel_click(mon_idx, x, y, right, double_click),
             UiMsg::PanelWheel { mon_idx, delta } => self.handle_panel_wheel(mon_idx, delta),
             UiMsg::BarWheel { mon_idx, x, y, delta } => self.handle_bar_wheel(mon_idx, x, y, delta),
@@ -3031,7 +3351,19 @@ impl ShellApp {
     }
 
     fn handle_bar_hover(&mut self, mon_idx: usize, x: f32, y: f32) {
+        if let Some(h) = self.hosts.get_mut(mon_idx)
+            && h.auto_hides
+        {
+            if h.bar_hidden {
+                h.set_bar_hidden(false);
+                return;
+            }
+            // The pointer only came to call the bar; let it arrive before opening popups.
+            if h.bar_revealed_at.elapsed() < Duration::from_millis(220) { return; }
+        }
         let (mut trigger_popout, mut trigger_dash) = (None, false);
+        let mut trigger_task = None;
+        let mut over_task = None;
         let close_delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
         if let Some(h) = self.hosts.get_mut(mon_idx) {
             h.pointer_in_bar = true;
@@ -3041,6 +3373,15 @@ impl ShellApp {
                 if !hr.rect.contains(x, y) { continue; }
                 found_idx = Some(i);
                 trigger_dash = horizontal && self.config.interaction.hover_dashboard && matches!(hr.action, BarHitAction::Clock);
+                over_task = match &hr.action {
+                    BarHitAction::Task(id) => Some(TaskPopout::App(id.clone())),
+                    BarHitAction::TaskOverflow(ids) => Some(TaskPopout::Overflow(ids.clone())),
+                    _ => None,
+                };
+                if self.config.interaction.hover_popouts && self.config.taskbar.hover_preview {
+                    let muted = matches!(&hr.action, BarHitAction::Task(id) if self.task_hover_muted.as_ref() == Some(id));
+                    trigger_task = over_task.clone().filter(|_| !muted).map(|t| (t, ox + hr.center_x(), oy + hr.center_y));
+                }
                 if self.config.interaction.hover_popouts {
                     let kind = match hr.action {
                         BarHitAction::ActiveWindow => Some(PopoutKind::ActiveWindow),
@@ -3053,7 +3394,7 @@ impl ShellApp {
                 }
                 break;
             }
-            if trigger_popout.is_some() || trigger_dash {
+            if trigger_popout.is_some() || trigger_dash || trigger_task.is_some() {
                 h.hover_close_at = None;
             } else if h.popout_anim.to > 0.5 && !h.pointer_in_panel {
                 let in_span = h.panel_rect.is_some_and(|pr| if horizontal {
@@ -3064,8 +3405,15 @@ impl ShellApp {
                 if !in_span && h.hover_close_at.is_none() { h.hover_close_at = Some(Instant::now() + close_delay); }
             }
             h.hover_bar(found_idx);
+            h.point_dock(over_task.is_some().then_some(if horizontal { x } else { y }));
         }
-        if trigger_dash {
+        // Leaving the clicked button lets its popup open on hover again.
+        if !matches!((&over_task, &self.task_hover_muted), (Some(TaskPopout::App(id)), Some(muted)) if id == muted) {
+            self.task_hover_muted = None;
+        }
+        if let Some((popout, cx, cy)) = trigger_task {
+            self.open_task_popout(mon_idx, popout, cx, cy);
+        } else if trigger_dash {
             self.open_dashboard(mon_idx);
             if let Some(h) = self.hosts.get_mut(mon_idx) { h.dash_grace_until = Some(Instant::now() + Duration::from_millis(650)); }
         } else if let Some((kind, cx, cy)) = trigger_popout {
@@ -3125,6 +3473,16 @@ impl ShellApp {
     }
 
     fn handle_bar_click(&mut self, mon_idx: usize, x: f32, y: f32, right: bool, double_click: bool) {
+        if let Some(h) = self.hosts.get_mut(mon_idx)
+            && h.bar_hidden
+        {
+            h.set_bar_hidden(false);
+            return;
+        }
+        // Letting go after a drag drops the button; it is not a click.
+        if !right && !double_click && self.end_task_drag() {
+            return;
+        }
         let Some(h) = self.hosts.get(mon_idx) else { return };
         let (mon_rect, bar_origin) = (h.desc.rect, h.bar_origin);
         let Some(hr) = h.bar_hits.iter().find(|hr| hr.rect.contains(x, y)).cloned() else {
@@ -3134,6 +3492,19 @@ impl ShellApp {
         let (ax, ay) = (bar_origin.0 as f32 + hr.center_x(), bar_origin.1 as f32 + hr.center_y);
         match hr.action {
             BarHitAction::Logo if right => self.open_settings_window(mon_idx),
+            BarHitAction::Logo if self.config.taskbar.logo_action_kind() == LogoAction::StartMenu => {
+                self.close_all_panels(mon_idx);
+                open_start_menu();
+            }
+            BarHitAction::Task(id) if right => self.toggle_task_popout(mon_idx, TaskPopout::App(id), ax, ay),
+            // Releasing the button sends the second click of a double click.
+            BarHitAction::Task(_) if double_click => {}
+            BarHitAction::Task(id) => {
+                self.close_all_panels(mon_idx);
+                self.click_task(&id);
+                self.task_hover_muted = Some(id);
+            }
+            BarHitAction::TaskOverflow(ids) => self.toggle_task_popout(mon_idx, TaskPopout::Overflow(ids), ax, ay),
             BarHitAction::Logo => self.trigger_action_on(mon_idx, "dashboard"),
             BarHitAction::Workspace(ws) => self.motionwm_ctl.focus_workspace(&ws),
             BarHitAction::ActiveWindow => self.toggle_popout(mon_idx, PopoutKind::ActiveWindow, ax, ay),
@@ -3155,6 +3526,247 @@ impl ShellApp {
             BarHitAction::Power => self.trigger_action_on(mon_idx, "session"),
             BarHitAction::Status(_) => {}
         }
+    }
+
+    fn handle_bar_middle_click(&mut self, mon_idx: usize, x: f32, y: f32) {
+        let Some(h) = self.hosts.get(mon_idx) else { return };
+        let Some(BarHitAction::Task(id)) = h.bar_hits.iter().find(|hr| hr.rect.contains(x, y)).map(|hr| hr.action.clone()) else { return };
+        let Some(item) = self.taskbar.item(&id) else { return };
+        match self.config.taskbar.middle_click_kind() {
+            MiddleClick::NewWindow => services::tasks::launch(&item.target),
+            MiddleClick::Close => if let Some(w) = item.windows.iter().max_by_key(|w| w.last_focus) { services::tasks::close(w.hwnd) },
+            MiddleClick::None => return,
+        }
+        self.close_all_panels(mon_idx);
+        self.task_hover_muted = Some(id);
+    }
+
+    fn press_task(&mut self, mon_idx: usize, x: f32, y: f32) {
+        self.end_task_drag();
+        let Some(h) = self.hosts.get(mon_idx) else { return };
+        let Some(hr) = h.bar_hits.iter().find(|hr| hr.rect.contains(x, y)) else { return };
+        let BarHitAction::Task(id) = &hr.action else { return };
+        // Without a launch target there is nothing to remember the place by.
+        if !self.taskbar.item(id).is_some_and(|item| item.can_pin()) {
+            return;
+        }
+        let (from, start) = if h.bar_pos.is_horizontal() { (x, hr.rect.x) } else { (y, hr.rect.y) };
+        self.task_press = Some(TaskPress { mon_idx, id: id.clone(), from, grab: from - start, dragging: false });
+    }
+
+    /// Follows the pointer with a pressed app button. Returns false when none is being dragged.
+    fn drag_task(&mut self, mon_idx: usize, x: f32, y: f32) -> bool {
+        let Some(press) = self.task_press.as_mut().filter(|p| p.mon_idx == mon_idx) else { return false };
+        let Some(h) = self.hosts.get_mut(mon_idx) else { return false };
+        let horizontal = h.bar_pos.is_horizontal();
+        let pointer = if horizontal { x } else { y };
+        let started = !press.dragging;
+        if started && (pointer - press.from).abs() < 6.0 * h.desc.scale() {
+            return false;
+        }
+        press.dragging = true;
+        let buttons: Vec<(&str, f32)> = h.bar_hits.iter().filter_map(|hr| match &hr.action {
+            BarHitAction::Task(id) => Some((id.as_str(), if horizontal { hr.center_x() } else { hr.center_y })),
+            _ => None,
+        }).collect();
+        let middles: Vec<f32> = buttons.iter().map(|b| b.1).collect();
+        let neighbour = buttons.iter().position(|b| b.0 == press.id).and_then(|from| {
+            let to = drag_destination(&middles, from, pointer);
+            (to != from).then(|| (buttons[to].0.to_string(), to > from))
+        });
+        let id = press.id.clone();
+        self.taskbar.drag = Some(TaskDrag { id: id.clone(), device: h.desc.device_name.clone(), start: pointer - press.grab });
+        h.bar_dirty = true;
+        h.hover_bar(None);
+        h.point_dock(None);
+        if started {
+            self.close_all_panels(mon_idx);
+        }
+        if let Some((other, after)) = neighbour
+            && let (Some(item), Some(other)) = (self.taskbar.item(&id), self.taskbar.item(&other))
+        {
+            let (target, other) = (item.target.clone(), other.target.clone());
+            let items = std::mem::take(&mut self.taskbar.items);
+            let moved = move_app(&mut self.config.taskbar.order, &items, &target, &other, after);
+            self.taskbar.items = items;
+            if moved {
+                self.apps_changed();
+            }
+        }
+        true
+    }
+
+    /// Drops a dragged button where it is. Returns whether there was a drag.
+    fn end_task_drag(&mut self) -> bool {
+        let Some(press) = self.task_press.take() else { return false };
+        if !press.dragging {
+            return false;
+        }
+        self.taskbar.drag = None;
+        self.task_hover_muted = Some(press.id);
+        self.mark_bars_dirty(true);
+        true
+    }
+
+    /// Recomputes the app buttons and asks for icons not loaded yet.
+    fn rebuild_tasks(&mut self) {
+        let targets = self.config.taskbar.pinned.iter().chain(self.task_windows.iter().map(|w| &w.target));
+        for target in targets {
+            if !target.is_empty() && !self.task_icons.contains_key(target) {
+                self.task_icons.insert(target.clone(), None);
+                let _ = self.task_icon_request.send(target.clone());
+            }
+        }
+        let mut items = build_items(&self.task_windows, &self.config.taskbar, &self.task_icons);
+        if self.config.taskbar.show_badges {
+            apply_badges(&mut items, self.notifications.iter().map(|n| n.app_name.as_str()));
+            let calling: Vec<String> = items.iter()
+                .filter(|i| i.wants_attention() && !self.taskbar.item(&i.id).is_some_and(|old| old.wants_attention()))
+                .map(|i| i.id.clone()).collect();
+            if !calling.is_empty() {
+                for id in calling { self.jump(id); }
+                // Show who is calling, then go away again.
+                for h in self.hosts.iter_mut().filter(|h| h.auto_hides && h.bar_hidden) {
+                    h.set_bar_hidden(false);
+                    h.bar_hide_at = Some(Instant::now() + Duration::from_millis(2600));
+                }
+            }
+        }
+        if items == self.taskbar.items {
+            return;
+        }
+        let was = (self.taskbar.popout_rows(), self.taskbar.popout_preview());
+        let redraw = bar_changed(&self.taskbar.items, &items, self.config.taskbar.show_labels);
+        self.taskbar.items = items;
+        if self.any_mod_flags.has_tasks() {
+            self.mark_bars_dirty(redraw);
+        }
+        if !self.popout_open(PopoutKind::Tasks) {
+            return;
+        }
+        // The app closed and is not pinned, so its button is gone.
+        if matches!(self.taskbar.popout, Some(TaskPopout::App(_))) && self.taskbar.popout_item().is_none() {
+            for i in 0..self.hosts.len() {
+                if self.hosts[i].popout_kind == PopoutKind::Tasks { self.close_all_panels(i); }
+            }
+        } else {
+            self.mark_popout_dirty(PopoutKind::Tasks);
+            let now = (self.taskbar.popout_rows(), self.taskbar.popout_preview());
+            if was != now {
+                self.refit_popout(PopoutKind::Tasks);
+                if let Some(hwnd) = now.1 { self.request_window_preview(hwnd); }
+            }
+        }
+    }
+
+    /// Activates, minimizes, cycles or starts the app behind a button.
+    fn click_task(&mut self, id: &str) {
+        let Some(item) = self.taskbar.item(id) else { return };
+        match item.windows.as_slice() {
+            [] => {
+                services::tasks::launch(&item.target);
+                self.jump(id.to_string());
+            }
+            [only] if only.focused && !only.minimized => services::tasks::minimize(only.hwnd),
+            _ => if let Some(window) = item.next_window() { services::tasks::activate(window.hwnd) },
+        }
+    }
+
+    fn jump(&mut self, id: String) {
+        self.task_jumps.retain(|(other, _)| *other != id);
+        self.task_jumps.push((id, Instant::now()));
+        for h in &mut self.hosts { h.dock_moving = true; }
+    }
+
+    /// Slides unused bars away.
+    fn check_auto_hide(&mut self, now: Instant) {
+        if !self.hosts.iter().any(|h| h.auto_hides && !h.bar_hidden && !h.is_fullscreen) {
+            return;
+        }
+        let mut pt = POINT::default();
+        // Without a position (the lock screen, say) leave the bar alone.
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let delay = Duration::from_millis(self.config.bar.auto_hide_delay_ms);
+        for h in self.hosts.iter_mut().filter(|h| h.auto_hides && !h.bar_hidden && !h.is_fullscreen) {
+            let (x, y) = (pt.x - h.desc.rect.left - h.bar_origin.0, pt.y - h.desc.rect.top - h.bar_origin.1);
+            let inside = x >= 0 && y >= 0 && x < h.bar_surface_size.0 && y < h.bar_surface_size.1;
+            let busy = inside || h.dash_open || h.popout_anim.to > 0.5 || h.pending_input_reveal
+                || (h.right_anim.to > 0.5 && matches!(h.right_mode, RightPanelMode::Session | RightPanelMode::Notifications))
+                || self.task_press.as_ref().is_some_and(|p| p.mon_idx == h.mon_idx);
+            if busy {
+                h.bar_hide_at = None;
+            } else if now >= *h.bar_hide_at.get_or_insert(now + delay) {
+                h.set_bar_hidden(true);
+            }
+        }
+    }
+
+    fn open_task_popout(&mut self, mon_idx: usize, popout: TaskPopout, center_x: f32, center_y: f32) {
+        let same = self.taskbar.popout.as_ref() == Some(&popout);
+        let open = self.hosts.get(mon_idx).is_some_and(|h| h.popout_kind == PopoutKind::Tasks && h.popout_anim.to > 0.5);
+        if open && same {
+            if let Some(h) = self.hosts.get_mut(mon_idx) { h.hover_close_at = None; }
+            return;
+        }
+        self.taskbar.popout = Some(popout);
+        if open {
+            // Slide the open popup over to the next button.
+            if let Some(h) = self.hosts.get_mut(mon_idx) {
+                (h.popout_center_x, h.popout_center_y) = (center_x, center_y);
+                h.popout_opened_at = Instant::now();
+                h.hovered_panel_idx = None;
+                h.hover_close_at = None;
+            }
+            self.refit_popout(PopoutKind::Tasks);
+        } else {
+            self.open_popout_at(mon_idx, PopoutKind::Tasks, center_x, center_y);
+        }
+        if let Some(hwnd) = self.taskbar.popout_preview() {
+            self.request_window_preview(hwnd);
+        }
+    }
+
+    fn toggle_task_popout(&mut self, mon_idx: usize, popout: TaskPopout, x: f32, y: f32) {
+        let close = self.taskbar.popout.as_ref() == Some(&popout) && self.hosts.get(mon_idx).is_some_and(|h| {
+            h.popout_kind == PopoutKind::Tasks && h.popout_anim.to > 0.5 && h.popout_opened_at.elapsed().as_millis() > 450
+        });
+        // Hovering has usually opened it already; then a right click must not close it.
+        if close && !self.config.taskbar.hover_preview {
+            self.close_all_panels(mon_idx);
+        } else {
+            self.task_hover_muted = None;
+            self.open_task_popout(mon_idx, popout, x, y);
+        }
+    }
+
+    /// Changes the pinned apps.
+    fn set_pins(&mut self, change: impl FnOnce(&mut Vec<String>) -> bool) {
+        if !change(&mut self.config.taskbar.pinned) {
+            return;
+        }
+        self.apps_changed();
+    }
+
+    /// Shows a changed pin or order now and writes it to the config shortly after.
+    fn apps_changed(&mut self) {
+        self.pins_unsaved = true;
+        self.save_retries = 0;
+        self.save_at = Some(Instant::now() + SAVE_DELAY);
+        self.rebuild_tasks();
+        if let Some(win) = &mut self.settings_window { win.mark_dirty(); }
+    }
+
+    fn import_windows_pins(&mut self) {
+        let found = services::tasks::windows_taskbar_pins();
+        self.set_pins(|pins| {
+            let before = pins.len();
+            for target in found {
+                if !pins.iter().any(|p| same_app(p, &target)) { pins.push(target); }
+            }
+            pins.len() != before
+        });
     }
 
     fn handle_panel_wheel(&mut self, mon_idx: usize, delta: i16) {
@@ -3337,6 +3949,22 @@ impl ShellApp {
             }
             PanelClickAction::RestartShell => self.request_restart(),
             PanelClickAction::ExitShell => self.request_exit(),
+            PanelClickAction::TaskFocus(hwnd) => { self.close_all_panels(mon_idx); services::tasks::activate(hwnd); }
+            PanelClickAction::TaskClose(hwnd) => services::tasks::close(hwnd),
+            PanelClickAction::TaskCloseAll(id) => {
+                self.close_all_panels(mon_idx);
+                if let Some(item) = self.taskbar.item(&id) {
+                    for window in &item.windows { services::tasks::close(window.hwnd); }
+                }
+            }
+            PanelClickAction::TaskActivate(id) => { self.close_all_panels(mon_idx); self.click_task(&id); }
+            PanelClickAction::TaskLaunch(target) => { self.close_all_panels(mon_idx); services::tasks::launch(&target); }
+            PanelClickAction::TaskPin(target) => {
+                // Pinning must not move the button out from under the pointer.
+                remember_order(&mut self.config.taskbar.order, &self.taskbar.items);
+                self.set_pins(|pins| toggle_pin(pins, &target));
+            }
+            PanelClickAction::ImportPins => self.import_windows_pins(),
             PanelClickAction::SelectKeyboardLayout(hkl) => self.keyboard_ctl.select_layout(hkl),
             PanelClickAction::SettingsNav(_) | PanelClickAction::CloseSettings
             | PanelClickAction::ResetDefaults | PanelClickAction::OpenExternalUrl(_) => {}
@@ -3441,6 +4069,7 @@ impl ShellApp {
                             BarHitAction::ActiveWindow => h.popout_kind == PopoutKind::ActiveWindow,
                             BarHitAction::TrayOverflow => h.popout_kind == PopoutKind::TrayOverflow,
                             BarHitAction::Notifications => h.popout_kind == PopoutKind::Notifications,
+                            BarHitAction::Task(_) | BarHitAction::TaskOverflow(_) => h.popout_kind == PopoutKind::Tasks,
                             BarHitAction::Status(k) => k == h.popout_kind,
                             _ => false,
                         });
@@ -3492,6 +4121,7 @@ impl ShellApp {
                 }
             }
         }
+        self.check_auto_hide(now);
         if need_gauge_refresh {
             self.last_gauge_sample = now;
             let _ = self.gauge_request.try_send((false, need_network));
@@ -3549,9 +4179,13 @@ impl ShellApp {
             gauges: &self.gauges,
             notifications: &self.notifications,
             tray_icons: &self.tray_icons,
-            active_icon: self.motionwm.focused_window.as_ref()
-                .and_then(|w| self.window_icons.iter().find(|i| i.matches(w)))
-                .map(|i| &i.bgra),
+            tasks: &self.taskbar,
+            active_icon: self.motionwm.focused_window.as_ref().and_then(|w| {
+                // Store apps all run in the same host process; the taskbar knows their own icon.
+                let own = self.task_windows.iter().find(|t| t.hwnd == w.handle)
+                    .and_then(|t| self.task_icons.get(&t.target)).and_then(Option::as_ref);
+                own.or_else(|| self.window_icons.iter().find(|i| i.matches(w)).map(|i| &i.bgra))
+            }),
             active_preview: self.active_preview.as_ref(),
             brightness_pct: self.brightness_pct,
             wifi_radio: self.wifi_radio,
@@ -3572,8 +4206,16 @@ impl ShellApp {
         };
 
         let viz_dt = viz_elapsed.as_secs_f32().clamp(0.001, 0.05);
+        // Two hops that die out. The last frame still lists them, to land exactly.
+        let reach = self.config.taskbar.icon_size_dp * 0.42;
+        let jumps: Vec<(String, f32)> = self.task_jumps.iter().map(|(id, since)| {
+            let t = (now.duration_since(*since).as_secs_f32() / JUMP_S).min(1.0);
+            (id.clone(), reach * (t * std::f32::consts::TAU).sin().abs() * (1.0 - t))
+        }).collect();
+        self.task_jumps.retain(|(_, since)| now.duration_since(*since).as_secs_f32() < JUMP_S);
         let (any_animating, any_viz_animating, painted_viz) =
-            Self::render_hosts(&mut self.hosts, &self.gfx, &self.fonts, &snap, dt, viz_dt, bar_viz_due)?;
+            Self::render_hosts(&mut self.hosts, &self.gfx, &self.fonts, &snap, dt, viz_dt, bar_viz_due, &jumps)?;
+        let any_animating = any_animating || !self.task_jumps.is_empty();
         if painted_viz {
             self.last_bar_media_frame = now;
         }
@@ -3592,7 +4234,7 @@ impl ShellApp {
         }
         // After rendering, which is what notices a dashboard has closed.
         self.sync_spectrum();
-        if self.active_preview.is_some() && !self.hosts.iter().any(|h| h.popout_kind == PopoutKind::ActiveWindow) {
+        if self.active_preview.is_some() && !self.hosts.iter().any(|h| matches!(h.popout_kind, PopoutKind::ActiveWindow | PopoutKind::Tasks)) {
             self.active_preview = None;
         }
         Ok((any_animating, any_viz_animating))
@@ -3600,7 +4242,7 @@ impl ShellApp {
 
     fn render_hosts(
         hosts: &mut [MonitorHost], gfx: &GraphicsEngine, fonts: &FontEngine,
-        snap: &RenderSnapshot<'_>, dt: f32, viz_dt: f32, bar_viz_due: bool,
+        snap: &RenderSnapshot<'_>, dt: f32, viz_dt: f32, bar_viz_due: bool, jumps: &[(String, f32)],
     ) -> Result<(bool, bool, bool)> {
         let mut any_animating = false;
         let mut any_viz_animating = false;
@@ -3615,12 +4257,20 @@ impl ShellApp {
             let bar_was_dirty = h.bar_dirty;
             let mut bar_motion = h.bar_dirty;
             let mut tray_motion = false;
+            let mut dock_motion = h.bar_dirty;
             let mut opacity_changed = false;
             let mut update_left = 0;
             if dt > 0.0 {
                 for channel in &mut h.bar_feedback {
                     bar_motion |= channel.step(dt);
                 }
+                if h.hide_anim.step(dt) {
+                    h.slide_bar()?;
+                    dock_motion = true;
+                }
+                dock_motion |= h.dock_amount.step(dt) || h.dock_moving || !jumps.is_empty();
+                let gap = h.dock_target - h.dock_pos;
+                h.dock_pos += gap * (1.0 - (-dt / 0.045).exp());
                 if h.dash_anim.step(dt) {
                     h.clip_dirty = true;
                 }
@@ -3685,7 +4335,7 @@ impl ShellApp {
                 h.active_toast = None;
             }
 
-            needs_commit |= bar_motion || h.clip_dirty || h.panel_dirty || opacity_changed || tray_motion;
+            needs_commit |= bar_motion || dock_motion || h.clip_dirty || h.panel_dirty || opacity_changed || tray_motion;
             if h.bar_dirty {
                 let (_, _, compact, mods) =
                     snap.config.resolved_monitor(&h.desc.device_name, h.desc.is_portrait());
@@ -3703,11 +4353,16 @@ impl ShellApp {
                 let ws_trail = &mut h.ws_trail;
                 let bar_hits = &mut h.bar_hits;
                 let cache = &h.render_cache;
+                cache.begin_dock();
                 h.tree.draw_bar_with(fonts, |dc, off, layers| {
                     draw_bar_for_position(
                         dc, off, fonts, cache, snap, dev_name, surf_w as f32, surf_h as f32, scale, compact, mods,
                         ws_trail, Some(layers), bar_hits,
                     )
+                })?;
+                let zoom = snap.config.taskbar.hover_zoom;
+                h.tree.set_dock(gfx, cache.take_dock(), zoom, h.bar_pos.is_horizontal(), |dc, off, icon, dst| {
+                    paint_dock_icon(dc, off, fonts, cache, snap, icon, dst)
                 })?;
                 if h.bar_hits.len() != prev_hits {
                     h.hovered_bar_idx = None;
@@ -3720,13 +4375,21 @@ impl ShellApp {
                 h.tree.move_bar(gfx, &h.ws_trail, &h.bar_feedback)?;
             }
 
+            if dock_motion {
+                let gliding = h.tree.move_dock(h.bar_pos, &DockMotion {
+                    pointer: h.dock_pos, amount: h.dock_amount.value, zoom: snap.config.taskbar.hover_zoom,
+                    dt: dt.max(0.001), jumps,
+                })?;
+                h.dock_moving = gliding || (h.dock_amount.value > 0.01 && (h.dock_target - h.dock_pos).abs() > 0.3);
+            }
+
             // Dedicated tiny visualizer overlay (never triggers bar_dirty or full-bar repaints).
             let has_standalone_viz = h.mod_flags.has_visualizer();
             let viz_signal_live = snap.media.playing || (has_standalone_viz && has_audio_energy);
             let hide_silent_cfg = has_standalone_viz && snap.config.bar.viz_hide_when_silent;
             let viz_waiting_hide = hide_silent_cfg && h.viz_state.is_audible();
             let viz_active = viz_signal_live || !h.viz_state.is_settled_silent() || viz_waiting_hide;
-            let viz_has_rect = h.tree.has_viz_rect();
+            let viz_has_rect = h.tree.has_viz_rect() && !h.bar_out_of_sight();
             let viz_needs_step = (viz_has_rect && (viz_active || bar_was_dirty))
                 || (hide_silent_cfg && (viz_waiting_hide || !h.viz_state.is_settled_silent()));
             if viz_needs_step && (bar_viz_due || bar_was_dirty) {
@@ -3794,27 +4457,34 @@ impl ShellApp {
                     bluetooth_rows: bluetooth_rows(snap.bluetooth_devices, snap.bluetooth.powered),
                     keyboard_layouts: snap.keyboard_layout.layouts.len(),
                     notification_height: h.notification_height,
+                    task_rows: snap.tasks.popout_rows(),
+                    task_preview: snap.tasks.popout_preview().is_some(),
+                    task_actions: matches!(snap.tasks.popout, Some(TaskPopout::App(_))),
                 };
                 let FrameLayout {
-                    spec, panel_rect, final_target_rect, target_size: target_sz,
+                    attached, spec, panel_rect, final_target_rect, target_size: target_sz,
                     glass_opacity, content_opacity, slide_progress: slide_prog,
                     slot, from_right, from_top, nudge_dir,
                 } = h.compute_frame_spec(snap.config, content);
                 let target_changed = h.panel_target_size != target_sz;
                 if h.bar_borderless {
-                    if h.clip_dirty || h.panel_rect != panel_rect || target_changed || opacity_changed {
+                    if h.clip_dirty || h.panel_rect != panel_rect || h.attached != attached || target_changed || opacity_changed {
                         h.clip_dirty = false;
+                        h.attached = attached;
                         h.panel_rect = panel_rect;
                         h.panel_target_size = target_sz;
                         h.floating_panel_xform = panel_rect.map(|_| (slide_prog, nudge_dir));
-                        h.tree.set_floating_panel_bounds(
-                            panel_rect,
-                            slide_prog,
-                            glass_opacity,
-                            content_opacity,
-                            nudge_dir,
-                            spec.panel_r,
-                        )?;
+                        match &attached {
+                            Some(panel) => h.tree.set_attached_panel(gfx, panel, content_opacity, spec.fillet_r, spec.panel_r)?,
+                            None => h.tree.set_floating_panel_bounds(
+                                panel_rect,
+                                slide_prog,
+                                glass_opacity,
+                                content_opacity,
+                                nudge_dir,
+                                spec.panel_r,
+                            )?,
+                        }
                         if target_changed {
                             update_left = 0;
                             h.panel_dirty = true;
@@ -3975,6 +4645,9 @@ impl ShellApp {
         for h in &self.hosts {
             if h.bar_dirty || h.is_animating(self.media.playing) {
                 return 0;
+            }
+            if h.auto_hides && !h.bar_hidden && !h.is_fullscreen {
+                wait = wait.min(150);
             }
             for dl in [h.hover_close_at, h.osd_close_at, h.toast_close_at].into_iter().flatten() {
                 let rem = dl.saturating_duration_since(now).as_millis() as u32;
@@ -4164,6 +4837,7 @@ impl ShellApp {
         self.close_settings_window();
         self.save_settings();
         self.destroy_hosts();
+        win_taskbar::restore();
         cancel_pending_tray_start();
         Ok(self.restart_requested)
     }
@@ -4278,6 +4952,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cli_args: Vec<String> = env::args().collect();
+    if let [_, flag, pid] = cli_args.as_slice()
+        && flag == win_taskbar::GUARD_FLAG
+    {
+        if let Ok(pid) = pid.parse() { win_taskbar::run_guard(pid); }
+        return Ok(());
+    }
     if let Some(result) = services::startup::handle_cli(&cli_args) {
         if let Err(err) = result {
             let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("Error: {err}\n").as_bytes());

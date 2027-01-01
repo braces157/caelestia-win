@@ -1,0 +1,159 @@
+//! Opt-in hiding of the Windows taskbar while the bar is on.
+//!
+//! Explorer keeps running: the AppBar and tray code depend on it. The user's
+//! original auto-hide state is written to a marker file before anything
+//! changes, and a small guard process puts the taskbar back if the shell dies.
+
+use std::mem::size_of;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, IsWindowVisible, ShowWindowAsync, SW_HIDE, SW_SHOWNA,
+};
+
+use crate::services::config_watch::config_dir;
+use crate::services::tray::find_explorer_tray;
+
+pub const GUARD_FLAG: &str = "--taskbar-guard";
+
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+static GUARDED: AtomicBool = AtomicBool::new(false);
+
+fn marker_path() -> PathBuf {
+    config_dir().join("windows-taskbar.state")
+}
+
+/// `<pid that hid it> <original ABM state>`
+fn parse_marker(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.split_whitespace();
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+fn read_marker() -> Option<(u32, u32)> {
+    parse_marker(&std::fs::read_to_string(marker_path()).ok()?)
+}
+
+fn taskbars() -> Vec<HWND> {
+    let mut found: Vec<HWND> = find_explorer_tray(HWND::default()).into_iter().collect();
+    let mut last = None;
+    while let Ok(hwnd) = unsafe { FindWindowExW(None, last, w!("Shell_SecondaryTrayWnd"), None) } {
+        if hwnd.is_invalid() {
+            break;
+        }
+        found.push(hwnd);
+        last = Some(hwnd);
+    }
+    found
+}
+
+fn appbar_state(set: Option<u32>) -> u32 {
+    let mut data = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: find_explorer_tray(HWND::default()).unwrap_or_default(),
+        ..Default::default()
+    };
+    unsafe {
+        match set {
+            Some(state) => {
+                data.lParam = LPARAM(state as isize);
+                SHAppBarMessage(ABM_SETSTATE, &mut data) as u32
+            }
+            None => SHAppBarMessage(ABM_GETSTATE, &mut data) as u32,
+        }
+    }
+}
+
+/// Hides every Explorer taskbar. Call it while our tray proxy is stopped, so
+/// the shell message reaches Explorer.
+pub fn hide() {
+    if taskbars().is_empty() {
+        return; // Explorer is still starting; registering the AppBars tries again.
+    }
+    // A marker left by a crash holds the real original state; keep it.
+    let original = read_marker().map_or_else(|| appbar_state(None), |(_, state)| state);
+    let _ = std::fs::create_dir_all(config_dir());
+    if std::fs::write(marker_path(), format!("{} {original}", std::process::id())).is_err() {
+        return; // Without a record there would be no safe way back.
+    }
+    if !GUARDED.load(Ordering::Acquire) {
+        let guard = std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).args([GUARD_FLAG, &std::process::id().to_string()]).spawn());
+        if guard.is_err() {
+            let _ = std::fs::remove_file(marker_path());
+            return;
+        }
+        GUARDED.store(true, Ordering::Release);
+    }
+    HIDDEN.store(true, Ordering::Release);
+    // Auto-hide gives its strip of the work area back.
+    appbar_state(Some(original | ABS_AUTOHIDE));
+    reassert();
+}
+
+/// Explorer shows its taskbar again for some events; hide it once more.
+pub fn reassert() {
+    if !HIDDEN.load(Ordering::Acquire) {
+        return;
+    }
+    for hwnd in taskbars() {
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+pub fn is_hidden() -> bool {
+    HIDDEN.load(Ordering::Acquire)
+}
+
+/// Puts the taskbar back as it was, if this or an earlier run hid it.
+pub fn restore() {
+    HIDDEN.store(false, Ordering::Release);
+    let Some((_, original)) = read_marker() else { return };
+    let bars = taskbars();
+    if bars.is_empty() {
+        return; // Keep the marker until there is a taskbar to restore.
+    }
+    for hwnd in bars {
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
+        }
+    }
+    appbar_state(Some(original));
+    let _ = std::fs::remove_file(marker_path());
+}
+
+/// Body of the guard process: waits for the shell to end, then cleans up after
+/// it unless it already did, or a newer shell has taken over.
+pub fn run_guard(pid: u32) {
+    unsafe {
+        if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(process, INFINITE);
+            let _ = windows::Win32::Foundation::CloseHandle(process);
+        }
+    }
+    if read_marker().is_some_and(|(owner, _)| owner == pid) {
+        restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_marker;
+
+    #[test]
+    fn marker_needs_both_the_owner_and_the_state() {
+        assert_eq!(parse_marker("1234 2"), Some((1234, 2)));
+        assert_eq!(parse_marker("1234"), None);
+        assert_eq!(parse_marker("x 1"), None);
+    }
+}
