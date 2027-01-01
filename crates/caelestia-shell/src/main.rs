@@ -113,6 +113,7 @@ use crate::services::system::{
 use crate::services::tray::{
     cancel_pending_tray_start, dispatch_tray_click, explorer_tray_ready, is_tray_service_active,
     mark_cached_icons_stale, refresh_tray_icons, spawn_tray_service, stop_tray_service,
+    update_tray_icon_rects,
 };
 use crate::services::wallpaper::resolve_palette;
 
@@ -3140,8 +3141,16 @@ impl ShellApp {
             BarHitAction::TrayOverflow => self.toggle_popout(mon_idx, PopoutKind::TrayOverflow, ax, ay),
             BarHitAction::Notifications => self.toggle_popout(mon_idx, PopoutKind::Notifications, ax, ay),
             BarHitAction::TrayIcon(idx) => if let Some(ic) = self.tray_icons.get(idx) {
-                let pt = POINT { x: mon_rect.left + bar_origin.0 + x as i32, y: mon_rect.top + bar_origin.1 + y as i32 };
-                dispatch_tray_click(ic, pt, right, double_click);
+                let ox = mon_rect.left + bar_origin.0;
+                let oy = mon_rect.top + bar_origin.1;
+                let pt = POINT { x: ox + x as i32, y: oy + y as i32 };
+                let icon_rect = (
+                    ox + hr.rect.x.floor() as i32,
+                    oy + hr.rect.y.floor() as i32,
+                    ox + hr.rect.right().ceil() as i32,
+                    oy + hr.rect.bottom().ceil() as i32,
+                );
+                dispatch_tray_click(ic, pt, icon_rect, right, double_click);
             },
             BarHitAction::Clock => self.trigger_action_on(mon_idx, if right { "notifications" } else { "dashboard" }),
             BarHitAction::Status(k) if right && k == PopoutKind::Audio => self.audio_ctl.toggle_mute(),
@@ -3222,7 +3231,17 @@ impl ShellApp {
             PanelClickAction::SessionAction(act) => { self.close_all_panels(mon_idx); perform_session_action(act); }
             PanelClickAction::NotifDismiss(id) => { if is_toast { self.close_all_panels(mon_idx); } self.notif_ctl.dismiss(id); }
             PanelClickAction::NotifClearAll => self.notif_ctl.clear_all(),
-            PanelClickAction::TrayClick(idx) => if let Some(ic) = self.tray_icons.get(idx) { dispatch_tray_click(ic, screen_pt, right, double_click); },
+            PanelClickAction::TrayClick(idx) => if let Some(ic) = self.tray_icons.get(idx) {
+                let ox = h.desc.rect.left + panel_origin.x.floor() as i32;
+                let oy = h.desc.rect.top + panel_origin.y.floor() as i32;
+                let icon_rect = (
+                    ox + hr.rect.x.floor() as i32,
+                    oy + hr.rect.y.floor() as i32,
+                    ox + hr.rect.right().ceil() as i32,
+                    oy + hr.rect.bottom().ceil() as i32,
+                );
+                dispatch_tray_click(ic, screen_pt, icon_rect, right, double_click);
+            },
             PanelClickAction::DashTab(tab) if tab == SETTINGS_TAB => self.open_settings_window(mon_idx),
             PanelClickAction::DashTab(tab) => {
                 let (mut entered_media, mut entered_perf) = (false, false);
@@ -3712,6 +3731,34 @@ impl ShellApp {
                 if h.bar_hits.len() != prev_hits {
                     h.hovered_bar_idx = None;
                     h.bar_feedback.clear();
+                }
+                let ox = h.desc.rect.left + h.bar_origin.0;
+                let oy = h.desc.rect.top + h.bar_origin.1;
+                let to_screen_rect = |r: RectF| (
+                    ox + r.x.floor() as i32,
+                    oy + r.y.floor() as i32,
+                    ox + r.right().ceil() as i32,
+                    oy + r.bottom().ceil() as i32,
+                );
+                let mut tray_rects = Vec::new();
+                let mut tray_anchor = None;
+                for hr in &h.bar_hits {
+                    match hr.action {
+                        BarHitAction::TrayIcon(idx) => {
+                            if let Some(ic) = snap.tray_icons.get(idx) {
+                                let sr = to_screen_rect(hr.rect);
+                                tray_rects.push((ic.hwnd, ic.uid, sr));
+                                tray_anchor.get_or_insert(sr);
+                            }
+                        }
+                        BarHitAction::TrayOverflow => {
+                            tray_anchor = Some(to_screen_rect(hr.rect));
+                        }
+                        _ => {}
+                    }
+                }
+                if !tray_rects.is_empty() || tray_anchor.is_some() {
+                    update_tray_icon_rects(&tray_rects, tray_anchor);
                 }
                 h.bar_dirty = false;
             }

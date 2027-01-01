@@ -46,6 +46,10 @@ use crate::event_bus::EventSender;
 use caelestia_core::state::{SharedBitmap, ShellEvent, TrayIconInfo};
 
 const SHELL_TRAY_SIGNATURE: u32 = 0x3475_3423;
+const SHELL_TRAY_NOTIFY_ICON_DATA: usize = 1;
+const SHELL_TRAY_GET_RECT_DATA: usize = 3;
+const TRAY_GET_RECT_POS: u32 = 1;
+const TRAY_GET_RECT_SIZE: u32 = 2;
 /// `SHEnableServiceObject` and `SHLoadInProc` send this to the taskbar. wParam
 /// is the sender's process ID and lParam a shell shared-memory block that was
 /// allocated straight into the receiving process, which here is this proxy.
@@ -96,6 +100,20 @@ struct ShellTrayDataHeader {
     dwMessage: u32,
 }
 
+/// Wire payload `shell32!Shell_NotifyIconGetRect` sends in `WM_COPYDATA` (`dwData == 3`).
+/// `dwMessage == 1` queries `(left, top)` and `dwMessage == 2` queries `(width, height)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinNotifyIconIdentifier {
+    dwMagic: u32,
+    dwMessage: u32,
+    cbSize: u32,
+    dwPadding: u32,
+    hWnd: u32,
+    uID: u32,
+    guidItem: GUID,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TrayKey {
     Guid(u128),
@@ -106,6 +124,7 @@ enum TrayKey {
 struct TrayEntry {
     guid: Option<u128>,
     stale: bool,
+    rect: Option<(i32, i32, i32, i32)>,
     info: TrayIconInfo,
 }
 
@@ -164,6 +183,7 @@ static TRAY_COPYDATA_COUNT: AtomicU32 = AtomicU32::new(0);
 static ZORDER_LIMITER: Mutex<BroadcastLimiter> = Mutex::new(BroadcastLimiter::new());
 static STALE_RECONCILE_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 static MARK_STALE_ON_STOP: AtomicBool = AtomicBool::new(false);
+static LAST_TRAY_ANCHOR: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 // A full event queue must not make a dropped update look like a duplicate
 // on the next tray message.
 static TRAY_RETRY: AtomicBool = AtomicBool::new(false);
@@ -310,6 +330,7 @@ where
                 TrayEntry {
                     guid,
                     stale: false,
+                    rect: None,
                     info: TrayIconInfo {
                         hwnd,
                         uid,
@@ -385,6 +406,70 @@ where
             }
         }
         _ => false,
+    }
+}
+
+fn pack_point_lresult(x: i32, y: i32) -> LRESULT {
+    let lo = (x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as u32;
+    let hi = (y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as u32;
+    LRESULT(((hi << 16) | lo) as i32 as isize)
+}
+
+fn resolve_tray_rect_query(
+    entries: &HashMap<TrayKey, TrayEntry>,
+    fallback: Option<(i32, i32, i32, i32)>,
+    raw: &[u8],
+) -> Option<LRESULT> {
+    if raw.len() < size_of::<WinNotifyIconIdentifier>() {
+        return None;
+    }
+    let req = unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const WinNotifyIconIdentifier) };
+    if req.dwMagic != SHELL_TRAY_SIGNATURE {
+        return None;
+    }
+    let hwnd = sign_extend_handle(req.hWnd) as usize;
+    let guid_u128 = req.guidItem.to_u128();
+    let guid = (guid_u128 != 0).then_some(guid_u128);
+    let key = find_existing_key(entries, hwnd, req.uID, guid)?;
+    let (l, t, r, b) = entries.get(&key)?.rect.or(fallback)?;
+    match req.dwMessage {
+        TRAY_GET_RECT_POS => Some(pack_point_lresult(l, t)),
+        TRAY_GET_RECT_SIZE => Some(pack_point_lresult((r - l).max(1), (b - t).max(1))),
+        _ => None,
+    }
+}
+
+/// Records the live screen-space rects of tray icons rendered on Caelestia's bar so
+/// `Shell_NotifyIconGetRect` queries from apps like `tray-icon` (Discord, Tauri, etc.) succeed.
+pub fn update_tray_icon_rects(
+    rects: &[(usize, u32, (i32, i32, i32, i32))],
+    fallback_anchor: Option<(i32, i32, i32, i32)>,
+) {
+    if let Ok(mut g) = map().lock() {
+        for &(hwnd, uid, rect) in rects {
+            if let Some(key) = find_existing_key(&g, hwnd, uid, None)
+                && let Some(entry) = g.get_mut(&key)
+            {
+                entry.rect = Some(rect);
+            }
+        }
+    }
+    if let Some(anchor) = fallback_anchor
+        && let Ok(mut fb) = LAST_TRAY_ANCHOR.lock()
+    {
+        *fb = Some(anchor);
+    }
+}
+
+fn record_clicked_icon_rect(icon: &TrayIconInfo, rect: (i32, i32, i32, i32)) {
+    if let Ok(mut g) = map().lock()
+        && let Some(key) = find_existing_key(&g, icon.hwnd, icon.uid, None)
+        && let Some(entry) = g.get_mut(&key)
+    {
+        entry.rect = Some(rect);
+    }
+    if let Ok(mut fb) = LAST_TRAY_ANCHOR.lock() {
+        *fb = Some(rect);
     }
 }
 
@@ -916,7 +1001,18 @@ unsafe extern "system" fn tray_wnd_proc(
             return LRESULT(0);
         }
         let cds = unsafe { std::ptr::read_unaligned(lparam.0 as *const COPYDATASTRUCT) };
-        if cds.dwData == 1
+        if cds.dwData == SHELL_TRAY_GET_RECT_DATA && !cds.lpData.is_null() {
+            let raw = unsafe {
+                std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
+            };
+            let fallback = LAST_TRAY_ANCHOR.lock().ok().and_then(|fb| *fb);
+            if let Ok(g) = map().lock()
+                && let Some(res) = resolve_tray_rect_query(&g, fallback, raw)
+            {
+                return res;
+            }
+        }
+        if cds.dwData == SHELL_TRAY_NOTIFY_ICON_DATA
             && !cds.lpData.is_null()
             && cds.cbData as usize >= size_of::<ShellTrayDataHeader>() + offset_of!(NotifyIconData32W, szTip)
         {
@@ -1273,11 +1369,18 @@ pub fn stop_tray_service() -> bool {
     PROXY_STATE.load(Ordering::Acquire) == IDLE
 }
 
-pub fn dispatch_tray_click(icon: &TrayIconInfo, screen_pt: POINT, right_click: bool, double_click: bool) {
+pub fn dispatch_tray_click(
+    icon: &TrayIconInfo,
+    screen_pt: POINT,
+    icon_rect: (i32, i32, i32, i32),
+    right_click: bool,
+    double_click: bool,
+) {
     let target = HWND(icon.hwnd as *mut _);
     if !unsafe { IsWindow(Some(target)) }.as_bool() || icon.callback_msg == 0 {
         return;
     }
+    record_clicked_icon_rect(icon, icon_rect);
     unsafe {
         let _ = SetCursorPos(screen_pt.x, screen_pt.y);
         // Grant foreground rights even when invoked from a WS_EX_NOACTIVATE bar/panel window:
@@ -1707,5 +1810,77 @@ mod tests {
             t0 + RECONCILE_SETTLE
         ));
         assert!(map.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn win_notify_icon_identifier_layout_matches_windows_abi() {
+        assert_eq!(size_of::<WinNotifyIconIdentifier>(), 40);
+        assert_eq!(offset_of!(WinNotifyIconIdentifier, dwMagic), 0);
+        assert_eq!(offset_of!(WinNotifyIconIdentifier, dwMessage), 4);
+        assert_eq!(offset_of!(WinNotifyIconIdentifier, cbSize), 8);
+        assert_eq!(offset_of!(WinNotifyIconIdentifier, dwPadding), 12);
+        assert_eq!(offset_of!(WinNotifyIconIdentifier, hWnd), 16);
+        assert_eq!(offset_of!(WinNotifyIconIdentifier, uID), 20);
+        assert_eq!(offset_of!(WinNotifyIconIdentifier, guidItem), 24);
+    }
+
+    #[test]
+    fn tray_rect_query_returns_pos_and_size_for_guid_and_hwnd_uid_including_negative_coords() {
+        let mut g = HashMap::new();
+        let guid = GUID::from_u128(0x11223344_5566_7788_99aa_bbccddeeff00);
+        let mut nid: NotifyIconData32W = unsafe { zeroed() };
+        nid.hWnd = 0x8C04EC;
+        nid.uID = 1001;
+        nid.uFlags = NIF_GUID | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = 6002;
+        nid.guidItem = guid;
+        set_tip(&mut nid, "Discord");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&nid, size_of::<NotifyIconData32W>()), 16508, |_| None));
+
+        // Negative left coordinate on a secondary monitor to the left of primary.
+        let rect = (-1040, 1870, -1012, 1898);
+        let key = find_existing_key(&g, 0x8C04EC, 1001, None).unwrap();
+        g.get_mut(&key).unwrap().rect = Some(rect);
+
+        let query = |dw_message: u32, hwnd: u32, uid: u32, guid_item: GUID| {
+            let req = WinNotifyIconIdentifier {
+                dwMagic: SHELL_TRAY_SIGNATURE,
+                dwMessage: dw_message,
+                cbSize: 32,
+                dwPadding: 0,
+                hWnd: hwnd,
+                uID: uid,
+                guidItem: guid_item,
+            };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(&req as *const _ as *const u8, size_of::<WinNotifyIconIdentifier>())
+            };
+            resolve_tray_rect_query(&g, None, bytes)
+        };
+
+        // Mirrors shell32!Shell_NotifyIconGetRect unpacking: left/top from msg 1, width/height from msg 2.
+        let unpack = |pos: LRESULT, sz: LRESULT| {
+            let p = pos.0 as u32;
+            let s = sz.0 as u32;
+            let left = (p & 0xFFFF) as u16 as i16 as i32;
+            let top = ((p >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let width = (s & 0xFFFF) as u16 as i16 as i32;
+            let height = ((s >> 16) & 0xFFFF) as u16 as i16 as i32;
+            (left, top, left + width, top + height)
+        };
+
+        // Lookup by GUID (with hWnd/uID zeroed, as Shell_NotifyIconGetRect allows)
+        let pos_guid = query(TRAY_GET_RECT_POS, 0, 0, guid).unwrap();
+        let sz_guid = query(TRAY_GET_RECT_SIZE, 0, 0, guid).unwrap();
+        assert_ne!(sz_guid.0, 0);
+        assert_eq!(unpack(pos_guid, sz_guid), rect);
+
+        // Lookup by (hWnd, uID) without GUID
+        let pos_hwnd = query(TRAY_GET_RECT_POS, 0x8C04EC, 1001, GUID::zeroed()).unwrap();
+        let sz_hwnd = query(TRAY_GET_RECT_SIZE, 0x8C04EC, 1001, GUID::zeroed()).unwrap();
+        assert_eq!(unpack(pos_hwnd, sz_hwnd), rect);
+
+        // Unknown icon returns None so proxy forwards to Explorer
+        assert!(query(TRAY_GET_RECT_POS, 0x9999, 1, GUID::zeroed()).is_none());
     }
 }
