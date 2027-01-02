@@ -93,6 +93,7 @@ fn visible_motion() -> Result<()> {
         .map(|i| TrayIconInfo {
             hwnd: 0,
             uid: i,
+            guid: None,
             pid: 0,
             callback_msg: 0,
             version: 0,

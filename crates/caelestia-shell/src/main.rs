@@ -111,8 +111,9 @@ use crate::services::system::{
     spawn_window_icons, set_keep_awake, RadioController, RadioSwitch,
 };
 use crate::services::tray::{
-    cancel_pending_tray_start, dispatch_tray_click, explorer_tray_ready, is_tray_service_active,
-    mark_cached_icons_stale, refresh_tray_icons, spawn_tray_service, stop_tray_service,
+    cancel_pending_tray_start, clear_tray_host_rects, dispatch_tray_click, explorer_tray_ready,
+    is_tray_service_active, mark_cached_icons_stale, refresh_tray_icons, remove_tray_host_rects,
+    spawn_tray_service, stop_tray_service, update_tray_icon_rects,
 };
 use crate::services::wallpaper::resolve_palette;
 
@@ -513,6 +514,75 @@ struct FrameLayout {
     from_right: bool,
     from_top: bool,
     nudge_dir: (f32, f32),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PanelContentXform {
+    /// Borderless floating panel: directional 8px nudge + center-anchored scale around `reveal`.
+    Floating { reveal: RectF, xform: Option<(f32, (f32, f32))> },
+    /// Framed panel attached to the bar border: clipped to `reveal` with brush offset `(dx, dy)`.
+    Framed { reveal: RectF, brush_offset: (f32, f32) },
+}
+
+impl PanelContentXform {
+    fn input_to_content(self, input_target: RectF, x: f32, y: f32) -> Option<(f32, f32)> {
+        match self {
+            Self::Floating { reveal, xform } => {
+                let mut u = x + input_target.x.floor() - reveal.x;
+                let mut v = y + input_target.y.floor() - reveal.y;
+                // Exact inverse of `set_floating_panel_bounds`: directional 8px nudge + center-anchored scale.
+                if let Some((prog, nd)) = xform {
+                    let p = prog.clamp(0.0, 1.0);
+                    let s = 0.93 + 0.07 * p;
+                    let nudge = 8.0 * (1.0 - p);
+                    let (cx, cy) = (reveal.w * 0.5, reveal.h * 0.5);
+                    u = cx + (u - nd.0 * nudge - cx) / s;
+                    v = cy + (v - nd.1 * nudge - cy) / s;
+                }
+                RectF::new(0., 0., reveal.w, reveal.h).contains(u, v).then_some((u, v))
+            }
+            Self::Framed { reveal, brush_offset: (dx, dy) } => {
+                let u = x + input_target.x.floor() - reveal.x;
+                let v = y + input_target.y.floor() - reveal.y;
+                if !RectF::new(0., 0., reveal.w, reveal.h).contains(u, v) {
+                    return None;
+                }
+                Some((u - dx, v - dy))
+            }
+        }
+    }
+
+    fn content_rect_to_screen(self, mon_rect: RECT, rect: RectF) -> (i32, i32, i32, i32) {
+        let (x0, y0, x1, y1) = match self {
+            Self::Floating { reveal, xform: Some((prog, nd)) } => {
+                let p = prog.clamp(0.0, 1.0);
+                let s = 0.93 + 0.07 * p;
+                let nudge = 8.0 * (1.0 - p);
+                let (cx, cy) = (reveal.w * 0.5, reveal.h * 0.5);
+                let tx = |u: f32| reveal.x + nd.0 * nudge + cx + (u - cx) * s;
+                let ty = |v: f32| reveal.y + nd.1 * nudge + cy + (v - cy) * s;
+                (tx(rect.x), ty(rect.y), tx(rect.right()), ty(rect.bottom()))
+            }
+            Self::Floating { reveal, xform: None } => (
+                reveal.x + rect.x,
+                reveal.y + rect.y,
+                reveal.x + rect.right(),
+                reveal.y + rect.bottom(),
+            ),
+            Self::Framed { reveal, brush_offset: (dx, dy) } => (
+                reveal.x + rect.x + dx,
+                reveal.y + rect.y + dy,
+                reveal.x + rect.right() + dx,
+                reveal.y + rect.bottom() + dy,
+            ),
+        };
+        (
+            mon_rect.left + x0.floor() as i32,
+            mon_rect.top + y0.floor() as i32,
+            mon_rect.left + x1.ceil() as i32,
+            mon_rect.top + y1.ceil() as i32,
+        )
+    }
 }
 
 fn point_in_edge_strip(bar_pos: BarPosition, r: RectF, lx: f32, ly: f32, mon_w: f32, mon_h: f32, pad: f32) -> bool {
@@ -1116,39 +1186,37 @@ impl MonitorHost {
         FrameLayout { spec, panel_rect, final_target_rect, target_size, glass_opacity, content_opacity, slide_progress, slot, from_right, from_top, nudge_dir }
     }
 
-    // Input stays at the final HWND location to avoid resizing a layered window
-    // every frame. Map pointer coordinates back through the displayed brush.
-    fn panel_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+    fn panel_content_xform(&self) -> Option<(RectF, PanelContentXform)> {
         let target = self.panel_input_target?;
         let reveal = self.panel_rect?;
-        let mut u = x + target.x.floor() - reveal.x;
-        let mut v = y + target.y.floor() - reveal.y;
         if self.bar_borderless {
             if !(self.dash_open || (self.popout_anim.to > 0.5 && self.popout_content.value > 0.5) || self.right_anim.to > 0.5) {
                 return None;
             }
-            // Exact inverse of `set_floating_panel_bounds`: directional 8px nudge + center-anchored scale.
-            if let Some((prog, nd)) = self.floating_panel_xform {
-                let p = prog.clamp(0.0, 1.0);
-                let s = 0.93 + 0.07 * p;
-                let nudge = 8.0 * (1.0 - p);
-                let (cx, cy) = (reveal.w * 0.5, reveal.h * 0.5);
-                u = cx + (u - nd.0 * nudge - cx) / s;
-                v = cy + (v - nd.1 * nudge - cy) / s;
-            }
-            return RectF::new(0., 0., reveal.w, reveal.h).contains(u, v).then_some((u, v));
+            return Some((target, PanelContentXform::Floating { reveal, xform: self.floating_panel_xform }));
         }
-        if !RectF::new(0., 0., reveal.w, reveal.h).contains(u, v) {
-            return None;
-        }
-        if self.dash_open {
-            v += self.panel_target_size?.1 * (1. - self.dash_anim.value.clamp(0., 1.));
+        let brush_offset = if self.dash_open {
+            (0.0, -self.panel_target_size?.1 * (1.0 - self.dash_anim.value.clamp(0.0, 1.0)))
         } else if self.popout_anim.to > 0.5 && self.popout_content.value > 0.5 {
-            u += target.w * (1. - self.popout_anim.value.clamp(0., 1.));
-        } else if self.right_anim.to < 0.5 {
+            (-target.w * (1.0 - self.popout_anim.value.clamp(0.0, 1.0)), 0.0)
+        } else if self.right_anim.to >= 0.5 {
+            (0.0, 0.0)
+        } else {
             return None;
-        }
-        Some((u, v))
+        };
+        Some((target, PanelContentXform::Framed { reveal, brush_offset }))
+    }
+
+    // Input stays at the final HWND location to avoid resizing a layered window
+    // every frame. Map pointer coordinates back through the displayed brush.
+    fn panel_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (target, xform) = self.panel_content_xform()?;
+        xform.input_to_content(target, x, y)
+    }
+
+    fn panel_rect_to_screen(&self, rect: RectF) -> Option<(i32, i32, i32, i32)> {
+        let (_, xform) = self.panel_content_xform()?;
+        Some(xform.content_rect_to_screen(self.desc.rect, rect))
     }
 
     fn sync_panel_input_hwnd(&self, rect: Option<RectF>) {
@@ -1198,6 +1266,7 @@ impl MonitorHost {
         if fs {
             self.pending_input_reveal = false;
             set_monitor_input_hidden(self.mon_idx, true);
+            remove_tray_host_rects(self.mon_idx);
             hide_input_hwnd(self.bar_input_hwnd);
             hide_input_hwnd(self.top_trigger_hwnd);
             hide_input_hwnd(self.panel_input_hwnd);
@@ -1665,6 +1734,7 @@ impl ShellApp {
     fn destroy_hosts(&mut self) {
         // SHAppBarMessage must find Explorer's Shell_TrayWnd before our proxy.
         stop_tray_service();
+        clear_tray_host_rects();
         for h in self.hosts.drain(..) {
             h.destroy();
         }
@@ -3140,8 +3210,16 @@ impl ShellApp {
             BarHitAction::TrayOverflow => self.toggle_popout(mon_idx, PopoutKind::TrayOverflow, ax, ay),
             BarHitAction::Notifications => self.toggle_popout(mon_idx, PopoutKind::Notifications, ax, ay),
             BarHitAction::TrayIcon(idx) => if let Some(ic) = self.tray_icons.get(idx) {
-                let pt = POINT { x: mon_rect.left + bar_origin.0 + x as i32, y: mon_rect.top + bar_origin.1 + y as i32 };
-                dispatch_tray_click(ic, pt, right, double_click);
+                let ox = mon_rect.left + bar_origin.0;
+                let oy = mon_rect.top + bar_origin.1;
+                let pt = POINT { x: ox + x as i32, y: oy + y as i32 };
+                let icon_rect = (
+                    ox + hr.rect.x.floor() as i32,
+                    oy + hr.rect.y.floor() as i32,
+                    ox + hr.rect.right().ceil() as i32,
+                    oy + hr.rect.bottom().ceil() as i32,
+                );
+                dispatch_tray_click(mon_idx, ic, pt, icon_rect, right, double_click);
             },
             BarHitAction::Clock => self.trigger_action_on(mon_idx, if right { "notifications" } else { "dashboard" }),
             BarHitAction::Status(k) if right && k == PopoutKind::Audio => self.audio_ctl.toggle_mute(),
@@ -3222,7 +3300,11 @@ impl ShellApp {
             PanelClickAction::SessionAction(act) => { self.close_all_panels(mon_idx); perform_session_action(act); }
             PanelClickAction::NotifDismiss(id) => { if is_toast { self.close_all_panels(mon_idx); } self.notif_ctl.dismiss(id); }
             PanelClickAction::NotifClearAll => self.notif_ctl.clear_all(),
-            PanelClickAction::TrayClick(idx) => if let Some(ic) = self.tray_icons.get(idx) { dispatch_tray_click(ic, screen_pt, right, double_click); },
+            PanelClickAction::TrayClick(idx) => if let Some(ic) = self.tray_icons.get(idx)
+                && let Some(icon_rect) = h.panel_rect_to_screen(hr.rect)
+            {
+                dispatch_tray_click(mon_idx, ic, screen_pt, icon_rect, right, double_click);
+            },
             PanelClickAction::DashTab(tab) if tab == SETTINGS_TAB => self.open_settings_window(mon_idx),
             PanelClickAction::DashTab(tab) => {
                 let (mut entered_media, mut entered_perf) = (false, false);
@@ -3713,6 +3795,32 @@ impl ShellApp {
                     h.hovered_bar_idx = None;
                     h.bar_feedback.clear();
                 }
+                let ox = h.desc.rect.left + h.bar_origin.0;
+                let oy = h.desc.rect.top + h.bar_origin.1;
+                let to_screen_rect = |r: RectF| (
+                    ox + r.x.floor() as i32,
+                    oy + r.y.floor() as i32,
+                    ox + r.right().ceil() as i32,
+                    oy + r.bottom().ceil() as i32,
+                );
+                let mut tray_rects = Vec::new();
+                let mut tray_anchor = None;
+                for hr in &h.bar_hits {
+                    match hr.action {
+                        BarHitAction::TrayIcon(idx) => {
+                            if let Some(ic) = snap.tray_icons.get(idx) {
+                                let sr = to_screen_rect(hr.rect);
+                                tray_rects.push((ic.hwnd, ic.uid, ic.guid, sr));
+                                tray_anchor.get_or_insert(sr);
+                            }
+                        }
+                        BarHitAction::TrayOverflow => {
+                            tray_anchor = Some(to_screen_rect(hr.rect));
+                        }
+                        _ => {}
+                    }
+                }
+                update_tray_icon_rects(h.mon_idx, &tray_rects, tray_anchor);
                 h.bar_dirty = false;
             }
 
@@ -4723,5 +4831,51 @@ mod fullscreen_tests {
         assert_eq!(got_first.unwrap().device_name, "secondary");
 
         assert!(pick_settings_monitor(None, Vec::new).is_none());
+    }
+
+    #[test]
+    fn panel_content_xform_matches_floating_and_framed_animations() {
+        let mon = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let tile = RectF::new(20.0, 60.0, 32.0, 32.0);
+        let input_target = RectF::new(100.0, 100.0, 200.0, 200.0);
+
+        // Borderless floating panel at settled progress == 1.0 matches reveal + tile.
+        let settled = PanelContentXform::Floating {
+            reveal: input_target,
+            xform: Some((1.0, (-1.0, 0.0))),
+        };
+        assert_eq!(settled.content_rect_to_screen(mon, tile), (-1800, 160, -1768, 192));
+
+        // Mid-entrance + morphed floating panel applies scale (0.965), directional nudge, and current reveal pos.
+        let reveal_morphed = RectF::new(112.0, 140.0, 200.0, 200.0);
+        let floating = PanelContentXform::Floating {
+            reveal: reveal_morphed,
+            xform: Some((0.5, (-1.0, 0.0))),
+        };
+        let (l, t, r, b) = floating.content_rect_to_screen(mon, tile);
+        // cx=100, cy=100, s=0.965, nudge=4 => x0 = 112 - 4 + 100 + (20-100)*0.965 = 130.8
+        // y0 = 140 + 100 + (60-100)*0.965 = 201.4
+        assert_eq!((l, t), (mon.left + 130, 201));
+        assert_eq!((r, b), (mon.left + 162, 233));
+        // Clicking the center of the displayed screen rect maps back inside the tile via `input_to_content`.
+        let mid_in_x = ((l + r) as f32 * 0.5) - mon.left as f32 - input_target.x.floor();
+        let mid_in_y = ((t + b) as f32 * 0.5) - mon.top as f32 - input_target.y.floor();
+        let (u, v) = floating.input_to_content(input_target, mid_in_x, mid_in_y).unwrap();
+        assert!((u - 36.0).abs() < 1.0 && (v - 76.0).abs() < 1.0, "got ({u}, {v})");
+
+        // Framed panel sliding in from the left shifts content by brush offset `dx`.
+        let framed_reveal = RectF::new(48.0, 120.0, 100.0, 200.0);
+        let framed_target = RectF::new(48.0, 100.0, 200.0, 200.0);
+        let framed = PanelContentXform::Framed {
+            reveal: framed_reveal,
+            brush_offset: (-100.0, 0.0),
+        };
+        let right_tile = RectF::new(140.0, 40.0, 32.0, 32.0);
+        let (fl, ft, fr, fb) = framed.content_rect_to_screen(mon, right_tile);
+        assert_eq!((fl, ft, fr, fb), (mon.left + 88, 160, mon.left + 120, 192));
+        let f_in_x = ((fl + fr) as f32 * 0.5) - mon.left as f32 - framed_target.x.floor();
+        let f_in_y = ((ft + fb) as f32 * 0.5) - mon.top as f32 - framed_target.y.floor();
+        let (fu, fv) = framed.input_to_content(framed_target, f_in_x, f_in_y).unwrap();
+        assert!((fu - 156.0).abs() < 0.01 && (fv - 56.0).abs() < 0.01, "got ({fu}, {fv})");
     }
 }
