@@ -211,6 +211,7 @@ fn render_shell() -> Result<()> {
             tray.push(TrayIconInfo {
                 hwnd: 0,
                 uid: i,
+                guid: None,
                 pid: 0,
                 callback_msg: 0,
                 version: 0,
@@ -235,6 +236,9 @@ fn render_shell() -> Result<()> {
         let mut same_bmp_diff_hwnd = tray.clone();
         same_bmp_diff_hwnd[1].hwnd = 42;
         assert!(tray_bar_changed(&tray, &same_bmp_diff_hwnd, false));
+        let mut same_bmp_diff_guid = tray.clone();
+        same_bmp_diff_guid[1].guid = Some(0x1234);
+        assert!(tray_bar_changed(&tray, &same_bmp_diff_guid, false));
 
         const BRIGHTNESS_OSD: i32 = 100;
         for (view, (w, h)) in [

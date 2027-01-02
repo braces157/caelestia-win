@@ -36,6 +36,7 @@ pub struct SettingsHubState {
     pub hovered: Option<usize>,
     pub saved_flash: f32,    // 0..1 "Saved" badge opacity
     pub bar_enabled: bool,
+    pub fast_startup: bool,
     pub viz_preview: bar_visualizer::VizAnimState,
     pub ws_anim_trail: caelestia_core::anim::WorkspaceTrailAnim,
     ws_anim_step_idx: usize,
@@ -66,6 +67,7 @@ impl Default for SettingsHubState {
             hovered: None,
             saved_flash: 0.0,
             bar_enabled: true,
+            fast_startup: false,
             viz_preview: bar_visualizer::preview_snapshot_state(12, 1.15, None),
             ws_anim_trail,
             ws_anim_step_idx: 2,
@@ -745,7 +747,7 @@ pub fn draw_settings_hub(
             2 => draw_page_visualizer(&scroll_ctx, content_x, start_y, content_w, snap, &state.viz_preview, hits),
             3 => draw_page_modules(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
             4 => draw_page_theme(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
-            5 => draw_page_behavior(&scroll_ctx, content_x, start_y, content_w, snap.config, snap.startup_enabled, state.bar_enabled, hits),
+            5 => draw_page_behavior(&scroll_ctx, content_x, start_y, content_w, snap.config, snap.startup_enabled, state.fast_startup, state.bar_enabled, hits),
             TASKBAR_SECTION => draw_page_taskbar(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
             _ => draw_page_about(&scroll_ctx, content_x, start_y, content_w, snap),
         };
@@ -791,8 +793,8 @@ fn page_content_height(section: usize, cfg: &ShellConfig) -> f32 {
         3 => 275.0 + 14.0 + LOGO_CARD_H + 14.0 + 397.0,
         // Theme & Glass: theme card (202) + gap (14) + glass card (260) + gap (14) + geometry card (218)
         4 => 202.0 + 14.0 + 260.0 + 14.0 + 218.0,
-        // Behavior: bar card (166) + gap (14) + interaction card (244) + gap (14) + media card (108) + gap (14) + utility card (106)
-        5 => 166.0 + 14.0 + 244.0 + 14.0 + 108.0 + 14.0 + 106.0,
+        // Behavior: bar card (166) + gap (14) + interaction card (288) + gap (14) + media card (108) + gap (14) + utility card (106)
+        5 => 166.0 + 14.0 + 288.0 + 14.0 + 108.0 + 14.0 + 106.0,
         TASKBAR_SECTION => TASK_BUTTONS_H + 14.0 + TASK_BAR_H + 14.0 + TASK_LOOK_H + 14.0 + TASK_CLICKS_H + 14.0 + order_card_height(cfg),
         // About: hero (130) + gap (16) + 2x2 hw cards (2*92+12) + gap (16) + shortcuts card (202)
         _ => 130.0 + 16.0 + 196.0 + 16.0 + 202.0,
@@ -2157,6 +2159,7 @@ fn draw_page_behavior(
     w: f32,
     cfg: &ShellConfig,
     startup_enabled: bool,
+    fast_startup: bool,
     bar_enabled: bool,
     hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
@@ -2191,15 +2194,16 @@ fn draw_page_behavior(
     y += bar_card.h + 14.0;
 
     // 2. Interaction & Startup.
-    let card1 = r(x, y, w, 244.0);
+    let card1 = r(x, y, w, 288.0);
     ctx.card(card1, 18.0)?;
     let cy = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "tune", "Interaction & Startup", Some("Hover triggers, fullscreen behavior, and Windows launch"))?;
     let inter = &cfg.interaction;
-    let items: [(&str, &str, bool, PanelClickAction); 4] = [
+    let items: [(&str, &str, bool, PanelClickAction); 5] = [
         ("Open dashboard on hover", "Reveal the bento dashboard from the top screen edge", inter.hover_dashboard, PanelClickAction::Setting(Setting::HoverDashboard(!inter.hover_dashboard))),
         ("Open popups on hover", "Preview bar modules on pointer hover without clicking", inter.hover_popouts, PanelClickAction::Setting(Setting::HoverPopouts(!inter.hover_popouts))),
         ("Hide on fullscreen", "Step aside automatically for borderless games and video", inter.hide_on_fullscreen, PanelClickAction::Setting(Setting::HideOnFullscreen(!inter.hide_on_fullscreen))),
         ("Start with Windows", "Launch Caelestia Win automatically when you sign in", startup_enabled, PanelClickAction::ToggleStartup),
+        ("Fast sign-in startup", "Launch via Task Scheduler at logon (hidden from Task Manager)", fast_startup, PanelClickAction::ToggleFastStartup),
     ];
     ctx.toggle_list(x + 18.0, cy, w - 36.0, 44.0, &items, hits)?;
     y += card1.h + 14.0;
@@ -2506,6 +2510,33 @@ mod tests {
                             "Behavior page missing hit {expected:?}"
                         );
                     }
+                    let startup_idx = hits
+                        .iter()
+                        .position(|h| h.action == PanelClickAction::ToggleStartup)
+                        .expect("Behavior page missing ToggleStartup hit");
+                    let fast_startup_idx = hits
+                        .iter()
+                        .position(|h| h.action == PanelClickAction::ToggleFastStartup)
+                        .expect("Behavior page missing ToggleFastStartup hit");
+                    let startup_rect = hits[startup_idx].rect;
+                    let fast_startup_rect = hits[fast_startup_idx].rect;
+                    assert!(
+                        startup_rect.w > 0.0 && startup_rect.h > 0.0,
+                        "empty ToggleStartup hit rect: {startup_rect:?}"
+                    );
+                    assert!(
+                        fast_startup_rect.w > 0.0 && fast_startup_rect.h > 0.0,
+                        "empty ToggleFastStartup hit rect: {fast_startup_rect:?}"
+                    );
+                    assert_eq!(
+                        fast_startup_idx,
+                        startup_idx + 1,
+                        "expected ToggleFastStartup directly after ToggleStartup"
+                    );
+                    assert!(
+                        (fast_startup_rect.y - startup_rect.bottom()).abs() < 0.5,
+                        "expected ToggleFastStartup directly below ToggleStartup (startup={startup_rect:?}, fast={fast_startup_rect:?})"
+                    );
                 }
                 if sec != 6 {
                     assert!(state.max_scroll_px > 1.0, "expected section {sec} to be scrollable, got {}", state.max_scroll_px);

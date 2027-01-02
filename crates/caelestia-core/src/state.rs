@@ -385,6 +385,7 @@ pub struct NotificationItem {
 pub struct TrayIconInfo {
     pub hwnd: usize,
     pub uid: u32,
+    pub guid: Option<u128>,
     pub pid: u32,
     pub callback_msg: u32,
     pub version: u32,
