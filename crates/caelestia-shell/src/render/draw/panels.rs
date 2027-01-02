@@ -718,6 +718,9 @@ pub fn draw_session_panel(
     hits.clear();
     start(dc, offset);
     let p = &layered(snap);
+    // The tight layout below with its rows at their smallest. With less height everything shrinks.
+    const MIN_HEIGHT: f32 = 234.;
+    let scale = scale.min(h.max(1.) / MIN_HEIGHT);
     let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
     let (w, h) = (ui.width(), ui.height());
     let compact = h < 410.;
