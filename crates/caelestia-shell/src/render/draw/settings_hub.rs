@@ -13,6 +13,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING;
 
 use caelestia_core::settings::PRESETS;
+use caelestia_core::state::WeatherPlace;
+use crate::launcher_window::LauncherInput;
 
 pub const SETTINGS_SECTIONS: usize = 8;
 /// The Taskbar page, last in `SECTIONS` so the other pages keep their numbers.
@@ -28,6 +30,16 @@ const PAD_X: f32 = 24.0;
 const PAD_TOP: f32 = 18.0;
 const PAD_BOTTOM: f32 = 26.0;
 
+/// Search for the weather location on the Behavior page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PlaceSearch {
+    #[default]
+    Idle,
+    Searching,
+    Failed,
+    Found(Vec<WeatherPlace>),
+}
+
 #[derive(Clone, Debug)]
 pub struct SettingsHubState {
     pub section: u8,         // 0..8
@@ -37,6 +49,10 @@ pub struct SettingsHubState {
     pub saved_flash: f32,    // 0..1 "Saved" badge opacity
     pub bar_enabled: bool,
     pub fast_startup: bool,
+    pub place_query: String,
+    /// The place search has the keyboard.
+    pub place_focus: bool,
+    pub place_search: PlaceSearch,
     pub viz_preview: bar_visualizer::VizAnimState,
     pub ws_anim_trail: caelestia_core::anim::WorkspaceTrailAnim,
     ws_anim_step_idx: usize,
@@ -68,6 +84,9 @@ impl Default for SettingsHubState {
             saved_flash: 0.0,
             bar_enabled: true,
             fast_startup: false,
+            place_query: String::new(),
+            place_focus: false,
+            place_search: PlaceSearch::Idle,
             viz_preview: bar_visualizer::preview_snapshot_state(12, 1.15, None),
             ws_anim_trail,
             ws_anim_step_idx: 2,
@@ -79,6 +98,41 @@ impl Default for SettingsHubState {
 }
 
 impl SettingsHubState {
+    /// Edits the place search. Enter returns the text to look up.
+    pub fn type_place(&mut self, input: LauncherInput) -> Option<String> {
+        let query = &mut self.place_query;
+        match input {
+            LauncherInput::Char(c) if query.chars().count() < 60 => query.push(c),
+            LauncherInput::Erase => { query.pop(); }
+            LauncherInput::EraseWord => query.truncate(query.trim_end().rfind(' ').map_or(0, |i| i + 1)),
+            LauncherInput::Accept if !query.trim().is_empty() => {
+                // Also keeps a held Enter key from asking again and again.
+                if !matches!(self.place_search, PlaceSearch::Idle | PlaceSearch::Failed) { return None; }
+                self.place_search = PlaceSearch::Searching;
+                return Some(query.trim().to_string());
+            }
+            _ => return None,
+        }
+        // What was found is not for this text.
+        self.place_search = PlaceSearch::Idle;
+        None
+    }
+
+    /// Takes the answer to a place search, `None` when it failed. Returns whether it was used.
+    pub fn place_answer(&mut self, query: &str, places: Option<Vec<WeatherPlace>>) -> bool {
+        let wanted = match self.place_search {
+            PlaceSearch::Searching => true,
+            // The failure may be of an older search for the same text.
+            PlaceSearch::Failed => places.is_some(),
+            _ => false,
+        };
+        let used = wanted && self.place_query.trim() == query;
+        if used {
+            self.place_search = places.map_or(PlaceSearch::Failed, PlaceSearch::Found);
+        }
+        used
+    }
+
     /// Steps the live Animation Feel preview pill on the Workspaces page.
     /// Returns true only when the preview visually changed (0 repaints while resting between hops).
     pub fn step_ws_preview(&mut self, dt: f32, style: WorkspaceAnimStyle, trail_on: bool) -> bool {
@@ -718,7 +772,7 @@ pub fn draw_settings_hub(
     let content_x = view_x + PAD_X;
     let content_w = (view_w - PAD_X * 2.0).max(100.0);
 
-    let total_content_h = page_content_height(section, snap.config);
+    let total_content_h = page_content_height(section, snap.config, &state.place_search);
     let max_scroll_dp = (total_content_h + PAD_TOP + PAD_BOTTOM - view_h).max(0.0);
     state.max_scroll_px = (max_scroll_dp * scale).max(0.0);
     state.scroll_px = state.scroll_px.clamp(0.0, state.max_scroll_px);
@@ -747,7 +801,7 @@ pub fn draw_settings_hub(
             2 => draw_page_visualizer(&scroll_ctx, content_x, start_y, content_w, snap, &state.viz_preview, hits),
             3 => draw_page_modules(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
             4 => draw_page_theme(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
-            5 => draw_page_behavior(&scroll_ctx, content_x, start_y, content_w, snap.config, snap.startup_enabled, state.fast_startup, state.bar_enabled, hits),
+            5 => draw_page_behavior(&scroll_ctx, content_x, start_y, content_w, snap.config, snap.startup_enabled, state, hits),
             TASKBAR_SECTION => draw_page_taskbar(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
             _ => draw_page_about(&scroll_ctx, content_x, start_y, content_w, snap),
         };
@@ -781,7 +835,7 @@ pub fn draw_settings_hub(
 }
 
 /// Exact logical height of each section's inner content (excluding top/bottom viewport padding).
-fn page_content_height(section: usize, cfg: &ShellConfig) -> f32 {
+fn page_content_height(section: usize, cfg: &ShellConfig, places: &PlaceSearch) -> f32 {
     match section {
         // Style & Presets: presets (112) + gap (14) + pos card (76) + gap (18) + heading (42) + 3 rows*(134+12) - 12
         0 => 112.0 + 14.0 + 76.0 + 18.0 + 42.0 + 3.0 * 134.0 + 2.0 * 12.0,
@@ -793,8 +847,8 @@ fn page_content_height(section: usize, cfg: &ShellConfig) -> f32 {
         3 => 275.0 + 14.0 + LOGO_CARD_H + 14.0 + 397.0,
         // Theme & Glass: theme card (202) + gap (14) + glass card (260) + gap (14) + geometry card (218)
         4 => 202.0 + 14.0 + 260.0 + 14.0 + 218.0,
-        // Behavior: bar card (166) + gap (14) + interaction card (288) + gap (14) + media card (108) + gap (14) + utility card (106)
-        5 => 166.0 + 14.0 + 288.0 + 14.0 + 108.0 + 14.0 + 106.0,
+        // Behavior: bar card (166) + gap (14) + interaction card (288) + gap (14) + media card (108) + gap (14) + weather card + gap (14) + utility card (106)
+        5 => 166.0 + 14.0 + 288.0 + 14.0 + 108.0 + 14.0 + weather_card_height(cfg, places) + 14.0 + 106.0,
         TASKBAR_SECTION => TASK_BUTTONS_H + 14.0 + TASK_BAR_H + 14.0 + TASK_LOOK_H + 14.0 + TASK_CLICKS_H + 14.0 + order_card_height(cfg),
         // About: hero (130) + gap (16) + 2x2 hw cards (2*92+12) + gap (16) + shortcuts card (202)
         _ => 130.0 + 16.0 + 196.0 + 16.0 + 202.0,
@@ -2152,6 +2206,95 @@ fn draw_page_theme(
 // Page 4: Behavior
 // ============================================================================
 
+const PLACE_ROW_H: f32 = 40.0;
+
+fn weather_card_height(cfg: &ShellConfig, places: &PlaceSearch) -> f32 {
+    let search = match places {
+        _ if cfg.weather.auto_location => 0.0,
+        PlaceSearch::Idle => 46.0,
+        PlaceSearch::Found(found) if !found.is_empty() => 52.0 + found.len() as f32 * PLACE_ROW_H,
+        _ => 74.0,
+    };
+    112.0 + search
+}
+
+fn draw_weather_card(ctx: &HubCtx<'_>, card: RectF, cfg: &ShellConfig, state: &SettingsHubState, hits: &mut Vec<PanelHitRegion>) -> Result<()> {
+    let p = ctx.p;
+    let weather = &cfg.weather;
+    let (x, w) = (card.x + 18.0, card.w - 36.0);
+    ctx.card(card, 18.0)?;
+    let current = if !weather.enabled {
+        "Weather is off in config.toml".to_string()
+    } else if weather.auto_location {
+        "Uses the location of your IP address".to_string()
+    } else if weather.has_location() {
+        format!("Forecast for {}", weather.city.as_deref().unwrap_or("the coordinates in config.toml"))
+    } else {
+        "No location chosen yet".to_string()
+    };
+    let y = ctx.card_header(x, card.y + 16.0, w, "cloud", "Weather", Some(&current))?;
+    ctx.toggle_row(
+        r(x, y, w, 44.0),
+        "Location from IP address",
+        Some("Asks ipwho.is where you are. Turn off to choose a place yourself"),
+        weather.auto_location,
+        PanelClickAction::Setting(Setting::WeatherAutoLocation(!weather.auto_location)),
+        hits,
+    )?;
+    if weather.auto_location {
+        return Ok(());
+    }
+
+    let field = r(x, y + 48.0, w, 38.0);
+    let focus = state.place_focus;
+    let hot = ctx.hit_visible(field) && ctx.is_hot(hits.len());
+    ctx.fill(field, 12.0, if focus { p.surface_container_highest } else { p.surface_container_high })?;
+    let rim = if focus { p.primary } else if hot { p.primary.with_alpha(0.45) } else { p.outline_variant.with_alpha(0.32) };
+    ctx.stroke(field, 12.0, if focus { 2.0 } else { 1.0 }, rim)?;
+    ctx.push_hit(hits, field, PanelClickAction::WeatherField);
+    ctx.icon(r(field.x + 12.0, field.y, 18.0, field.h), "search", 16.5, if focus { p.primary } else { p.on_surface_variant })?;
+    let mut text = r(field.x + 40.0, field.y, field.w - 52.0, field.h);
+    if focus {
+        let hint = r(field.right() - 192.0, field.y, 180.0, field.h);
+        ctx.text(hint, "Typing · Enter to search", 11.0, p.primary, DWRITE_TEXT_ALIGNMENT_TRAILING, FontEngine::weight_medium())?;
+        text.w -= 180.0;
+    }
+    if state.place_query.is_empty() {
+        let hint = if focus { "| District or city" } else { "Click to type a district or city" };
+        ctx.text(text, hint, 12.6, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_normal())?;
+    } else {
+        // A caret that does not blink, so an open window stays idle.
+        let caret = if focus { "|" } else { "" };
+        ctx.text(text, &format!("{}{caret}", state.place_query), 12.6, p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_medium())?;
+    }
+
+    let mut y = field.bottom() + 6.0;
+    let note = match &state.place_search {
+        PlaceSearch::Idle => return Ok(()),
+        PlaceSearch::Searching => "Searching…",
+        PlaceSearch::Failed => "The search did not work. Check the connection and press Enter again",
+        PlaceSearch::Found(places) if places.is_empty() => "Nothing found. Try the English spelling, such as Mae Rim",
+        PlaceSearch::Found(places) => {
+            for (i, place) in places.iter().enumerate() {
+                let row = r(x, y, w, PLACE_ROW_H);
+                if ctx.hit_visible(row) && ctx.is_hot(hits.len()) {
+                    ctx.fill(row, 11.0, p.primary.with_alpha(0.09))?;
+                }
+                ctx.icon(r(x + 12.0, y, 18.0, row.h), "location_on", 16.0, p.primary)?;
+                ctx.text(r(x + 40.0, y + 4.0, w - 52.0, 17.0), &place.name, 12.6, p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_medium())?;
+                ctx.text(r(x + 40.0, y + 20.0, w - 52.0, 15.0), &place.area, 11.0, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_normal())?;
+                if weather.latitude == Some(place.latitude) && weather.longitude == Some(place.longitude) {
+                    ctx.check_badge(row.right() - 20.0, y + row.h * 0.5, 8.0)?;
+                }
+                ctx.push_hit(hits, row, PanelClickAction::WeatherPlace(i));
+                y += PLACE_ROW_H;
+            }
+            return Ok(());
+        }
+    };
+    ctx.text(r(x + 12.0, y, w - 24.0, 18.0), note, 11.6, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_normal())
+}
+
 fn draw_page_behavior(
     ctx: &HubCtx<'_>,
     x: f32,
@@ -2159,8 +2302,7 @@ fn draw_page_behavior(
     w: f32,
     cfg: &ShellConfig,
     startup_enabled: bool,
-    fast_startup: bool,
-    bar_enabled: bool,
+    state: &SettingsHubState,
     hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
     // 1. Caelestia Bar controls card.
@@ -2177,7 +2319,7 @@ fn draw_page_behavior(
         r(x + 18.0, by, w - 36.0, 44.0),
         "Desktop bar",
         Some(toggle_sub.as_str()),
-        bar_enabled,
+        state.bar_enabled,
         PanelClickAction::ToggleBar,
         hits,
     )?;
@@ -2203,7 +2345,7 @@ fn draw_page_behavior(
         ("Open popups on hover", "Preview bar modules on pointer hover without clicking", inter.hover_popouts, PanelClickAction::Setting(Setting::HoverPopouts(!inter.hover_popouts))),
         ("Hide on fullscreen", "Step aside automatically for borderless games and video", inter.hide_on_fullscreen, PanelClickAction::Setting(Setting::HideOnFullscreen(!inter.hide_on_fullscreen))),
         ("Start with Windows", "Launch Caelestia Win automatically when you sign in", startup_enabled, PanelClickAction::ToggleStartup),
-        ("Fast sign-in startup", "Launch via Task Scheduler at logon (hidden from Task Manager)", fast_startup, PanelClickAction::ToggleFastStartup),
+        ("Fast sign-in startup", "Launch via Task Scheduler at logon (hidden from Task Manager)", state.fast_startup, PanelClickAction::ToggleFastStartup),
     ];
     ctx.toggle_list(x + 18.0, cy, w - 36.0, 44.0, &items, hits)?;
     y += card1.h + 14.0;
@@ -2222,7 +2364,12 @@ fn draw_page_behavior(
     )?;
     y += card2.h + 14.0;
 
-    // 3. Config Utility card.
+    // 3. Weather location card.
+    let weather_card = r(x, y, w, weather_card_height(cfg, &state.place_search));
+    draw_weather_card(ctx, weather_card, cfg, state, hits)?;
+    y += weather_card.h + 14.0;
+
+    // 4. Config Utility card.
     let card3 = r(x, y, w, 106.0);
     ctx.card(card3, 18.0)?;
     let uy = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "description", "Configuration File", None)?;
@@ -2382,9 +2529,36 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_drops_the_place_results_and_enter_searches_once() {
+        let mut hub = SettingsHubState::default();
+        assert_eq!(hub.type_place(LauncherInput::Accept), None);
+        for c in "แม่ ริม ".chars() { hub.type_place(LauncherInput::Char(c)); }
+        assert_eq!(hub.type_place(LauncherInput::Accept).as_deref(), Some("แม่ ริม"));
+        assert_eq!(hub.type_place(LauncherInput::Accept), None);
+        hub.place_search = PlaceSearch::Failed;
+        assert!(hub.type_place(LauncherInput::Accept).is_some(), "a failed search can be tried again");
+        hub.place_search = PlaceSearch::Found(Vec::new());
+        assert_eq!(hub.type_place(LauncherInput::Accept), None);
+        hub.type_place(LauncherInput::EraseWord);
+        assert_eq!((hub.place_query.as_str(), &hub.place_search), ("แม่ ", &PlaceSearch::Idle));
+    }
+
+    #[test]
+    fn a_late_failure_does_not_hide_the_places_of_a_repeated_search() {
+        let mut hub = SettingsHubState { place_query: "Berlin ".into(), place_search: PlaceSearch::Searching, ..Default::default() };
+        assert!(!hub.place_answer("Bern", Some(Vec::new())));
+        assert!(hub.place_answer("Berlin", None));
+        assert_eq!(hub.place_search, PlaceSearch::Failed);
+        assert!(hub.place_answer("Berlin", Some(Vec::new())));
+        assert!(!hub.place_answer("Berlin", None));
+        assert_eq!(hub.place_search, PlaceSearch::Found(Vec::new()));
+    }
+
+    #[test]
     fn settings_hub_renders_all_pages_with_bounded_hits() -> Result<()> {
         let mut cfg = ShellConfig::default();
         cfg.bar.modules.push("media".into());
+        Setting::WeatherPlace { latitude: 18.687, longitude: 98.9194, city: "หางดง" }.apply(&mut cfg);
         let palette = M3DarkPalette::caelestia_default();
         let gauges = SysGaugesState {
             cpu_pct: 23.0,
@@ -2444,6 +2618,11 @@ mod tests {
                     max_scroll_px: 0.0,
                     hovered: Some(0),
                     saved_flash: if sec == 0 { 1.0 } else { 0.0 },
+                    place_query: "หางดง".into(),
+                    place_focus: true,
+                    place_search: PlaceSearch::Found(vec![WeatherPlace {
+                        name: "หางดง".into(), area: "หางดง, จังหวัดเชียงใหม่, ไทย".into(), latitude: 18.687, longitude: 98.9194,
+                    }; 5]),
                     ..Default::default()
                 };
                 let mut hits = Vec::new();
@@ -2559,7 +2738,14 @@ mod tests {
                     dc.EndDraw(None, None)?;
                     res2?;
                     assert!((state.scroll_px - state.max_scroll_px).abs() < 0.5);
-                    if matches!(sec, 0 | 1 | 2 | TASKBAR_SECTION)
+                    if sec == 5 {
+                        let rows = hits.iter().filter(|h| matches!(h.action, PanelClickAction::WeatherPlace(_))).count();
+                        assert_eq!(rows, 5);
+                        assert!(hits.iter().any(|h| h.action == PanelClickAction::WeatherField));
+                        let reset = hits.iter().rfind(|h| h.action == PanelClickAction::ResetDefaults).expect("the last card is cut off");
+                        assert!(reset.rect.x > RAIL_W && reset.rect.h > 37.0, "{:?}", reset.rect);
+                    }
+                    if matches!(sec, 0 | 1 | 2 | 5 | TASKBAR_SECTION)
                         && let Ok(dir) = std::env::var("SHELL_RENDER_DIR")
                     {
                         let path = std::path::Path::new(&dir).join(format!("settings_hub_{sec}_scrolled.png"));

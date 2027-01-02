@@ -93,17 +93,18 @@ fn command_key(key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<LauncherInpu
     })
 }
 
-fn typed(input: &mut Input, unit: u16) -> Option<LauncherInput> {
+/// What a `WM_CHAR` means. `surrogate` keeps the first half of a character outside the basic plane.
+pub(crate) fn typed(surrogate: &mut Option<u16>, unit: u16) -> Option<LauncherInput> {
     match unit {
         0x08 => return Some(LauncherInput::Erase),
         0x7F => return Some(LauncherInput::EraseWord), // Ctrl+Backspace
         0xD800..=0xDBFF => {
-            input.surrogate = Some(unit);
+            *surrogate = Some(unit);
             return None;
         }
         _ => {}
     }
-    let units = match input.surrogate.take() {
+    let units = match surrogate.take() {
         Some(first) if (0xDC00..=0xDFFF).contains(&unit) => vec![first, unit],
         _ => vec![unit],
     };
@@ -122,7 +123,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // AltGr is reported as Ctrl and Alt together, and types letters.
             VIRTUAL_KEY(wparam.0 as u16), down(VK_CONTROL) && !down(VK_MENU), down(VK_SHIFT),
         ),
-        WM_CHAR => typed(&mut input, wparam.0 as u16),
+        WM_CHAR => typed(&mut input.surrogate, wparam.0 as u16),
         // A window that opens under a resting pointer also gets a move; it must not steal the selection.
         WM_MOUSEMOVE => {
             let moved = input.last_pointer.replace(at).is_some_and(|last| last != at);
@@ -738,11 +739,11 @@ mod tests {
     #[test]
     fn typing_takes_every_script_and_ignores_control_characters() {
         let mut input = Input::default();
-        assert_eq!(typed(&mut input, 'ก' as u16), Some(LauncherInput::Char('ก')));
-        assert_eq!(typed(&mut input, 0x0D), None);
-        assert_eq!(typed(&mut input, 0x08), Some(LauncherInput::Erase));
+        assert_eq!(typed(&mut input.surrogate, 'ก' as u16), Some(LauncherInput::Char('ก')));
+        assert_eq!(typed(&mut input.surrogate, 0x0D), None);
+        assert_eq!(typed(&mut input.surrogate, 0x08), Some(LauncherInput::Erase));
         let units: Vec<u16> = "😀".encode_utf16().collect();
-        assert_eq!(typed(&mut input, units[0]), None);
-        assert_eq!(typed(&mut input, units[1]), Some(LauncherInput::Char('😀')));
+        assert_eq!(typed(&mut input.surrogate, units[0]), None);
+        assert_eq!(typed(&mut input.surrogate, units[1]), Some(LauncherInput::Char('😀')));
     }
 }

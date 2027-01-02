@@ -28,13 +28,14 @@ use windows::Win32::System::WinRT::Composition::{
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_ESCAPE, VK_MENU, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
     RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, IDC_ARROW, IDC_HAND,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
 };
@@ -44,6 +45,7 @@ use caelestia_core::color::Rgba;
 use caelestia_core::geometry::RectF;
 use caelestia_core::settings::Slider;
 
+use crate::launcher_window::{typed, LauncherInput};
 use crate::platform::monitors::MonitorDesc;
 use crate::render::compositor::{blur_brush, enable_host_backdrop, GraphicsEngine};
 use crate::render::draw::{PanelClickAction, PanelHitRegion};
@@ -207,6 +209,8 @@ pub enum SettingsWindowEvent {
     SliderDrag { slider: Slider, fraction: f32 },
     /// Mouse wheel delta (`+120` up, `-120` down).
     Scroll(i32),
+    /// Typed or pasted text, `Accept` for Enter, and `Close` when the text field is left.
+    Typed(LauncherInput),
     /// Hovered hit-region index changed.
     Hover(Option<usize>),
     /// User requested closing the window (`X` button, `Esc` key, or `WM_CLOSE`).
@@ -227,6 +231,9 @@ struct WindowInputState {
     max_scroll_px: Option<f32>,
     dirty: bool,
     closed: bool,
+    surrogate: Option<u16>,
+    /// A text field has the keyboard.
+    typing: bool,
     events: Vec<SettingsWindowEvent>,
     on_msg: Box<dyn Fn() + Send + Sync + 'static>,
 }
@@ -248,6 +255,12 @@ impl WindowInputState {
         self.dirty = true;
         self.push_event(SettingsWindowEvent::Hover(next));
         true
+    }
+
+    /// Types the first line of a text.
+    fn paste(&mut self, text: &str) {
+        let line = text.trim().lines().next().unwrap_or_default();
+        self.events.extend(line.chars().filter(|c| !c.is_control()).take(60).map(|c| SettingsWindowEvent::Typed(LauncherInput::Char(c))));
     }
 
     fn request_close(&mut self) -> bool {
@@ -341,6 +354,29 @@ fn track_mouse_leave(hwnd: HWND) {
     }
 }
 
+fn clipboard_text(hwnd: HWND) -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    unsafe {
+        OpenClipboard(Some(hwnd)).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT.0 as u32).ok().and_then(|data| {
+            let memory = HGLOBAL(data.0);
+            let start = GlobalLock(memory) as *const u16;
+            if start.is_null() { return None; }
+            // Only the start is used. Other programs wrote this, so do not count on a closing zero.
+            let units = std::slice::from_raw_parts(start, (GlobalSize(memory) / 2).min(4096));
+            let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..end]);
+            let _ = GlobalUnlock(memory);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
 #[inline]
 fn decode_mouse_xy(lparam: LPARAM) -> (f32, f32) {
     let x = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -362,10 +398,15 @@ unsafe extern "system" fn settings_wnd_proc(
 
     match msg {
         WM_SETCURSOR => {
-            let over_hit = cell.try_borrow().ok()
-                .is_some_and(|st| st.hovered_idx.is_some() || st.dragging_slider.is_some());
+            let cursor = cell.try_borrow().map_or(IDC_ARROW, |st| {
+                match st.hovered_idx.and_then(|i| st.hits.get(i)) {
+                    Some(hit) if hit.action == PanelClickAction::WeatherField => IDC_IBEAM,
+                    _ if st.hovered_idx.is_some() || st.dragging_slider.is_some() => IDC_HAND,
+                    _ => IDC_ARROW,
+                }
+            });
             unsafe {
-                if let Ok(cur) = LoadCursorW(None, if over_hit { IDC_HAND } else { IDC_ARROW }) {
+                if let Ok(cur) = LoadCursorW(None, cursor) {
                     SetCursor(Some(cur));
                 }
             }
@@ -403,8 +444,13 @@ unsafe extern "system" fn settings_wnd_proc(
             let (x, y) = decode_mouse_xy(lparam);
             enum DownAction { None, CaptureSlider, StartWindowDrag, WakeOnly }
             let mut action = DownAction::None;
+            let mut left_field = false;
             if let Ok(mut st) = cell.try_borrow_mut() {
-                match st.hit_test(x, y).map(|i| st.hits[i].clone()) {
+                let hit = st.hit_test(x, y).map(|i| st.hits[i].clone());
+                let on_field = hit.as_ref().is_some_and(|hr| hr.action == PanelClickAction::WeatherField);
+                left_field = std::mem::replace(&mut st.typing, on_field) && !on_field;
+                if left_field { st.push_event(SettingsWindowEvent::Typed(LauncherInput::Close)); }
+                match hit {
                     Some(hr) => match hr.action {
                         PanelClickAction::SettingSlider(slider) => {
                             let frac = slider_fraction(hr.rect, x);
@@ -427,6 +473,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     None => {}
                 }
             }
+            if left_field { invoke_wake(cell); }
             match action {
                 DownAction::CaptureSlider => {
                     unsafe { let _ = SetCapture(hwnd); }
@@ -477,9 +524,35 @@ unsafe extern "system" fn settings_wnd_proc(
             return LRESULT(0);
         }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
-            if cell.try_borrow_mut().ok().is_some_and(|mut st| st.request_close()) {
+            let wake = cell.try_borrow_mut().ok().is_some_and(|mut st| {
+                if std::mem::take(&mut st.typing) {
+                    st.push_event(SettingsWindowEvent::Typed(LauncherInput::Close));
+                    true
+                } else {
+                    st.request_close()
+                }
+            });
+            if wake { invoke_wake(cell); }
+            return LRESULT(0);
+        }
+        // By key and not by character, as the letter on it depends on the keyboard layout.
+        WM_KEYDOWN if wparam.0 == VK_V.0 as usize && unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0 } => {
+            if cell.try_borrow().is_ok_and(|st| st.typing)
+                && let Some(text) = clipboard_text(hwnd)
+            {
+                if let Ok(mut st) = cell.try_borrow_mut() { st.paste(&text); }
                 invoke_wake(cell);
             }
+            return LRESULT(0);
+        }
+        WM_CHAR => {
+            let unit = wparam.0 as u16;
+            let wake = cell.try_borrow_mut().ok().is_some_and(|mut st| {
+                if !st.typing { return false; }
+                let input = if unit == 0x0D { Some(LauncherInput::Accept) } else { typed(&mut st.surrogate, unit) };
+                input.map(|input| st.push_event(SettingsWindowEvent::Typed(input))).is_some()
+            });
+            if wake { invoke_wake(cell); }
             return LRESULT(0);
         }
         WM_KILLFOCUS => {
@@ -615,6 +688,8 @@ impl SettingsWindow {
             max_scroll_px: None,
             dirty: true,
             closed: false,
+            surrogate: None,
+            typing: false,
             events: Vec::new(),
             on_msg: Box::new(on_msg),
         }));
@@ -721,6 +796,10 @@ impl SettingsWindow {
             st.scroll_px = next;
             st.dirty = true;
         }
+    }
+
+    pub fn set_typing(&mut self, typing: bool) {
+        self.input.borrow_mut().typing = typing;
     }
 
     pub fn set_max_scroll_px(&mut self, max_scroll_px: f32) {
@@ -1049,7 +1128,7 @@ mod tests {
 
     #[test]
     #[ignore = "Requires a live Windows desktop session with Direct3D 11 / DirectComposition"]
-    fn settings_window_dpi_changed_100_to_200_and_back() -> Result<()> {
+    fn settings_window_takes_typing_and_dpi_changes_both_ways() -> Result<()> {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::System::WinRT::{
@@ -1089,9 +1168,34 @@ mod tests {
         let hinst: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
         let gfx = GraphicsEngine::new()?;
 
+        let monitors = crate::platform::monitors::enumerate_monitors();
+        {
+            let mut typing = SettingsWindow::open_inner(hinst, &gfx, &monitors[0], Rgba::new(20, 18, 28, 240), 22.0, false, || {})?;
+            let send = |win: &SettingsWindow, msg: u32, key: usize, at: isize| unsafe {
+                SendMessageW(win.hwnd, msg, Some(WPARAM(key)), Some(LPARAM(at)));
+            };
+            let typed = SettingsWindowEvent::Typed;
+            send(&typing, WM_CHAR, 'ก' as usize, 0);
+            assert_eq!(typing.drain_events(), [], "nothing has the keyboard yet");
+            typing.input.borrow_mut().hits = vec![PanelHitRegion { rect: RectF::new(300., 300., 100., 40.), action: PanelClickAction::WeatherField }];
+            send(&typing, WM_LBUTTONDOWN, 0, 310 << 16 | 310);
+            send(&typing, WM_CHAR, 'ก' as usize, 0);
+            send(&typing, WM_CHAR, 0x0D, 0);
+            typing.input.borrow_mut().paste("  แม่ริม\r\nsecond line");
+            send(&typing, WM_LBUTTONDOWN, 0, 500 << 16 | 500);
+            let mut expected = vec![SettingsWindowEvent::Action(PanelClickAction::WeatherField), typed(LauncherInput::Char('ก')), typed(LauncherInput::Accept)];
+            expected.extend("แม่ริม".chars().map(|c| typed(LauncherInput::Char(c))));
+            expected.push(typed(LauncherInput::Close));
+            assert_eq!(typing.drain_events(), expected);
+            // Esc leaves the field first, and only then closes the window.
+            typing.set_typing(true);
+            send(&typing, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+            send(&typing, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+            assert_eq!(typing.drain_events(), [typed(LauncherInput::Close), SettingsWindowEvent::Closed]);
+        }
+
         // Part A: If the machine has 2+ monitors at different DPIs, move a real HWND between
         // them via SetWindowPos so Windows itself generates genuine WM_DPICHANGED both ways.
-        let monitors = crate::platform::monitors::enumerate_monitors();
         if let Some((mon_a, mon_b)) = monitors
             .iter()
             .enumerate()

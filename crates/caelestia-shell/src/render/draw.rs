@@ -169,6 +169,10 @@ pub enum PanelClickAction {
     CloseSettings,
     /// Resets bar & appearance settings back to defaults.
     ResetDefaults,
+    /// Picks a row of the weather place search.
+    WeatherPlace(usize),
+    /// Starts typing in the weather place search.
+    WeatherField,
     /// Opens a documentation or project URL in the default browser.
     #[allow(dead_code)]
     OpenExternalUrl(&'static str),

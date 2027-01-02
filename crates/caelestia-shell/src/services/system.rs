@@ -67,7 +67,7 @@ use crate::event_bus::EventSender;
 use caelestia_core::config::WeatherConfig;
 use caelestia_core::state::{
     BatteryState, BluetoothState, ForecastDay, LockKeysState, NetworkState, ShellEvent,
-    SharedBitmap, SysGaugesState, WeatherState, WindowIcon, WindowPreview,
+    SharedBitmap, SysGaugesState, WeatherPlace, WeatherState, WindowIcon, WindowPreview,
 };
 
 // ============================================================================
@@ -1177,43 +1177,102 @@ pub fn set_power_profile(mode: u8, plugged_in: bool) {
 // Free Open-Meteo Weather Client over Native WinHTTP (Zero Extra Crates)
 // ============================================================================
 
-pub fn spawn_weather_service(cfg: WeatherConfig, sender: EventSender) {
-    if !cfg.enabled {
-        return;
-    }
+/// Fetches the weather now, every `refresh_minutes`, and for each config sent to it.
+pub fn spawn_weather_service(mut cfg: WeatherConfig, sender: EventSender) -> std::sync::mpsc::Sender<WeatherConfig> {
+    use std::sync::mpsc::{channel, RecvTimeoutError, TryRecvError};
+    let (tx, rx) = channel::<WeatherConfig>();
     thread::Builder::new()
         .name("open-meteo".into())
         .spawn(move || {
-            let interval = Duration::from_secs(cfg.refresh_minutes.max(10).saturating_mul(60));
             let mut has_weather = false;
             loop {
-                if let Some(w) = fetch_open_meteo(&cfg) {
-                    has_weather = true;
-                    sender.send(ShellEvent::WeatherUpdated(w));
-                } else if !has_weather {
-                    sender.send(ShellEvent::WeatherUpdated(WeatherState {
-                        unavailable: true, ..Default::default()
-                    }));
+                let next = if cfg.enabled {
+                    let weather = fetch_open_meteo(&cfg);
+                    match rx.try_recv() {
+                        // The answer is for a place that is no longer wanted.
+                        Ok(newer) => Ok(newer),
+                        Err(TryRecvError::Disconnected) => return,
+                        Err(TryRecvError::Empty) => {
+                            if let Some(w) = weather {
+                                has_weather = true;
+                                sender.send_blocking(ShellEvent::WeatherUpdated(w));
+                            } else if !has_weather {
+                                sender.send_blocking(ShellEvent::WeatherUpdated(WeatherState {
+                                    unavailable: true, ..Default::default()
+                                }));
+                            }
+                            rx.recv_timeout(Duration::from_secs(cfg.refresh_minutes.max(10).saturating_mul(60)))
+                        }
+                    }
+                } else {
+                    sender.send_blocking(ShellEvent::WeatherUpdated(WeatherState::default()));
+                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                };
+                match next {
+                    Ok(newer) => {
+                        cfg = rx.try_iter().last().unwrap_or(newer);
+                        has_weather = false;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-                thread::sleep(interval);
             }
         })
         .ok();
+    tx
+}
+
+/// Looks up towns and districts by name, and reports `ShellEvent::WeatherPlaces`.
+pub fn search_weather_places(query: String, sender: EventSender) {
+    thread::spawn(move || {
+        // Names are only matched in the language asked for.
+        let thai = query.chars().any(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c));
+        let path = format!(
+            "/v1/search?name={}&count=10&language={}&format=json",
+            super::lyrics::percent_encode(&query),
+            if thai { "th" } else { "en" }
+        );
+        let places = winhttp_get("geocoding-api.open-meteo.com", &path, true).and_then(|body| parse_places(&body));
+        sender.send_blocking(ShellEvent::WeatherPlaces { query, places });
+    });
+}
+
+fn parse_places(body: &str) -> Option<Vec<WeatherPlace>> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if v["error"].as_bool() == Some(true) {
+        return None;
+    }
+    // Without matches there is no `results` at all.
+    let Some(results) = v["results"].as_array() else { return Some(Vec::new()) };
+    let round = |degrees: f64| (degrees * 1e4).round() / 1e4; // as the config file keeps them
+    Some(results.iter()
+        // Airports, mountains and the like share names with towns.
+        .filter(|p| p["feature_code"].as_str().is_some_and(|code| code.starts_with("PPL")))
+        .filter_map(|p| {
+            let name = p["name"].as_str()?.to_string();
+            let mut area: Vec<&str> = ["admin2", "admin1", "country"].iter().filter_map(|key| p[*key].as_str()).collect();
+            area.dedup();
+            Some(WeatherPlace {
+                area: area.join(", "),
+                latitude: round(p["latitude"].as_f64()?),
+                longitude: round(p["longitude"].as_f64()?),
+                name,
+            })
+        })
+        .take(5)
+        .collect())
 }
 
 fn fetch_open_meteo(cfg: &WeatherConfig) -> Option<WeatherState> {
-    let (lat, lon, city) = match (cfg.latitude, cfg.longitude) {
-        (Some(la), Some(lo)) => (la, lo, cfg.city.clone().unwrap_or_else(|| "Local".into())),
-        _ if cfg.auto_location => {
-            // Free no-key IP geolocation via ipwho.is
-            let geo_json = winhttp_get("ipwho.is", "/", true)?;
-            let v: serde_json::Value = serde_json::from_str(&geo_json).ok()?;
-            let la = v["latitude"].as_f64()?;
-            let lo = v["longitude"].as_f64()?;
-            let c = v["city"].as_str().unwrap_or("Local").to_string();
-            (la, lo, c)
-        }
-        _ => return None,
+    let (lat, lon, city) = if cfg.auto_location {
+        // Free no-key IP geolocation via ipwho.is
+        let geo_json = winhttp_get("ipwho.is", "/", true)?;
+        let v: serde_json::Value = serde_json::from_str(&geo_json).ok()?;
+        let la = v["latitude"].as_f64()?;
+        let lo = v["longitude"].as_f64()?;
+        (la, lo, v["city"].as_str().unwrap_or("Local").to_string())
+    } else {
+        (cfg.latitude?, cfg.longitude?, cfg.city.clone().unwrap_or_else(|| "Local".into()))
     };
 
     let path = format!(
@@ -1351,6 +1410,19 @@ pub(crate) fn winhttp_get(host: &str, path: &str, https: bool) -> Option<String>
 #[cfg(test)]
 mod gauge_tests {
     use super::*;
+
+    #[test]
+    fn place_search_keeps_towns_and_tells_no_match_from_failure() {
+        let body = r#"{"results":[
+            {"name":"หางดง","feature_code":"PPLA2","admin2":"หางดง","admin1":"จังหวัดเชียงใหม่","country":"ไทย","latitude":18.687034,"longitude":98.91939},
+            {"name":"Airport","feature_code":"AIRP","latitude":1.0,"longitude":2.0}]}"#;
+        assert_eq!(parse_places(body), Some(vec![WeatherPlace {
+            name: "หางดง".into(), area: "หางดง, จังหวัดเชียงใหม่, ไทย".into(), latitude: 18.687, longitude: 98.9194,
+        }]));
+        assert_eq!(parse_places(r#"{"generationtime_ms":0.5}"#), Some(Vec::new()));
+        assert_eq!(parse_places(r#"{"error":true,"reason":"busy"}"#), None);
+        assert_eq!(parse_places("<html>"), None);
+    }
 
     #[test]
     fn resuming_network_sampling_resets_baseline_without_recording_off_tab_average() {

@@ -326,6 +326,16 @@ pub struct WeatherState {
     pub forecast: Vec<ForecastDay>,
 }
 
+/// A search result for the weather location.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeatherPlace {
+    pub name: String,
+    /// District, province and country, as far as they are known.
+    pub area: String,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct WindowIcon {
     pub window_id: String,
@@ -483,6 +493,8 @@ pub enum ShellEvent {
     WifiRadioUpdated(Option<bool>),
     BatteryUpdated(BatteryState),
     WeatherUpdated(WeatherState),
+    /// Answer to a place search, `None` when the request failed.
+    WeatherPlaces { query: String, places: Option<Vec<WeatherPlace>> },
     SysGaugesUpdated(SysGaugesState),
     NotificationsUpdated { items: Vec<NotificationItem>, newest_toast: Option<NotificationItem> },
     TrayUpdated(Vec<TrayIconInfo>),

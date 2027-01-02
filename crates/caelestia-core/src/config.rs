@@ -448,6 +448,7 @@ pub struct WeatherConfig {
     pub enabled: bool,
     /// Free no-key Open-Meteo provider.
     pub provider: String,
+    /// Estimate the location from the IP address. Off: use `latitude`, `longitude` and `city`.
     pub auto_location: bool,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
@@ -729,6 +730,13 @@ impl Default for LauncherConfig {
             mode: "external".into(),
             external_command: String::new(),
         }
+    }
+}
+
+impl WeatherConfig {
+    /// Whether there is a place to ask the weather for.
+    pub fn has_location(&self) -> bool {
+        self.auto_location || (self.latitude.is_some() && self.longitude.is_some())
     }
 }
 
