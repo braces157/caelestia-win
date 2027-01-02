@@ -152,7 +152,9 @@ mod tests {
             let _ = OleInitialize(None);
             let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(file.as_os_str()), None).unwrap();
             let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).unwrap();
-            assert_eq!(dropped_files(&data), [file.to_string_lossy()]);
+            // The temp folder can be a short 8.3 path, which the shell turns into the long one.
+            let dropped: Vec<_> = dropped_files(&data).iter().map(|path| std::fs::canonicalize(path).unwrap()).collect();
+            assert_eq!(dropped, [std::fs::canonicalize(&file).unwrap()]);
 
             // Without a window, screen and bar coordinates are the same.
             set_slots(7, vec![RectF::new(100., 0., 40., 48.)]);
