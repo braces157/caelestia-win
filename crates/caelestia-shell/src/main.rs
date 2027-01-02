@@ -2314,10 +2314,16 @@ impl ShellApp {
     }
 
     fn refresh_startup_state(&mut self) {
-        let st = services::startup::status();
-        self.startup_enabled = st.is_enabled();
-        if st.method().is_some() {
-            self.settings_hub.fast_startup = st.is_fast();
+        match services::startup::status() {
+            Ok(st) => {
+                self.startup_enabled = st.is_enabled();
+                if st.method().is_some() {
+                    self.settings_hub.fast_startup = st.is_fast();
+                }
+            }
+            Err(err) => {
+                eprintln!("Warning: could not query Windows startup status: {err}");
+            }
         }
     }
 

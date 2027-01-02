@@ -85,26 +85,15 @@ impl StartupStatus {
     }
 }
 
-pub fn status() -> StartupStatus {
-    let (st, task_err) = query_status();
-    if let Some(err) = task_err {
-        eprintln!("Warning: could not query Task Scheduler startup status: {err}");
-    }
-    st
-}
-
-fn query_status() -> (StartupStatus, Option<String>) {
-    let (task, task_err) = match read_scheduled_task() {
-        Ok(task) => (task, None),
-        Err(err) => (None, Some(err)),
-    };
+pub fn status() -> Result<StartupStatus, String> {
+    let task = read_scheduled_task()?;
     let run = read_run_value().map(|raw| {
         let target = unquote_command(&raw);
         let enabled = !read_startup_approved()
             .is_some_and(|bytes| is_startup_disabled_by_windows(&bytes));
         (target, enabled)
     });
-    (resolve_status(task, run), task_err)
+    Ok(resolve_status(task, run))
 }
 
 pub fn enable_current_exe(method: StartupMethod) -> Result<String, String> {
@@ -122,9 +111,8 @@ pub fn enable(exe: &Path, method: StartupMethod) -> Result<String, String> {
             let prev_run = read_run_value();
             let command = quote_command(&clean);
             write_run_value(&command)?;
-            // Clear any prior Task Manager override so re-enabling in Caelestia takes effect.
-            let _ = delete_registry_value(APPROVED_SUBKEY, VALUE_NAME);
-            // Remove any Task Scheduler task after Run write succeeds so Caelestia never launches twice.
+            // Remove any Task Scheduler task before clearing StartupApproved so a failed
+            // migration never re-enables a previously Task Manager-disabled Run entry.
             if let Err(err) = delete_scheduled_task() {
                 match prev_run {
                     Some(prev) => {
@@ -136,15 +124,22 @@ pub fn enable(exe: &Path, method: StartupMethod) -> Result<String, String> {
                 }
                 return Err(err);
             }
+            // Clear any prior Task Manager override only after migration commits.
+            let _ = delete_registry_value(APPROVED_SUBKEY, VALUE_NAME);
             remove_legacy_shortcut();
         }
         StartupMethod::TaskScheduler => {
-            let had_task = matches!(read_scheduled_task(), Ok(Some(_)));
+            let prev_task = snapshot_scheduled_task()?;
             register_scheduled_task(&clean)?;
             // Remove any HKCU Run entry after Task Scheduler registration succeeds so Caelestia never launches twice.
             if let Err(err) = delete_registry_value(RUN_SUBKEY, VALUE_NAME) {
-                if !had_task {
-                    let _ = delete_scheduled_task();
+                match prev_task {
+                    Some((prev_xml, prev_enabled)) => {
+                        let _ = restore_scheduled_task(&prev_xml, prev_enabled);
+                    }
+                    None => {
+                        let _ = delete_scheduled_task();
+                    }
                 }
                 return Err(err);
             }
@@ -158,7 +153,9 @@ pub fn enable(exe: &Path, method: StartupMethod) -> Result<String, String> {
 pub fn disable() -> Result<(), String> {
     let task_res = delete_scheduled_task();
     let run_res = delete_registry_value(RUN_SUBKEY, VALUE_NAME);
-    let _ = delete_registry_value(APPROVED_SUBKEY, VALUE_NAME);
+    if run_res.is_ok() {
+        let _ = delete_registry_value(APPROVED_SUBKEY, VALUE_NAME);
+    }
     remove_legacy_shortcut();
 
     match (task_res, run_res) {
@@ -257,12 +254,14 @@ pub fn handle_cli(args: &[String]) -> Option<Result<(), String>> {
             write_stdout("Caelestia startup is disabled for this account.");
         })),
         CliAction::Status => {
-            let (st, task_err) = query_status();
-            if let Some(err) = task_err {
-                return Some(Err(format!(
-                    "could not verify Task Scheduler startup status: {err}"
-                )));
-            }
+            let st = match status() {
+                Ok(st) => st,
+                Err(err) => {
+                    return Some(Err(format!(
+                        "could not verify Task Scheduler startup status: {err}"
+                    )));
+                }
+            };
             match st {
                 StartupStatus::Enabled {
                     target,
@@ -355,6 +354,16 @@ fn working_dir_for_exe(exe_path: &str) -> Option<String> {
 
 fn is_task_not_found_hr(code: HRESULT) -> bool {
     code == ERROR_FILE_NOT_FOUND.to_hresult() || code == ERROR_PATH_NOT_FOUND.to_hresult()
+}
+
+fn logon_trigger_matches_user(trigger_user: &str, user_sid: &str) -> bool {
+    let trimmed = trigger_user.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(user_sid) {
+        return true;
+    }
+    // Reject triggers explicitly scoped to another SID, while still accepting legacy
+    // DOMAIN\User triggers inside this user's own "Caelestia Win - <SID>" task.
+    !trimmed.to_ascii_uppercase().starts_with("S-1-")
 }
 
 struct ComGuard {
@@ -579,13 +588,72 @@ fn register_scheduled_task_named(
     })
 }
 
+fn snapshot_scheduled_task() -> Result<Option<(String, bool)>, String> {
+    let sid = current_user_sid()?;
+    let task_name = task_name_for_sid(&sid);
+    snapshot_scheduled_task_named(&task_name)
+}
+
+fn snapshot_scheduled_task_named(task_name: &str) -> Result<Option<(String, bool)>, String> {
+    with_task_service(|service| unsafe {
+        let folder = service
+            .GetFolder(&BSTR::from(TASK_FOLDER_ROOT))
+            .map_err(|e| format!("could not open Task Scheduler root folder ({e})"))?;
+        let task = match folder.GetTask(&BSTR::from(task_name)) {
+            Ok(task) => task,
+            Err(e) if is_task_not_found_hr(e.code()) => return Ok(None),
+            Err(e) => return Err(format!("could not read Task Scheduler startup task ({e})")),
+        };
+        let enabled = task
+            .Enabled()
+            .map_err(|e| format!("could not read Task Scheduler task enabled state ({e})"))?
+            != VARIANT_FALSE;
+        let xml = task
+            .Xml()
+            .map_err(|e| format!("could not export Task Scheduler task XML ({e})"))?;
+        Ok(Some((xml.to_string(), enabled)))
+    })
+}
+
+fn restore_scheduled_task(xml: &str, enabled: bool) -> Result<(), String> {
+    let sid = current_user_sid()?;
+    let task_name = task_name_for_sid(&sid);
+    restore_scheduled_task_named(&task_name, xml, enabled)
+}
+
+fn restore_scheduled_task_named(task_name: &str, xml: &str, enabled: bool) -> Result<(), String> {
+    with_task_service(|service| unsafe {
+        let folder = service
+            .GetFolder(&BSTR::from(TASK_FOLDER_ROOT))
+            .map_err(|e| format!("could not open Task Scheduler root folder ({e})"))?;
+        let empty = VARIANT::default();
+        let task = folder
+            .RegisterTask(
+                &BSTR::from(task_name),
+                &BSTR::from(xml),
+                TASK_CREATE_OR_UPDATE.0,
+                &empty,
+                &empty,
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &empty,
+            )
+            .map_err(|e| format!("could not restore Task Scheduler startup task ({e})"))?;
+        task.SetEnabled(if enabled { VARIANT_TRUE } else { VARIANT_FALSE })
+            .map_err(|e| format!("could not restore Task Scheduler task enabled state ({e})"))?;
+        Ok(())
+    })
+}
+
 fn read_scheduled_task() -> Result<Option<(String, bool)>, String> {
     let sid = current_user_sid()?;
     let task_name = task_name_for_sid(&sid);
-    read_scheduled_task_named(&task_name)
+    read_scheduled_task_named(&task_name, &sid)
 }
 
-fn read_scheduled_task_named(task_name: &str) -> Result<Option<(String, bool)>, String> {
+fn read_scheduled_task_named(
+    task_name: &str,
+    user_sid: &str,
+) -> Result<Option<(String, bool)>, String> {
     with_task_service(|service| unsafe {
         let folder = service
             .GetFolder(&BSTR::from(TASK_FOLDER_ROOT))
@@ -596,35 +664,68 @@ fn read_scheduled_task_named(task_name: &str) -> Result<Option<(String, bool)>, 
             Err(e) => return Err(format!("could not read Task Scheduler startup task ({e})")),
         };
 
-        let enabled = task
+        let task_enabled = task
             .Enabled()
             .map_err(|e| format!("could not read Task Scheduler task enabled state ({e})"))?
             != VARIANT_FALSE;
 
+        let def = task
+            .Definition()
+            .map_err(|e| format!("could not read Task Scheduler task definition ({e})"))?;
+
+        let mut has_active_logon_trigger = false;
+        if let Ok(triggers) = def.Triggers() {
+            let mut count: i32 = 0;
+            if triggers.Count(&mut count).is_ok() {
+                for idx in 1..=count {
+                    let Ok(trigger) = triggers.get_Item(idx) else {
+                        continue;
+                    };
+                    let mut kind = TASK_TRIGGER_LOGON;
+                    if trigger.Type(&mut kind).is_err() || kind != TASK_TRIGGER_LOGON {
+                        continue;
+                    }
+                    let mut trig_enabled = VARIANT_FALSE;
+                    if trigger.Enabled(&mut trig_enabled).is_err() || trig_enabled == VARIANT_FALSE
+                    {
+                        continue;
+                    }
+                    let Ok(logon) = trigger.cast::<ILogonTrigger>() else {
+                        continue;
+                    };
+                    let mut trig_user = BSTR::new();
+                    if logon.UserId(&mut trig_user).is_ok()
+                        && logon_trigger_matches_user(&trig_user.to_string(), user_sid)
+                    {
+                        has_active_logon_trigger = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         let mut target = String::new();
-        if let Ok(def) = task.Definition() {
-            if let Ok(actions) = def.Actions() {
-                let mut count: i32 = 0;
-                if actions.Count(&mut count).is_ok() {
-                    for idx in 1..=count {
-                        let Ok(action) = actions.get_Item(idx) else {
-                            continue;
-                        };
-                        let mut kind = TASK_ACTION_EXEC;
-                        if action.Type(&mut kind).is_ok() && kind == TASK_ACTION_EXEC {
-                            if let Ok(exec) = action.cast::<IExecAction>() {
-                                let mut path = BSTR::new();
-                                if exec.Path(&mut path).is_ok() {
-                                    target = unquote_command(&path.to_string());
-                                    break;
-                                }
+        if let Ok(actions) = def.Actions() {
+            let mut count: i32 = 0;
+            if actions.Count(&mut count).is_ok() {
+                for idx in 1..=count {
+                    let Ok(action) = actions.get_Item(idx) else {
+                        continue;
+                    };
+                    let mut kind = TASK_ACTION_EXEC;
+                    if action.Type(&mut kind).is_ok() && kind == TASK_ACTION_EXEC {
+                        if let Ok(exec) = action.cast::<IExecAction>() {
+                            let mut path = BSTR::new();
+                            if exec.Path(&mut path).is_ok() {
+                                target = unquote_command(&path.to_string());
+                                break;
                             }
                         }
                     }
                 }
             }
         }
-        Ok(Some((target, enabled)))
+        Ok(Some((target, task_enabled && has_active_logon_trigger)))
     })
 }
 
@@ -1066,6 +1167,13 @@ mod tests {
         assert!(is_task_not_found_hr(ERROR_PATH_NOT_FOUND.to_hresult()));
         assert!(!is_task_not_found_hr(E_ACCESSDENIED));
         assert!(!is_task_not_found_hr(S_OK));
+
+        let sid = "S-1-5-21-123-456-789-1001";
+        assert!(logon_trigger_matches_user("", sid));
+        assert!(logon_trigger_matches_user(sid, sid));
+        assert!(logon_trigger_matches_user("s-1-5-21-123-456-789-1001", sid));
+        assert!(logon_trigger_matches_user(r"DESKTOP\User", sid));
+        assert!(!logon_trigger_matches_user("S-1-5-21-123-456-789-1002", sid));
     }
 
     #[test]
@@ -1086,11 +1194,16 @@ mod tests {
         register_scheduled_task_named(&task_name, &sid, exe_path)
             .expect("register temporary Task Scheduler task");
         assert_eq!(
-            read_scheduled_task_named(&task_name).expect("read registered task"),
+            read_scheduled_task_named(&task_name, &sid).expect("read registered task"),
             Some((exe_path.to_string(), true))
         );
 
-        // Verify disabling the task in Task Scheduler surfaces as enabled=false.
+        // Snapshot & verify disabling only the logon trigger reports enabled=false.
+        let (orig_xml, orig_enabled) = snapshot_scheduled_task_named(&task_name)
+            .expect("snapshot registered task")
+            .expect("snapshot present");
+        assert!(orig_enabled);
+
         with_task_service(|service| unsafe {
             let folder = service
                 .GetFolder(&BSTR::from(TASK_FOLDER_ROOT))
@@ -1098,18 +1211,48 @@ mod tests {
             let task = folder
                 .GetTask(&BSTR::from(&task_name))
                 .map_err(|e| e.to_string())?;
-            task.SetEnabled(VARIANT_FALSE).map_err(|e| e.to_string())?;
+            let def = task.Definition().map_err(|e| e.to_string())?;
+            let triggers = def.Triggers().map_err(|e| e.to_string())?;
+            let trigger = triggers.get_Item(1).map_err(|e| e.to_string())?;
+            trigger.SetEnabled(VARIANT_FALSE).map_err(|e| e.to_string())?;
+            let empty = VARIANT::default();
+            folder
+                .RegisterTaskDefinition(
+                    &BSTR::from(&task_name),
+                    &def,
+                    TASK_CREATE_OR_UPDATE.0,
+                    &empty,
+                    &empty,
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &empty,
+                )
+                .map_err(|e| e.to_string())?;
             Ok(())
         })
-        .expect("disable temporary task");
+        .expect("disable temporary logon trigger");
         assert_eq!(
-            read_scheduled_task_named(&task_name).expect("read disabled task"),
+            read_scheduled_task_named(&task_name, &sid).expect("read trigger-disabled task"),
             Some((exe_path.to_string(), false))
+        );
+
+        // Restore snapshot and verify task-level disable also reports enabled=false.
+        restore_scheduled_task_named(&task_name, &orig_xml, false)
+            .expect("restore snapshot as disabled");
+        assert_eq!(
+            read_scheduled_task_named(&task_name, &sid).expect("read disabled restored task"),
+            Some((exe_path.to_string(), false))
+        );
+
+        restore_scheduled_task_named(&task_name, &orig_xml, true)
+            .expect("restore snapshot as enabled");
+        assert_eq!(
+            read_scheduled_task_named(&task_name, &sid).expect("read enabled restored task"),
+            Some((exe_path.to_string(), true))
         );
 
         delete_scheduled_task_named(&task_name).expect("delete temporary Task Scheduler task");
         assert_eq!(
-            read_scheduled_task_named(&task_name).expect("read deleted task"),
+            read_scheduled_task_named(&task_name, &sid).expect("read deleted task"),
             None
         );
         delete_scheduled_task_named(&task_name)
