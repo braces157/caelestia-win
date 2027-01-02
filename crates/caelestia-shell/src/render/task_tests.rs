@@ -341,6 +341,8 @@ fn hidden_compositor_dock_popup_and_auto_hide() -> Result<()> {
                     BarPosition::Right => (RectF::new(1232. - depth, 300., depth, 316.), RectF::new(1232. - depth, 300., 260., 316.)),
                 };
                 tree.set_attached_panel(&gfx, &AttachedPanel { side, region, content, gaps: if step % 2 == 0 { (300., 300.) } else { (0., 300.) } }, 1., 20., 28.)?;
+                // The first paint comes right after this, also while nothing shows yet.
+                assert!(tree.panel_size.0 as f32 >= content.w && tree.panel_size.1 as f32 >= content.h, "{side:?} step {step}");
                 let away = depth / 260. * 54.;
                 let (dx, dy) = match side {
                     BarPosition::Left => (-away, 0.),

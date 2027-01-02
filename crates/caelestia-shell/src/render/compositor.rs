@@ -1234,11 +1234,12 @@ impl MonitorVisualTree {
     ) -> Result<()> {
         let (r, c, side) = (panel.region, panel.content, panel.side);
         let (span, depth) = if side.is_horizontal() { (r.w, r.h) } else { (r.h, r.w) };
+        // Before anything returns: the caller paints this frame, also while nothing shows yet.
+        self.reserve_panel((c.w, c.h))?;
         if span < 8.0 || depth < 1.0 || c.w < 1.0 || c.h < 1.0 {
             self.end_slide()?;
             return self.hide_panel_visuals();
         }
-        self.reserve_panel((c.w, c.h))?;
         let one = Vector3::new(1.0, 1.0, 1.0);
         if !self.panel_attached {
             self.panel_attached = true;
