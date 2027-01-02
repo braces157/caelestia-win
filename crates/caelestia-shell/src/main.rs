@@ -653,12 +653,16 @@ fn framed_reveal((w, h): (f32, f32), side: BarPosition, base: f32, start: f32, s
     }
 }
 
-/// The dashboard of a framed top or bottom bar. A thick bar on a short screen
-/// leaves less height than it usually takes, so it shrinks to fit.
+/// The dashboard of a framed top or bottom bar. A thick bar or border on a small
+/// screen leaves less room than it usually takes, so it shrinks to fit.
 fn framed_dashboard(spec: &FrameGeometrySpec, s: f32) -> Dashboard {
-    let avail_w = spec.width - 2. * (spec.border_t + spec.inner_r + spec.fillet_r) - 8. * s;
+    let avail_w = (spec.width - 2. * (spec.border_t + spec.inner_r + spec.fillet_r) - 8. * s).max(1.);
     let avail_h = (spec.inner_rect().h - 8. * s).max(1.);
-    Dashboard::new(spec.width, spec.height, Dashboard::scale_for_height(avail_h).min(s), avail_w.max(200. * s))
+    let usual = Dashboard::new(spec.width, spec.height, s, avail_w);
+    if usual.size().0 <= avail_w && usual.size().1 <= avail_h {
+        return usual;
+    }
+    Dashboard::new(spec.width, spec.height, Dashboard::scale_to_fit(avail_w, avail_h).min(s), avail_w)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1478,7 +1482,12 @@ impl MonitorHost {
                 BarPosition::Top | BarPosition::Bottom => (self.bar_pos, self.bar_w_px),
                 BarPosition::Left | BarPosition::Right => (BarPosition::Top, self.border_t_px),
             };
-            let full = RectF::new(dash_x, dash_y, dash_w, target_h);
+            // Clicks land on this one, so in the frame it is where the panel comes to rest.
+            let full = if borderless {
+                RectF::new(dash_x, dash_y, dash_w, target_h)
+            } else {
+                framed_reveal((w, h), from, base, dash_x, dash_w, target_h)
+            };
             panel_rect = Some(if borderless {
                 full
             } else {
@@ -6297,24 +6306,27 @@ mod fullscreen_tests {
     fn framed_dashboard_fits_beside_a_thick_bar() {
         let none = PanelProtrusion::default();
         for side in [BarPosition::Top, BarPosition::Bottom] {
-            for (w, h, s, bar_dp) in [
-                (1366.0, 768.0, 2.0, 160.0), (1366.0, 768.0, 2.0, 60.0), (1920.0, 1080.0, 1.0, 60.0),
-                (1920.0, 1080.0, 2.0, 160.0), (3840.0, 2160.0, 2.0, 60.0),
+            // Border thickness, rounding and smoothing: the defaults, no border, and the most of each.
+            let (usual, bare, most) = ((10.0, 25.0, 20.0), (0.0, 25.0, 20.0), (40.0, 32.0, 48.0));
+            for (w, h, s, bar_dp, (border, rounding, smoothing)) in [
+                (1366.0, 768.0, 2.0, 160.0, usual), (1366.0, 768.0, 2.0, 60.0, usual), (1920.0, 1080.0, 1.0, 60.0, usual),
+                (1920.0, 1080.0, 2.0, 160.0, usual), (3840.0, 2160.0, 2.0, 60.0, usual),
+                (1366.0, 768.0, 3.0, 160.0, bare), (1024.0, 768.0, 3.0, 60.0, most),
             ] {
                 let spec = FrameGeometrySpec {
-                    width: w, height: h, bar_side: side, bar_w: bar_dp * s, border_t: 10.0 * s,
-                    inner_r: 25.0 * s, fillet_r: 20.0 * s, panel_r: 28.0 * s,
+                    width: w, height: h, bar_side: side, bar_w: bar_dp * s, border_t: border * s,
+                    inner_r: rounding * s, fillet_r: smoothing * s, panel_r: 28.0 * s,
                     top_panel: none, left_panel: none, right_panel: none, bottom_panel: none,
                 };
                 let (dash_w, dash_h) = framed_dashboard(&spec, s).size();
                 let (reveal, inner) = (framed_reveal((w, h), side, spec.bar_w, 0.0, dash_w, dash_h), spec.inner_rect());
                 let case = format!("{side:?} {w}x{h} at {s}, bar {bar_dp}: {reveal:?}");
                 assert!(reveal.y >= inner.y && reveal.bottom() <= inner.bottom(), "{case}");
-                // Where the click area of a bottom dashboard is held on screen, nothing moves it.
-                assert!(side == BarPosition::Top || reveal.y >= 10.0 * s, "{case}");
+                // Between the rounded corners and the curves beside the panel.
+                let avail_w = w - 2.0 * (border + rounding + smoothing) * s - 8.0 * s;
+                assert!(dash_w <= avail_w, "{case}");
                 // The default bar leaves enough room for the usual size.
-                if bar_dp == 60.0 {
-                    let avail_w = w - 2.0 * 55.0 * s - 8.0 * s;
+                if bar_dp == 60.0 && border == 10.0 {
                     assert_eq!((dash_w, dash_h), Dashboard::new(w, h, s, avail_w).size(), "{case}");
                 }
             }
