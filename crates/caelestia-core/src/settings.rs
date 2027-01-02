@@ -43,6 +43,9 @@ pub enum Setting {
     HoverPopouts(bool),
     HideOnFullscreen(bool),
     Lyrics(bool),
+    /// Weather for the place the IP address points to, instead of a chosen one.
+    WeatherAutoLocation(bool),
+    WeatherPlace { latitude: f64, longitude: f64, city: &'static str },
     VizStyle(&'static str),
     VizColor(&'static str),
     VizReactivity(&'static str),
@@ -295,6 +298,10 @@ impl Setting {
                 self.apply(cfg);
                 vec![("launcher", "mode"), ("hotkeys", "launcher")]
             }
+            Self::WeatherPlace { .. } => {
+                self.apply(cfg);
+                ["auto_location", "latitude", "longitude", "city"].map(|key| ("weather", key)).to_vec()
+            }
             Self::TasksCentered(_) => {
                 self.apply(cfg);
                 vec![("bar", "modules"), ("bar", "compact_modules")]
@@ -376,6 +383,14 @@ impl Setting {
             Self::HoverPopouts(on) => set!(cfg.interaction.hover_popouts, on, ("interaction", "hover_popouts")),
             Self::HideOnFullscreen(on) => set!(cfg.interaction.hide_on_fullscreen, on, ("interaction", "hide_on_fullscreen")),
             Self::Lyrics(on) => set!(cfg.media.lyrics, on, ("media", "lyrics")),
+            Self::WeatherAutoLocation(on) => set!(cfg.weather.auto_location, on, ("weather", "auto_location")),
+            Self::WeatherPlace { latitude, longitude, city } => {
+                cfg.weather.auto_location = false;
+                cfg.weather.latitude = Some(latitude);
+                cfg.weather.longitude = Some(longitude);
+                cfg.weather.city = Some(city.into());
+                ("weather", "latitude")
+            }
             Self::VizStyle(v) => set!(str cfg.bar.viz_style, v, ("bar", "viz_style")),
             Self::VizColor(v) => set!(str cfg.bar.viz_color, v, ("bar", "viz_color")),
             Self::VizReactivity(v) => set!(str cfg.bar.viz_reactivity, v, ("bar", "viz_reactivity")),
@@ -886,6 +901,21 @@ mod tests {
         let mut cfg = ShellConfig::default();
         Setting::CompactStatus(true).apply(&mut cfg);
         assert_eq!(cfg.bar.compact_modules, ["workspaces", "spacer", "clock", "status_icons", "power"]);
+    }
+
+    #[test]
+    fn a_chosen_weather_place_is_saved_and_kept_while_ip_location_is_on() {
+        let mut cfg = ShellConfig::default();
+        let place = Setting::WeatherPlace { latitude: 18.687, longitude: 98.9194, city: "หางดง" };
+        let fields = place.apply_fields(&mut cfg);
+        let text = write_fields("[weather]\nauto_location = true # mine\n", false, &cfg, &fields).unwrap();
+        assert!(text.contains("auto_location = false # mine"), "{text}");
+        let saved: ShellConfig = toml::from_str(&text).unwrap();
+        assert_eq!(saved.weather, cfg.weather);
+        Setting::WeatherAutoLocation(true).apply(&mut cfg);
+        assert!(cfg.weather.auto_location);
+        assert_eq!(cfg.weather.city.as_deref(), Some("หางดง"));
+        assert!(!reset_defaults_fields().iter().any(|(section, _)| *section == "weather"));
     }
 
     #[test]

@@ -171,6 +171,8 @@ pub(in crate::render::draw) fn draw_weather_tile(
     ui.fill(r(0., 0., w, h), 20., layered(snap).surface_container)?;
     let status = if !snap.config.weather.enabled {
         "Weather is off"
+    } else if !snap.config.weather.has_location() {
+        "Choose a location in Settings"
     } else if snap.weather.unavailable {
         "Weather unavailable"
     } else {

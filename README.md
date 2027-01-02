@@ -70,7 +70,7 @@ Anchor a translucent bar to any screen edge—or float it as a capsule, split pi
 2. Run **`caelestia-shell.exe`**. Windows 11 and a Direct3D 11-capable graphics adapter are required. MotionWM is optional.
 3. Press **Alt + Shift + D** to open the dashboard, or **right-click the bar logo** to open the Settings Hub. The shell reserves space along the bar edge by default; run `.\caelestia-shell.exe --no-appbar` for an overlay without reserving space.
 
-The portable build is unsigned. The [release page](https://github.com/braces157/caelestia-win/releases/latest) includes a SHA-256 checksum. Weather uses automatic IP-based location by default. See [Weather, lyrics and privacy](#weather-lyrics-and-privacy) for the opt-out settings.
+The portable build is unsigned. The [release page](https://github.com/braces157/caelestia-win/releases/latest) includes a SHA-256 checksum. Weather uses automatic IP-based location by default. You can turn that off and choose a place in **Settings → Behavior → Weather**; see [Weather, lyrics and privacy](#weather-lyrics-and-privacy).
 
 ## Start with Windows
 
@@ -238,7 +238,7 @@ clock_action = "dashboard"     # dashboard | calendar (a popup of its own)
 
 ### Weather, lyrics and privacy
 
-Weather uses [ipwho.is](https://ipwho.is/) to estimate your location and sends coordinates to [Open-Meteo](https://open-meteo.com/) for the forecast. For a manual location, set `auto_location = false` and supply `latitude`, `longitude` and `city` under `[weather]`. To disable weather requests entirely, set the following before starting the app:
+Weather uses [ipwho.is](https://ipwho.is/) to estimate your location and sends coordinates to [Open-Meteo](https://open-meteo.com/) for the forecast. To choose the place yourself, turn off **Location from IP address** in **Settings → Behavior → Weather**, click the search field, type or paste a district or city and press Enter. The search text goes to Open-Meteo's place search, and ipwho.is is no longer asked. The same can be set as `auto_location = false` with `latitude`, `longitude` and `city` under `[weather]`; while `auto_location` is on, those coordinates are not used. To disable weather requests entirely, set the following before starting the app:
 
 ```toml
 [weather]

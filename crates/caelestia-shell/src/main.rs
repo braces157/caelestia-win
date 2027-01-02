@@ -94,7 +94,7 @@ use crate::render::draw::{
     bluetooth_rows, notification_max_scroll, notification_panel_height, audio_app_rows, scroll_audio_apps, paint_dock_icon, DockLook, wifi_rows, SPECTRUM_BANDS,
     RenderCache, PlaybackMotion, audio_bar_key, draw_bar_for_position, draw_dashboard_panel,
     draw_calendar_panel, draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel,
-    settings_hub::{draw_settings_hub, SettingsHubState},
+    settings_hub::{draw_settings_hub, PlaceSearch, SettingsHubState},
     BarHitAction, HitRegion, PanelClickAction, PanelHitRegion, PopoutContent, RenderSnapshot,
 };
 use crate::launcher_window::{LauncherInput, LauncherWindow};
@@ -119,7 +119,7 @@ use crate::services::system::{
     brightness_level, BrightnessController, BrightnessNotifications, capture_window_preview,
     open_windows_settings, perform_session_action, prime_cpu_tracker, read_battery_state,
     read_lock_keys, sample_sys_gauges_with_network, set_detected_gpu_name, set_power_profile,
-    spawn_brightness_service, spawn_network_and_bluetooth_services, spawn_weather_service,
+    search_weather_places, spawn_brightness_service, spawn_network_and_bluetooth_services, spawn_weather_service,
     spawn_window_icons, set_keep_awake, RadioController, RadioSwitch,
 };
 use crate::services::tasks::{focused_window, open_start_menu, spawn_task_icons, spawn_task_service};
@@ -1836,6 +1836,7 @@ struct ShellApp {
     /// re-entering the Media page or re-enabling lyrics can retry it.
     lyrics_failed: Option<LyricsRequestKey>,
     lyrics_ctl: LyricsController,
+    weather_ctl: std::sync::mpsc::Sender<caelestia_core::config::WeatherConfig>,
     devices_ctl: DeviceListController,
     /// Settings changed on the Settings page and not yet written to the file.
     unsaved: Vec<Setting>,
@@ -1950,7 +1951,7 @@ impl ShellApp {
         let brightness_ctl = spawn_brightness_service(sender.clone());
         let radio_ctl = spawn_network_and_bluetooth_services(sender.clone());
         let keyboard_ctl = spawn_keyboard_layout_service(sender.clone());
-        spawn_weather_service(config.weather.clone(), sender.clone());
+        let weather_ctl = spawn_weather_service(config.weather.clone(), sender.clone());
         let lyrics_tx = sender.clone();
         let lyrics_ctl = spawn_lyrics_service(config.media.lyrics, move |key, lyrics, failed| {
             lyrics_tx.send(ShellEvent::Lyrics { key, lyrics, failed });
@@ -2007,6 +2008,7 @@ impl ShellApp {
             lyrics_requested: None,
             lyrics_failed: None,
             lyrics_ctl,
+            weather_ctl,
             devices_ctl,
             unsaved: Vec::new(),
             reset_pending: false,
@@ -2732,6 +2734,9 @@ impl ShellApp {
         if old.media.preferred_players != self.config.media.preferred_players {
             self.media_ctl.set_preferred_players(self.config.media.preferred_players.clone());
         }
+        if old.weather != self.config.weather {
+            let _ = self.weather_ctl.send(self.config.weather.clone());
+        }
         let (before, after) = (&old.appearance, &self.config.appearance);
         if before.theme != after.theme
             || before.dynamic_wallpaper != after.dynamic_wallpaper
@@ -3065,6 +3070,9 @@ impl ShellApp {
             Ok(win) => {
                 self.settings_hub.scroll_px = 0.0;
                 self.settings_hub.hovered = None;
+                self.settings_hub.place_query.clear();
+                self.settings_hub.place_focus = false;
+                self.settings_hub.place_search = PlaceSearch::Idle;
                 self.settings_hub.saved_flash = 0.0;
                 self.settings_saved_flash_at = None;
                 self.settings_window = Some(win);
@@ -3193,6 +3201,23 @@ impl ShellApp {
                             }
                         }
                     }
+                    PanelClickAction::WeatherField => {
+                        self.settings_hub.place_focus = true;
+                        if let Some(win) = &mut self.settings_window { win.mark_dirty(); }
+                    }
+                    PanelClickAction::WeatherPlace(index) => {
+                        // The list stays: if the card shrank, a double click would hit what moves under the pointer.
+                        if let PlaceSearch::Found(places) = &self.settings_hub.place_search
+                            && let Some(place) = places.get(index).cloned()
+                        {
+                            self.change_setting(Setting::WeatherPlace {
+                                latitude: place.latitude,
+                                longitude: place.longitude,
+                                // shortcut: leaks one name per pick to keep `Setting` Copy, own the text if settings get more of it
+                                city: place.name.leak(),
+                            }, false);
+                        }
+                    }
                     PanelClickAction::EditConfig => {
                         self.save_settings();
                         let _ = std::process::Command::new("notepad.exe").arg(config_file_path()).spawn();
@@ -3227,6 +3252,13 @@ impl ShellApp {
                 },
                 SettingsWindowEvent::SliderDrag { slider, fraction } => {
                     self.change_setting(slider.at(fraction), true);
+                }
+                SettingsWindowEvent::Typed(input) => {
+                    if input == LauncherInput::Close { self.settings_hub.place_focus = false; }
+                    if let Some(query) = self.settings_hub.type_place(input) {
+                        search_weather_places(query, self.bus.sender());
+                    }
+                    if let Some(win) = &mut self.settings_window { win.mark_dirty(); }
                 }
                 SettingsWindowEvent::Scroll(delta) => {
                     if let Some(win) = &mut self.settings_window {
@@ -3673,6 +3705,13 @@ impl ShellApp {
                 self.weather = w;
                 let on_bar = self.any_mod_flags.has_weather() || self.config.bar.is_island();
                 for h in &mut self.hosts { h.bar_dirty |= on_bar; h.panel_dirty |= h.dash_open; }
+            }
+            ShellEvent::WeatherPlaces { query, places } => {
+                let hub = &mut self.settings_hub;
+                if hub.place_search == PlaceSearch::Searching && hub.place_query.trim() == query {
+                    hub.place_search = places.map_or(PlaceSearch::Failed, PlaceSearch::Found);
+                    if let Some(win) = &mut self.settings_window { win.mark_dirty(); }
+                }
             }
             ShellEvent::SysGaugesUpdated(g) => {
                 self.gauges = g;
@@ -4677,7 +4716,7 @@ impl ShellApp {
             PanelClickAction::ImportPins => self.import_windows_pins(),
             PanelClickAction::SelectKeyboardLayout(hkl) => self.keyboard_ctl.select_layout(hkl),
             PanelClickAction::SettingsNav(_) | PanelClickAction::CloseSettings
-            | PanelClickAction::ResetDefaults | PanelClickAction::OpenExternalUrl(_)
+            | PanelClickAction::ResetDefaults | PanelClickAction::WeatherPlace(_) | PanelClickAction::WeatherField | PanelClickAction::OpenExternalUrl(_)
             | PanelClickAction::ToggleFastStartup => {}
         }
     }
@@ -4968,6 +5007,9 @@ impl ShellApp {
             let fonts = &self.fonts;
             let cache = &self.settings_cache;
             let hub = &mut self.settings_hub;
+            // The field is gone, for example after an edit of the config file.
+            hub.place_focus &= hub.section == 5 && !snap.config.weather.auto_location;
+            win.set_typing(hub.place_focus);
             win.render_with(|dc, off, w_px, h_px, scale, hits| {
                 draw_settings_hub(dc, off, fonts, cache, &snap, hub, w_px, h_px, scale, hits)
             })?;
