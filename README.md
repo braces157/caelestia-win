@@ -184,7 +184,7 @@ hide_on_fullscreen = true
 - **Portrait** — Place a square `profile.png` beside the config and restart. Without a picture the profile card shows a moon.
 - **Displays** — Edit the generated `monitors` entries. The default for `DISPLAY2` is a compact bar. Set `compact = false` to use the full layout, or supply per-monitor `modules` and `bar_width_dp`.
 - **MotionWM** — Workspaces come from MotionWM's `[bar_compat]` server at `ws://127.0.0.1:6123`; change the address under `[motionwm]`. MotionWM already leaves Caelestia's windows alone. GlazeWM speaks the same protocol, so it works too.
-- **Reloading** — Bar styles, modules, visualizer settings and themes hot-reload on save. Restart for changes to the portrait, weather provider settings or MotionWM connection.
+- **Reloading** — Bar styles, modules, visualizer settings, themes and weather settings hot-reload on save. Restart for changes to the portrait or MotionWM connection.
 
 See the [configuration definitions and defaults](crates/caelestia-core/src/config.rs) for the complete field list.
 

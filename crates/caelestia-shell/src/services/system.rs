@@ -1195,9 +1195,9 @@ pub fn spawn_weather_service(mut cfg: WeatherConfig, sender: EventSender) -> std
                         Err(TryRecvError::Empty) => {
                             if let Some(w) = weather {
                                 has_weather = true;
-                                sender.send(ShellEvent::WeatherUpdated(w));
+                                sender.send_blocking(ShellEvent::WeatherUpdated(w));
                             } else if !has_weather {
-                                sender.send(ShellEvent::WeatherUpdated(WeatherState {
+                                sender.send_blocking(ShellEvent::WeatherUpdated(WeatherState {
                                     unavailable: true, ..Default::default()
                                 }));
                             }
@@ -1205,7 +1205,7 @@ pub fn spawn_weather_service(mut cfg: WeatherConfig, sender: EventSender) -> std
                         }
                     }
                 } else {
-                    sender.send(ShellEvent::WeatherUpdated(WeatherState::default()));
+                    sender.send_blocking(ShellEvent::WeatherUpdated(WeatherState::default()));
                     rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
                 };
                 match next {
@@ -1233,7 +1233,7 @@ pub fn search_weather_places(query: String, sender: EventSender) {
             if thai { "th" } else { "en" }
         );
         let places = winhttp_get("geocoding-api.open-meteo.com", &path, true).and_then(|body| parse_places(&body));
-        sender.send(ShellEvent::WeatherPlaces { query, places });
+        sender.send_blocking(ShellEvent::WeatherPlaces { query, places });
     });
 }
 

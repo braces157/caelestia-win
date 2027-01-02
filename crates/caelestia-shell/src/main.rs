@@ -3108,7 +3108,7 @@ impl ShellApp {
         };
         next.media.lyrics = defaults.media.lyrics;
         self.apply_config(next);
-        self.unsaved.clear();
+        self.unsaved.retain(|setting| setting.survives_reset());
         self.reset_pending = true;
         self.save_retries = 0;
         self.clear_settings_saved_flash();

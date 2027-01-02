@@ -280,6 +280,11 @@ fn set_clamped(dst: &mut f32, value: f32, min: f32, max: f32) {
 }
 
 impl Setting {
+    /// Whether "Reset defaults" leaves this change alone, so that it still has to be saved.
+    pub fn survives_reset(self) -> bool {
+        !self.apply_fields(&mut ShellConfig::default()).iter().any(|field| RESET_DEFAULTS_FIELDS.contains(field))
+    }
+
     /// Applies the change and returns all config fields modified.
     pub fn apply_fields(self, cfg: &mut ShellConfig) -> Vec<Field> {
         match self {
@@ -915,7 +920,8 @@ mod tests {
         Setting::WeatherAutoLocation(true).apply(&mut cfg);
         assert!(cfg.weather.auto_location);
         assert_eq!(cfg.weather.city.as_deref(), Some("หางดง"));
-        assert!(!reset_defaults_fields().iter().any(|(section, _)| *section == "weather"));
+        assert!(place.survives_reset() && Setting::WeatherAutoLocation(false).survives_reset());
+        assert!(!Setting::Lyrics(false).survives_reset() && !Setting::ApplyPreset("taskbar").survives_reset());
     }
 
     #[test]
