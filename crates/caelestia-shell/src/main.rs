@@ -653,6 +653,14 @@ fn framed_reveal((w, h): (f32, f32), side: BarPosition, base: f32, start: f32, s
     }
 }
 
+/// The dashboard of a framed top or bottom bar. A thick bar on a short screen
+/// leaves less height than it usually takes, so it shrinks to fit.
+fn framed_dashboard(spec: &FrameGeometrySpec, s: f32) -> Dashboard {
+    let avail_w = spec.width - 2. * (spec.border_t + spec.inner_r + spec.fillet_r) - 8. * s;
+    let avail_h = (spec.inner_rect().h - 8. * s).max(1.);
+    Dashboard::new(spec.width, spec.height, Dashboard::scale_for_height(avail_h).min(s), avail_w.max(200. * s))
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PanelContentXform {
     /// Borderless floating panel: directional 8px nudge + center-anchored scale around `reveal`.
@@ -997,12 +1005,15 @@ impl MonitorHost {
         pending.0.clear();
         file_drop::register(bar_input_hwnd, mon_idx);
 
-        let dash_avail_w = if horizontal && bar_borderless {
-            (w as f32 - 48. * s).max(200. * s)
-        } else if horizontal {
-            (w as f32 - 2. * (border_t_px + spec.inner_r + spec.fillet_r) - 8. * s).max(200. * s)
+        let dashboard = if horizontal && !bar_borderless {
+            framed_dashboard(&spec, s)
         } else {
-            (w as f32 - bar_w_px - border_t_px - 2. * spec.inner_r - 40. * s).max(200. * s)
+            let avail_w = if horizontal {
+                w as f32 - 48. * s
+            } else {
+                w as f32 - bar_w_px - border_t_px - 2. * spec.inner_r - 40. * s
+            };
+            Dashboard::new(w as f32, h as f32, s, avail_w.max(200. * s))
         };
 
         Ok(Self {
@@ -1025,7 +1036,7 @@ impl MonitorHost {
             ws_trail: WorkspaceTrailAnim::new(),
             ws_sample: Instant::now(),
             dash_anim: TimedAnim::new(0.0, AnimCurve::ExpressiveDefaultSpatial),
-            dashboard: Dashboard::new(w as f32, h as f32, s, dash_avail_w),
+            dashboard,
             popout_anim: TimedAnim::new(0.0, AnimCurve::ExpressiveDefaultSpatial),
             popout_content: TimedAnim::new(1., AnimCurve::Standard),
             popout_x_anim: TimedAnim::new(w as f32 * 0.5, AnimCurve::ExpressiveDefaultSpatial),
@@ -6277,6 +6288,34 @@ mod fullscreen_tests {
                     if t == 1.0 {
                         assert_eq!(middle.region, middle.content);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn framed_dashboard_fits_beside_a_thick_bar() {
+        let none = PanelProtrusion::default();
+        for side in [BarPosition::Top, BarPosition::Bottom] {
+            for (w, h, s, bar_dp) in [
+                (1366.0, 768.0, 2.0, 160.0), (1366.0, 768.0, 2.0, 60.0), (1920.0, 1080.0, 1.0, 60.0),
+                (1920.0, 1080.0, 2.0, 160.0), (3840.0, 2160.0, 2.0, 60.0),
+            ] {
+                let spec = FrameGeometrySpec {
+                    width: w, height: h, bar_side: side, bar_w: bar_dp * s, border_t: 10.0 * s,
+                    inner_r: 25.0 * s, fillet_r: 20.0 * s, panel_r: 28.0 * s,
+                    top_panel: none, left_panel: none, right_panel: none, bottom_panel: none,
+                };
+                let (dash_w, dash_h) = framed_dashboard(&spec, s).size();
+                let (reveal, inner) = (framed_reveal((w, h), side, spec.bar_w, 0.0, dash_w, dash_h), spec.inner_rect());
+                let case = format!("{side:?} {w}x{h} at {s}, bar {bar_dp}: {reveal:?}");
+                assert!(reveal.y >= inner.y && reveal.bottom() <= inner.bottom(), "{case}");
+                // Where the click area of a bottom dashboard is held on screen, nothing moves it.
+                assert!(side == BarPosition::Top || reveal.y >= 10.0 * s, "{case}");
+                // The default bar leaves enough room for the usual size.
+                if bar_dp == 60.0 {
+                    let avail_w = w - 2.0 * 55.0 * s - 8.0 * s;
+                    assert_eq!((dash_w, dash_h), Dashboard::new(w, h, s, avail_w).size(), "{case}");
                 }
             }
         }

@@ -56,6 +56,11 @@ impl Dashboard {
         Self { page_snapshot: false, scale, size, start, selected: 0, previous: 0, progress, lyrics_open: false, lyrics_scroll: 0, switch_flip: None }
     }
 
+    /// The largest scale at which the dashboard is no taller than `available` pixels.
+    pub fn scale_for_height(available: f32) -> f32 {
+        available / HEIGHT
+    }
+
     /// Paint a stationary page once. During the slide the compositor owns
     /// its translation and the independently moving tab underline.
     pub fn snapshot(&self, page: u8) -> Self {
