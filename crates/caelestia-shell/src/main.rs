@@ -1148,8 +1148,12 @@ impl MonitorHost {
     }
 
     /// How far the bar has slid toward its screen edge.
+    fn bar_slide(&self) -> f32 {
+        (self.bar_w_px + 6.0 * self.desc.scale()) * self.hide_anim.value
+    }
+
     fn slide_bar(&mut self) -> Result<()> {
-        let far = (self.bar_w_px + 6.0 * self.desc.scale()) * self.hide_anim.value;
+        let far = self.bar_slide();
         let (dx, dy) = match self.bar_pos {
             BarPosition::Left => (-far, 0.),
             BarPosition::Right => (far, 0.),
@@ -1500,10 +1504,11 @@ impl MonitorHost {
             let target_w = rw_dp * s;
             let rw = target_w * right_t;
             let rh = (rh_dp * s).min(self.right_panel_max_height_px(cfg, top_anchor));
-            // Room along the side edges that the bar leaves free.
+            // Room along the side edges that the bar leaves free, also while it slides away.
+            let bar = (self.bar_w_px - self.bar_slide()).clamp(0.0, self.bar_w_px);
             let (lo, hi) = match self.bar_pos {
-                BarPosition::Top => (self.bar_w_px, h),
-                BarPosition::Bottom => (0.0, h - self.bar_w_px),
+                BarPosition::Top => (bar, h),
+                BarPosition::Bottom => (0.0, h - bar),
                 _ => (0.0, h),
             };
             let ry = if top_anchor && connects {
@@ -5015,6 +5020,7 @@ impl ShellApp {
                 if h.hide_anim.step(dt) {
                     h.slide_bar()?;
                     dock_motion = true;
+                    h.clip_dirty |= h.right_mode != RightPanelMode::None;
                 }
                 dock_motion |= h.dock_amount.step(dt) || h.dock_moving || !jumps.is_empty();
                 let gap = h.dock_target - h.dock_pos;
