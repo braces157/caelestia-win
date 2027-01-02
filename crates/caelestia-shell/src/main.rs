@@ -3707,10 +3707,10 @@ impl ShellApp {
                 for h in &mut self.hosts { h.bar_dirty |= on_bar; h.panel_dirty |= h.dash_open; }
             }
             ShellEvent::WeatherPlaces { query, places } => {
-                let hub = &mut self.settings_hub;
-                if hub.place_search == PlaceSearch::Searching && hub.place_query.trim() == query {
-                    hub.place_search = places.map_or(PlaceSearch::Failed, PlaceSearch::Found);
-                    if let Some(win) = &mut self.settings_window { win.mark_dirty(); }
+                if self.settings_hub.place_answer(&query, places)
+                    && let Some(win) = &mut self.settings_window
+                {
+                    win.mark_dirty();
                 }
             }
             ShellEvent::SysGaugesUpdated(g) => {

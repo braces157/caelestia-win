@@ -118,6 +118,21 @@ impl SettingsHubState {
         None
     }
 
+    /// Takes the answer to a place search, `None` when it failed. Returns whether it was used.
+    pub fn place_answer(&mut self, query: &str, places: Option<Vec<WeatherPlace>>) -> bool {
+        let wanted = match self.place_search {
+            PlaceSearch::Searching => true,
+            // The failure may be of an older search for the same text.
+            PlaceSearch::Failed => places.is_some(),
+            _ => false,
+        };
+        let used = wanted && self.place_query.trim() == query;
+        if used {
+            self.place_search = places.map_or(PlaceSearch::Failed, PlaceSearch::Found);
+        }
+        used
+    }
+
     /// Steps the live Animation Feel preview pill on the Workspaces page.
     /// Returns true only when the preview visually changed (0 repaints while resting between hops).
     pub fn step_ws_preview(&mut self, dt: f32, style: WorkspaceAnimStyle, trail_on: bool) -> bool {
@@ -2526,6 +2541,17 @@ mod tests {
         assert_eq!(hub.type_place(LauncherInput::Accept), None);
         hub.type_place(LauncherInput::EraseWord);
         assert_eq!((hub.place_query.as_str(), &hub.place_search), ("แม่ ", &PlaceSearch::Idle));
+    }
+
+    #[test]
+    fn a_late_failure_does_not_hide_the_places_of_a_repeated_search() {
+        let mut hub = SettingsHubState { place_query: "Berlin ".into(), place_search: PlaceSearch::Searching, ..Default::default() };
+        assert!(!hub.place_answer("Bern", Some(Vec::new())));
+        assert!(hub.place_answer("Berlin", None));
+        assert_eq!(hub.place_search, PlaceSearch::Failed);
+        assert!(hub.place_answer("Berlin", Some(Vec::new())));
+        assert!(!hub.place_answer("Berlin", None));
+        assert_eq!(hub.place_search, PlaceSearch::Found(Vec::new()));
     }
 
     #[test]
