@@ -983,6 +983,13 @@ fn hardware_names_lose_only_their_noise() {
     assert_eq!(short_hardware("Intel Arc 130T GPU (16GB)"), "Intel Arc 130T GPU (16GB)");
 }
 
+#[cfg(test)]
+#[test]
+fn windows_versions_are_told_apart_by_build() {
+    use crate::services::system::windows_name;
+    assert_eq!(["NT 10.0.19045", "NT 10.0.22000", "NT 10.0.26300", "NT 10.0"].map(windows_name), ["Windows 10", "Windows 11", "Windows 11", "Windows"]);
+}
+
 /// The profile card as `fastfetch` would print it.
 fn fetch(ui: &Panel<'_>, snap: &RenderSnapshot<'_>, cache: &RenderCache, bounds: RectF, hovered: bool) -> Result<()> {
     use caelestia_core::config::LogoStyle;
@@ -1004,9 +1011,10 @@ fn fetch(ui: &Panel<'_>, snap: &RenderSnapshot<'_>, cache: &RenderCache, bounds:
         bar_marks::draw_bar_logo(ui.dc, cache, ui.fonts, logo, scale * grow, false, kind, key, p)?;
     }
     let minutes = g.uptime_secs / 60;
+    let kernel = crate::services::system::kernel_version();
     let lines = [
-        ("OS", "Windows 11".to_string()),
-        ("Kernel", crate::services::system::kernel_version().to_string()),
+        ("OS", crate::services::system::windows_name(kernel).to_string()),
+        ("Kernel", kernel.to_string()),
         ("WM", if snap.motionwm.connected { "MotionWM".into() } else { "DWM".into() }),
         ("CPU", short_hardware(&g.cpu_name)),
         ("GPU", short_hardware(&g.gpu_name)),

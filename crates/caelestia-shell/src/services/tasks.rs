@@ -614,6 +614,34 @@ pub fn windows_taskbar_pins() -> Vec<String> {
 /// `kept` when it passes arguments, such as a browser profile or a web app.
 /// Windows deletes the original when the app is unpinned there.
 fn link_target(link: &std::path::Path, kept: &std::path::Path) -> Option<String> {
+    let (path, arguments) = read_link(link)?;
+    // File Explorer's own pin has no path.
+    if path.is_empty() && link.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("File Explorer")) {
+        return Some(format!(r"{}\explorer.exe", std::env::var("SystemRoot").ok()?));
+    }
+    if !path.to_lowercase().ends_with(".exe") || !std::path::Path::new(&path).is_file() {
+        return None;
+    }
+    if arguments.is_empty() {
+        return Some(path);
+    }
+    std::fs::create_dir_all(kept).ok()?;
+    let name = link.file_stem()?.to_string_lossy();
+    for n in 1..100 {
+        // Another shortcut of that name is a pin of its own and must keep what it opens.
+        let copy = kept.join(if n == 1 { format!("{name}.lnk") } else { format!("{name} ({n}).lnk") });
+        if !copy.exists() {
+            std::fs::copy(link, &copy).ok()?;
+        } else if read_link(&copy).is_none_or(|(p, a)| !p.eq_ignore_ascii_case(&path) || a != arguments) {
+            continue;
+        }
+        return Some(copy.to_string_lossy().into_owned());
+    }
+    None
+}
+
+/// Program and arguments of a shortcut.
+fn read_link(link: &std::path::Path) -> Option<(String, String)> {
     unsafe {
         let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         shell.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(link.as_os_str()), STGM_READ).ok()?;
@@ -621,22 +649,11 @@ fn link_target(link: &std::path::Path, kept: &std::path::Path) -> Option<String>
         shell.GetPath(&mut path, std::ptr::null_mut(), 0).ok()?;
         let len = path.iter().position(|&c| c == 0)?;
         let path = wide_str(&path, len);
-        // File Explorer's own pin has no path.
-        if path.is_empty() && link.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("File Explorer")) {
-            return Some(format!(r"{}\explorer.exe", std::env::var("SystemRoot").ok()?));
-        }
-        if !path.to_lowercase().ends_with(".exe") || !std::path::Path::new(&path).is_file() {
-            return None;
-        }
         // Long enough for any command line, as a cut one would start something else.
         let mut arguments = vec![0u16; 32768];
         shell.GetArguments(&mut arguments).ok()?;
-        if arguments[0] == 0 {
-            return Some(path);
-        }
-        let copy = kept.join(link.file_name()?);
-        std::fs::create_dir_all(kept).and_then(|()| std::fs::copy(link, &copy)).ok()?;
-        Some(copy.to_string_lossy().into_owned())
+        let len = arguments.iter().position(|&c| c == 0)?;
+        Some((path, wide_str(&arguments, len)))
     }
 }
 
@@ -702,6 +719,13 @@ mod tests {
         let (work, home) = (make("Work.lnk", "--profile=work"), make("Home.lnk", "--profile=home"));
         let pins = [link_target(&work, &kept).unwrap(), link_target(&home, &kept).unwrap()];
         assert!(!caelestia_core::tasks::same_app(&pins[0], &pins[1]), "two profiles are two pins");
+        // Importing again adds nothing, and a new pin of the same name leaves the old one alone.
+        assert_eq!(link_target(&work, &kept).as_ref(), Some(&pins[0]));
+        make("Work.lnk", "--profile=other");
+        let other = link_target(&work, &kept).unwrap();
+        assert!(!pins.contains(&other));
+        assert_eq!(link_target(&work, &kept), Some(other));
+        assert_eq!(read_link(std::path::Path::new(&pins[0])).unwrap().1, "--profile=work");
         // Unpinned in Windows, which takes the original away.
         std::fs::remove_file(work).unwrap();
         assert!(std::path::Path::new(&pins[0]).is_file());

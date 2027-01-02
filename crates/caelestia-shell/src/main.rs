@@ -2229,12 +2229,12 @@ impl ShellApp {
         if !explorer_shell_responsive() {
             return;
         }
-        let tray = is_tray_service_active();
         if stop_tray_service() {
             self.sync_windows_taskbar();
-            if tray {
-                spawn_tray_service(self.bus.sender());
-            }
+        }
+        // Also after a stop that took too long: the start then waits for it to finish.
+        if self.bar_enabled {
+            spawn_tray_service(self.bus.sender());
         }
     }
 
@@ -3499,6 +3499,8 @@ impl ShellApp {
                 }
             }
             ShellEvent::LauncherApps(apps) => {
+                // A click still waiting means a row of the list on screen.
+                self.handle_launcher_input();
                 // Nothing at all means that reading failed.
                 if !apps.is_empty() || self.launcher_apps.is_none() {
                     self.launcher_apps = Some(apps);
@@ -4428,8 +4430,11 @@ impl ShellApp {
             }
         } else if h.popout_kind == PopoutKind::Audio {
             if scroll_audio_apps(&mut self.audio, step) {
-                h.hovered_panel_idx = None;
-                h.panel_dirty = true;
+                // One that is still closing on another monitor shows the same list.
+                for h in self.hosts.iter_mut().filter(|h| h.popout_kind == PopoutKind::Audio) {
+                    h.hovered_panel_idx = None;
+                    h.panel_dirty = true;
+                }
             }
         } else if h.popout_kind == PopoutKind::Calendar {
             h.cal_month_offset += step as i32;

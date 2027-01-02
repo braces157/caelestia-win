@@ -542,6 +542,15 @@ fn read_cpu_name() -> &'static str {
     })
 }
 
+/// Name of a Windows version. Both of them call themselves 10.0.
+pub fn windows_name(kernel: &str) -> &'static str {
+    match kernel.rsplit('.').next().and_then(|build| build.parse::<u32>().ok()) {
+        Some(build) if build >= 22000 => "Windows 11",
+        Some(build) if build >= 10240 => "Windows 10",
+        _ => "Windows",
+    }
+}
+
 /// Windows' own version, such as "NT 10.0.26100".
 pub fn kernel_version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
