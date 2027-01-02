@@ -87,7 +87,7 @@ use crate::platform::instance::{
     spawn_restart_self, SingleInstanceGuard, SHUTDOWN_REQUESTED,
 };
 use crate::platform::monitors::{enumerate_monitors, MonitorDesc};
-use crate::render::compositor::{is_device_lost_err, AttachedPanel, DockMotion, GraphicsEngine, MonitorVisualTree};
+use crate::render::compositor::{framed_content_offset, is_device_lost_err, AttachedPanel, DockMotion, GraphicsEngine, MonitorVisualTree};
 use crate::render::dashboard::{Dashboard, SETTINGS_TAB};
 use crate::render::draw::{
     bar_visualizer::{self, VizAnimState},
@@ -613,8 +613,8 @@ struct FrameLayout {
     content_opacity: f32,
     slide_progress: f32,
     slot: ActivePanelSlot,
-    from_right: bool,
-    from_top: bool,
+    /// Edge a framed panel grows out of
+    side: BarPosition,
     nudge_dir: (f32, f32),
 }
 
@@ -640,6 +640,17 @@ fn attach_panel(
         BarPosition::Right => (RectF::new(w - base - depth, from, depth, span), RectF::new(w - base - depth, along - ch * 0.5, cw, ch)),
     };
     AttachedPanel { side, region, content, gaps: (from - lo, hi - to) }
+}
+
+/// What shows of a framed panel `depth` pixels out of the border on `side`, which
+/// is `base` thick. It takes `start..start + span` along that edge.
+fn framed_reveal((w, h): (f32, f32), side: BarPosition, base: f32, start: f32, span: f32, depth: f32) -> RectF {
+    match side {
+        BarPosition::Left => RectF::new(base, start, depth, span),
+        BarPosition::Right => RectF::new(w - base - depth, start, depth, span),
+        BarPosition::Top => RectF::new(start, base, span, depth),
+        BarPosition::Bottom => RectF::new(start, h - base - depth, span, depth),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -901,10 +912,9 @@ impl MonitorHost {
         let (bar_w_dp, border_t_dp, compact, mods) = cfg.resolved_monitor(&desc.device_name, desc.is_portrait());
         let mod_flags = ModuleFlags::from_modules(mods);
         let bar_pos = cfg.bar.bar_position();
-        let bar_style = cfg.bar.bar_style();
         let horizontal = bar_pos.is_horizontal();
-        // Concave 4-edge frame path is Left-bar only; other styles/positions use borderless glass pills + floating cards.
-        let bar_borderless = !bar_style.has_frame() || bar_pos != BarPosition::Left;
+        // Only the frame style runs a concave border around the screen; the others use borderless glass pills + floating cards.
+        let bar_borderless = !cfg.bar.is_classic_frame();
         let bar_w_px = (bar_w_dp * s).round();
         let border_t_px = if bar_borderless { 0.0 } else { (border_t_dp * s).round() };
         let w = desc.width();
@@ -944,15 +954,16 @@ impl MonitorHost {
         let spec = FrameGeometrySpec {
             width: w as f32,
             height: h as f32,
+            bar_side: bar_pos,
             bar_w: bar_w_px,
             border_t: border_t_px,
             inner_r: cfg.appearance.border_rounding_dp * s,
             fillet_r: cfg.appearance.border_smoothing_dp * s,
             panel_r: cfg.appearance.panel_rounding_dp * s,
-            top_dashboard: PanelProtrusion::default(),
-            left_popout: PanelProtrusion::default(),
+            top_panel: PanelProtrusion::default(),
+            left_panel: PanelProtrusion::default(),
             right_panel: PanelProtrusion::default(),
-            bottom_launcher: PanelProtrusion::default(),
+            bottom_panel: PanelProtrusion::default(),
         };
 
         let tint = palette.surface.with_alpha(cfg.appearance.surface_opacity);
@@ -986,8 +997,10 @@ impl MonitorHost {
         pending.0.clear();
         file_drop::register(bar_input_hwnd, mon_idx);
 
-        let dash_avail_w = if horizontal {
+        let dash_avail_w = if horizontal && bar_borderless {
             (w as f32 - 48. * s).max(200. * s)
+        } else if horizontal {
+            (w as f32 - 2. * (border_t_px + spec.inner_r + spec.fillet_r) - 8. * s).max(200. * s)
         } else {
             (w as f32 - bar_w_px - border_t_px - 2. * spec.inner_r - 40. * s).max(200. * s)
         };
@@ -1251,7 +1264,10 @@ impl MonitorHost {
         };
         let (pw, ph) = render::draw::popout_size(kind, content);
         let (max_w, max_h) = if self.bar_pos.is_horizontal() {
-            (w - 24.0 * s, h - self.bar_w_px - 24.0 * s)
+            (
+                w - (self.border_t_px + inner_r + fillet_r) * 2.0 - 24.0 * s,
+                h - self.bar_w_px - self.border_t_px - inner_r * 2.0 - 24.0 * s,
+            )
         } else {
             (
                 w - self.bar_w_px - self.border_t_px - inner_r * 2.0 - 16.0 * s,
@@ -1272,7 +1288,8 @@ impl MonitorHost {
         let inner_r = cfg.appearance.border_rounding_dp * s;
         let fillet_r = cfg.appearance.border_smoothing_dp * s;
         let margin = if top_anchor { inner_r + fillet_r + 12.0 * s } else { inner_r + 20. * s };
-        (h - self.border_t_px * 2.0 - 2.0 * margin).max(0.0)
+        let bar = if self.bar_pos.is_horizontal() { self.bar_w_px } else { self.border_t_px };
+        (h - bar - self.border_t_px - 2.0 * margin).max(0.0)
     }
 
     /// Sizes the notification center for its contents and keeps the scroll in range.
@@ -1300,9 +1317,13 @@ impl MonitorHost {
         }
     }
 
-    /// How close to the end of the bar a popup may sit. Joined ones need room for their corners.
+    /// How close to the end of the bar a popup may sit. Joined ones need room for
+    /// their corners, and in the classic frame for the border and its corners too.
     fn popout_margin(&self, cfg: &ShellConfig) -> f32 {
         let s = self.desc.scale();
+        if !self.bar_borderless {
+            return self.border_t_px + (cfg.appearance.border_rounding_dp + cfg.appearance.border_smoothing_dp + 8.0) * s;
+        }
         if self.connects(cfg) { (cfg.appearance.border_smoothing_dp + 6.0) * s } else { 10.0 * s }
     }
 
@@ -1319,7 +1340,7 @@ impl MonitorHost {
         let (lo, hi) = match self.bar_pos {
             BarPosition::Left => (self.bar_w_px + margin, w - self.border_t_px - margin),
             BarPosition::Right => (self.border_t_px + margin, w - self.bar_w_px - margin),
-            BarPosition::Top | BarPosition::Bottom => (margin, w - margin),
+            BarPosition::Top | BarPosition::Bottom => (self.border_t_px + margin, w - self.border_t_px - margin),
         };
         let anchor = match self.bar_pos {
             // Beside a vertical bar, the nearest corner is as close as it gets.
@@ -1354,19 +1375,11 @@ impl MonitorHost {
     }
 
     fn clamped_popout_y(&self, center_y: f32, ph: f32, cfg: &ShellConfig) -> f32 {
-        let s = self.desc.scale();
         let h = self.desc.height() as f32;
-        if self.bar_borderless {
-            let min_y = self.popout_margin(cfg);
-            let max_y = (h - ph - min_y).max(min_y);
-            let y = cfg.bar.popup_place().start(center_y, ph, min_y, max_y + ph);
-            return self.dock_to_edge(y, ph, (min_y, max_y + ph), h, cfg);
-        }
-        let inner_r = cfg.appearance.border_rounding_dp * s;
-        let fillet_r = cfg.appearance.border_smoothing_dp * s;
-        let min_y = self.border_t_px + inner_r + fillet_r + 8.0 * s;
-        let max_y = (h - self.border_t_px - inner_r - fillet_r - ph - 8.0 * s).max(min_y);
-        cfg.bar.popup_place().start(center_y, ph, min_y, max_y + ph)
+        let min_y = self.popout_margin(cfg);
+        let max_y = (h - ph - min_y).max(min_y);
+        let y = cfg.bar.popup_place().start(center_y, ph, min_y, max_y + ph);
+        self.dock_to_edge(y, ph, (min_y, max_y + ph), h, cfg)
     }
 
     fn clamped_popout_x(&self, center_x: f32, pw: f32, cfg: &ShellConfig) -> f32 {
@@ -1419,10 +1432,15 @@ impl MonitorHost {
             cfg.appearance.border_smoothing_dp * s,
             cfg.appearance.panel_rounding_dp * s,
         );
-        let (mut top_dash, mut left_pop, mut right_pan) = (PanelProtrusion::default(), PanelProtrusion::default(), PanelProtrusion::default());
+        let none = PanelProtrusion::default();
+        let mut spec = FrameGeometrySpec {
+            width: w, height: h, bar_side: self.bar_pos, bar_w: self.bar_w_px, border_t: self.border_t_px, inner_r, fillet_r, panel_r,
+            top_panel: none, left_panel: none, right_panel: none, bottom_panel: none,
+        };
+        let inner = spec.inner_rect();
         let (mut panel_rect, mut final_target_rect, mut target_size) = (None, None, None);
         let (mut glass_opacity, mut content_opacity, mut slide_progress) = (1.0f32, 1.0f32, 1.0f32);
-        let (mut slot, mut from_right, mut from_top, mut nudge_dir) = (ActivePanelSlot::None, false, false, (0.0f32, -1.0f32));
+        let (mut slot, mut side, mut nudge_dir) = (ActivePanelSlot::None, self.bar_pos, (0.0f32, -1.0f32));
         let borderless = self.bar_borderless;
         let edge_inset = if borderless { 10.0 * s } else { self.border_t_px };
         let bar_gap = if borderless { 6.0 * s } else { 0.0 };
@@ -1444,13 +1462,22 @@ impl MonitorHost {
                 BarPosition::Bottom => ((h - self.bar_w_px - bar_gap - target_h).max(10.0 * s), (0.0, 1.0)),
                 BarPosition::Left | BarPosition::Right => (edge_inset, (0.0, -1.0)),
             };
-            top_dash = PanelProtrusion { span_start: dash_x, span_end: dash_x + dash_w, depth: dash_h };
+            // Beside a vertical bar the dashboard comes from the top.
+            let (from, base) = match self.bar_pos {
+                BarPosition::Top | BarPosition::Bottom => (self.bar_pos, self.bar_w_px),
+                BarPosition::Left | BarPosition::Right => (BarPosition::Top, self.border_t_px),
+            };
             let full = RectF::new(dash_x, dash_y, dash_w, target_h);
-            panel_rect = Some(if borderless { full } else { RectF::new(dash_x, dash_y, dash_w, dash_h) });
+            panel_rect = Some(if borderless {
+                full
+            } else {
+                *spec.panel_mut(from) = PanelProtrusion { span_start: dash_x, span_end: dash_x + dash_w, depth: dash_h };
+                framed_reveal((w, h), from, base, dash_x, dash_w, dash_h)
+            });
             final_target_rect = Some(RectF { x: dash_final_x, ..full });
             target_size = Some((dash_w, target_h));
             let op = (dash_t * 1.4).clamp(0.0, 1.0);
-            (glass_opacity, content_opacity, slide_progress, slot, from_top, nudge_dir) = (op, op, dash_t.clamp(0.0, 1.0), ActivePanelSlot::Dashboard, true, nd);
+            (glass_opacity, content_opacity, slide_progress, slot, side, nudge_dir) = (op, op, dash_t.clamp(0.0, 1.0), ActivePanelSlot::Dashboard, from, nd);
             if connects && self.bar_pos.is_horizontal() {
                 let panel = self.attach_to_bar((dash_w, target_h), dash_x + dash_w * 0.5, dash_w, target_h, dash_t);
                 panel_rect = Some(panel.region);
@@ -1471,9 +1498,13 @@ impl MonitorHost {
             panel_rect = Some(if borderless {
                 RectF::new(cur_x, cur_y, target_w, target_h)
             } else {
-                let cur_w = morph_w * pop_t;
-                left_pop = PanelProtrusion { span_start: cur_y, span_end: cur_y + morph_h, depth: cur_w };
-                RectF::new(self.bar_w_px, cur_y, cur_w, morph_h)
+                let (start, span, depth) = if self.bar_pos.is_horizontal() {
+                    (cur_x, morph_w, morph_h * pop_t)
+                } else {
+                    (cur_y, morph_h, morph_w * pop_t)
+                };
+                *spec.panel_mut(self.bar_pos) = PanelProtrusion { span_start: start, span_end: start + span, depth };
+                framed_reveal((w, h), self.bar_pos, self.bar_w_px, start, span, depth)
             });
             final_target_rect = Some(RectF::new(final_x, final_y, target_w, target_h));
             target_size = Some((target_w, target_h));
@@ -1513,12 +1544,14 @@ impl MonitorHost {
             };
             let ry = if top_anchor && connects {
                 lo
+            } else if !borderless {
+                // Inside the frame, whichever edge the bar takes.
+                if top_anchor { inner.y + inner_r + fillet_r + 12.0 * s } else { inner.y + (inner.h.max(rh) - rh) * 0.5 }
             } else if top_anchor {
                 match self.bar_pos {
                     BarPosition::Top => self.bar_w_px + bar_gap + 4.0 * s,
                     BarPosition::Bottom => (edge_inset + 6.0 * s).min((h - self.bar_w_px - bar_gap - rh - 6.0 * s).max(edge_inset)),
-                    _ if borderless => edge_inset + 6.0 * s,
-                    _ => self.border_t_px + inner_r + fillet_r + 12.0 * s,
+                    _ => edge_inset + 6.0 * s,
                 }
             } else {
                 let (min_y, max_bot) = match self.bar_pos {
@@ -1532,29 +1565,29 @@ impl MonitorHost {
             let edge_inset = if connects { 0.0 } else { edge_inset };
             let final_x = if flip_left { edge_inset } else { w - edge_inset - target_w };
             let full = RectF::new(final_x, ry, target_w, rh);
-            if !borderless { right_pan = PanelProtrusion { span_start: ry, span_end: ry + rh, depth: rw }; }
-            panel_rect = Some(if borderless { full } else { RectF::new(w - edge_inset - rw, ry, rw, rh) });
+            let from = if flip_left { BarPosition::Left } else { BarPosition::Right };
+            panel_rect = Some(if borderless {
+                full
+            } else {
+                *spec.panel_mut(from) = PanelProtrusion { span_start: ry, span_end: ry + rh, depth: rw };
+                framed_reveal((w, h), from, self.border_t_px, ry, rh, rw)
+            });
             final_target_rect = Some(full);
             target_size = Some((target_w, rh));
             let op = (right_t * 1.4).clamp(0.0, 1.0);
-            (glass_opacity, content_opacity, slide_progress, slot, from_right, nudge_dir) = (
-                op, op, right_t.clamp(0.0, 1.0), ActivePanelSlot::Right, !flip_left,
+            (glass_opacity, content_opacity, slide_progress, slot, side, nudge_dir) = (
+                op, op, right_t.clamp(0.0, 1.0), ActivePanelSlot::Right, from,
                 if flip_left { (-1.0, 0.0) } else { (1.0, 0.0) },
             );
             if connects {
-                let side = if flip_left { BarPosition::Left } else { BarPosition::Right };
-                let panel = attach_panel((w, h), side, 0.0, (lo, hi), (target_w, rh), ry + rh * 0.5, rh, target_w, right_t);
+                let panel = attach_panel((w, h), from, 0.0, (lo, hi), (target_w, rh), ry + rh * 0.5, rh, target_w, right_t);
                 panel_rect = Some(panel.region);
                 content_opacity = emerge(right_t);
                 attached = Some(panel);
             }
         }
 
-        let spec = FrameGeometrySpec {
-            width: w, height: h, bar_w: self.bar_w_px, border_t: self.border_t_px, inner_r, fillet_r, panel_r,
-            top_dashboard: top_dash, left_popout: left_pop, right_panel: right_pan, bottom_launcher: PanelProtrusion::default(),
-        };
-        FrameLayout { attached, spec, panel_rect, final_target_rect, target_size, glass_opacity, content_opacity, slide_progress, slot, from_right, from_top, nudge_dir }
+        FrameLayout { attached, spec, panel_rect, final_target_rect, target_size, glass_opacity, content_opacity, slide_progress, slot, side, nudge_dir }
     }
 
     fn attach_to_bar(&self, content: (f32, f32), along: f32, span: f32, depth: f32, t: f32) -> AttachedPanel {
@@ -1576,11 +1609,14 @@ impl MonitorHost {
             return Some((target, PanelContentXform::Floating { reveal, xform: self.floating_panel_xform }));
         }
         let brush_offset = if self.dash_open {
-            (0.0, -self.panel_target_size?.1 * (1.0 - self.dash_anim.value.clamp(0.0, 1.0)))
+            let from = if self.bar_pos.is_horizontal() { self.bar_pos } else { BarPosition::Top };
+            framed_content_offset(from, self.panel_target_size?, self.dash_anim.value)
         } else if self.popout_anim.to > 0.5 && self.popout_content.value > 0.5 {
-            (-target.w * (1.0 - self.popout_anim.value.clamp(0.0, 1.0)), 0.0)
+            framed_content_offset(self.bar_pos, (target.w, target.h), self.popout_anim.value)
         } else if self.right_anim.to >= 0.5 {
-            (0.0, 0.0)
+            // These open opposite a bar on the right.
+            let from = if self.bar_pos == BarPosition::Right { BarPosition::Left } else { BarPosition::Right };
+            framed_content_offset(from, (target.w, target.h), self.right_anim.value)
         } else {
             return None;
         };
@@ -5270,7 +5306,7 @@ impl ShellApp {
                 let FrameLayout {
                     attached, spec, panel_rect, final_target_rect, target_size: target_sz,
                     glass_opacity, content_opacity, slide_progress: slide_prog,
-                    slot, from_right, from_top, nudge_dir,
+                    slot, side, nudge_dir,
                 } = h.compute_frame_spec(snap.config, content);
                 let target_changed = h.panel_target_size != target_sz;
                 if h.bar_borderless {
@@ -5305,7 +5341,7 @@ impl ShellApp {
                     if h.panel_rect != panel_rect || target_changed || opacity_changed {
                         h.panel_rect = panel_rect;
                         h.panel_target_size = target_sz;
-                        h.tree.set_panel_bounds(panel_rect, target_sz, content_opacity, slide_prog, from_right, from_top)?;
+                        h.tree.set_panel_bounds(panel_rect, target_sz, content_opacity, slide_prog, side)?;
                         if target_changed {
                             update_left = 0;
                             h.panel_dirty = true;
@@ -6242,6 +6278,38 @@ mod fullscreen_tests {
                         assert_eq!(middle.region, middle.content);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn framed_panels_hang_on_their_edge_and_keep_clicks_aligned() {
+        let (screen, mon) = ((1920.0, 1080.0), RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+        let (base, span, depth) = (60.0, 300.0, 200.0);
+        for side in [BarPosition::Left, BarPosition::Right, BarPosition::Top, BarPosition::Bottom] {
+            let target = framed_reveal(screen, side, base, 400.0, span, depth);
+            for t in [0.25, 0.5, 1.0] {
+                let reveal = framed_reveal(screen, side, base, 400.0, span, depth * t);
+                let edge = match side {
+                    BarPosition::Left => reveal.x,
+                    BarPosition::Right => screen.0 - reveal.right(),
+                    BarPosition::Top => reveal.y,
+                    BarPosition::Bottom => screen.1 - reveal.bottom(),
+                };
+                assert!((edge - base).abs() < 1e-3, "{side:?} at {t}: {reveal:?}");
+                let xform = PanelContentXform::Framed { reveal, brush_offset: framed_content_offset(side, (target.w, target.h), t) };
+                // A spot by the inner edge of the panel shows first, and takes clicks where it shows.
+                let (u, v) = match side {
+                    BarPosition::Left => (target.w - 20.0, 150.0),
+                    BarPosition::Right => (20.0, 150.0),
+                    BarPosition::Top => (150.0, target.h - 20.0),
+                    BarPosition::Bottom => (150.0, 20.0),
+                };
+                let (l, top, r, b) = xform.content_rect_to_screen(mon, RectF::new(u - 5.0, v - 5.0, 10.0, 10.0));
+                let (x, y) = ((l + r) as f32 * 0.5, (top + b) as f32 * 0.5);
+                assert!(reveal.contains(x, y), "{side:?} at {t}: ({x}, {y}) outside {reveal:?}");
+                let (cu, cv) = xform.input_to_content(target, x - target.x, y - target.y).unwrap();
+                assert!((cu - u).abs() < 1.0 && (cv - v).abs() < 1.0, "{side:?} at {t}: ({cu}, {cv})");
             }
         }
     }

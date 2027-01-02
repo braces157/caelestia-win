@@ -571,12 +571,12 @@ impl BarConfig {
 
     /// The classic frame, whose border runs around the whole screen.
     pub fn is_classic_frame(&self) -> bool {
-        self.bar_style().has_frame() && self.bar_position() == BarPosition::Left
+        self.bar_style().has_frame()
     }
 
     /// Whether popups join a borderless bar. The classic frame always does this its own way.
     pub fn popups_connect(&self) -> bool {
-        self.connected_popups && !self.is_classic_frame() && matches!(self.bar_style(), BarStyle::Edge | BarStyle::Frame)
+        self.connected_popups && matches!(self.bar_style(), BarStyle::Edge)
     }
 
     pub fn dashboard_place(&self) -> PanelPlace {
@@ -843,8 +843,8 @@ impl ShellConfig {
     /// bar has to be built again. Everything else can change in place.
     pub fn needs_rebuild(&self, next: &Self) -> bool {
         let (a, b) = (&self.appearance, &next.appearance);
-        let framed_now = self.bar.bar_style().has_frame() && self.bar.bar_position() == BarPosition::Left;
-        let framed_next = next.bar.bar_style().has_frame() && next.bar.bar_position() == BarPosition::Left;
+        let framed_now = self.bar.is_classic_frame();
+        let framed_next = next.bar.is_classic_frame();
         let frame_geom_changed = (framed_now || framed_next)
             && (a.border_thickness_dp != b.border_thickness_dp
                 || a.border_rounding_dp != b.border_rounding_dp
@@ -867,7 +867,7 @@ impl ShellConfig {
 
     /// Resolves effective (bar_width_dp, border_thickness_dp, modules) for a given monitor.
     pub fn resolved_monitor<'a>(&'a self, device_name: &str, is_portrait: bool) -> (f32, f32, bool, &'a [String]) {
-        let island = !self.bar.bar_style().has_frame() || self.bar.bar_position() != BarPosition::Left;
+        let island = !self.bar.is_classic_frame();
         if let Some(ov) = self.monitors.get(device_name) {
             let compact = ov.compact;
             let bar_w = ov.bar_width_dp.unwrap_or(if compact {

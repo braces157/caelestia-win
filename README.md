@@ -33,7 +33,7 @@ Anchor a translucent bar to any screen edge—or float it as a capsule, split pi
 
 ![Horizontal bar styles: Island, Islands, Floating, Pills, Notch and Edge rendered by Caelestia Win](docs/media/bar-styles.png)
 
-<sub>Horizontal bar styles rendered offscreen by Caelestia Win. Every style also supports left, right and bottom placement (with the 4-edge concave `frame` on the left edge).</sub>
+<sub>Horizontal bar styles rendered offscreen by Caelestia Win. Every style also supports left, right and bottom placement. `frame` runs a concave border around the other three edges no matter the chosen layout.</sub>
 
 ### Standalone Settings Hub
 
@@ -215,11 +215,11 @@ windows_key = "start_menu"    # start_menu | dashboard | launcher
 hide_windows_taskbar = false
 ```
 
-These settings are under `[bar]`. `connected_popups` and `auto_hide` do not apply to the classic left frame:
+These settings are under `[bar]`. `connected_popups` and `auto_hide` do not apply to the `frame` style:
 
 ```toml
 [bar]
-connected_popups = false      # popups grow out of edge and frame bars; the Taskbar preset turns it on
+connected_popups = false      # popups grow out of edge bars; the Taskbar preset turns it on
 auto_hide = false             # touch the screen edge to bring the bar back
 auto_hide_delay_ms = 500
 dashboard_position = "center"  # button | left | center | right

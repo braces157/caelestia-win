@@ -577,6 +577,18 @@ fn panel_surface_size((cw, ch): (i32, i32), (tw, th): (f32, f32)) -> (i32, i32) 
     if (nw as i64) * (nh as i64) * 2 < (gw as i64) * (gh as i64) { (nw, nh) } else { (gw, gh) }
 }
 
+/// Where the content of a framed panel sits in its reveal while it slides out of
+/// `side`. The content hangs on the edge that moves. On the right and bottom that
+/// is where the reveal starts, so it needs no offset there.
+pub fn framed_content_offset(side: BarPosition, (w, h): (f32, f32), progress: f32) -> (f32, f32) {
+    let hidden = 1.0 - progress.clamp(0.0, 1.0);
+    match side {
+        BarPosition::Left => (-w * hidden, 0.0),
+        BarPosition::Top => (0.0, -h * hidden),
+        BarPosition::Right | BarPosition::Bottom => (0.0, 0.0),
+    }
+}
+
 pub struct MonitorVisualTree {
     _target: DesktopWindowTarget,
     pub root: ContainerVisual,
@@ -653,11 +665,10 @@ impl MonitorVisualTree {
         } else {
             let d2d_path = gfx.build_d2d_path(initial_spec)?;
             let inner = initial_spec.inner_rect();
-            let top = initial_spec.border_t;
             // Rectangular edges need no mask; only corners and the panel need a geometric clip.
             for r in [
-                RectF::new(0., 0., inner.x, h), RectF::new(inner.right(), 0., top, h),
-                RectF::new(inner.x, 0., inner.w, top), RectF::new(inner.x, h - top, inner.w, top),
+                RectF::new(0., 0., inner.x, h), RectF::new(inner.right(), 0., w - inner.right(), h),
+                RectF::new(inner.x, 0., inner.w, inner.y), RectF::new(inner.x, inner.bottom(), inner.w, h - inner.bottom()),
             ] {
                 if r.w > 0. && r.h > 0. {
                     let g = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, None)?;
@@ -667,8 +678,8 @@ impl MonitorVisualTree {
             }
             let edge = initial_spec.inner_r.ceil().min(inner.w * 0.5).min(inner.h * 0.5);
             if edge > 0. {
-                for x in [inner.x, w - top - edge] {
-                    for y in [inner.y, h - top - edge] {
+                for x in [inner.x, inner.right() - edge] {
+                    for y in [inner.y, inner.bottom() - edge] {
                         let r = RectF::new(x, y, edge, edge);
                         let geom: CompositionGeometry = c.CreatePathGeometryWithPath(&local_path(gfx, &d2d_path, r)?)?.cast()?;
                         let g = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, Some(&geom))?;
@@ -743,15 +754,18 @@ impl MonitorVisualTree {
         }
         let inner = spec.inner_rect();
         let f = spec.fillet_r;
-        let top = spec.top_dashboard;
-        let left = spec.left_popout;
+        let top = spec.top_panel;
+        let left = spec.left_panel;
         let right = spec.right_panel;
+        let bottom = spec.bottom_panel;
         let r = if top.depth > 0. {
             RectF::new(top.span_start - f, inner.y, top.span_end - top.span_start + 2. * f, top.depth)
         } else if left.depth > 0. {
             RectF::new(inner.x, left.span_start - f, left.depth, left.span_end - left.span_start + 2. * f)
         } else if right.depth > 0. {
             RectF::new(inner.right() - right.depth, right.span_start - f, right.depth, right.span_end - right.span_start + 2. * f)
+        } else if bottom.depth > 0. {
+            RectF::new(bottom.span_start - f, inner.bottom() - bottom.depth, bottom.span_end - bottom.span_start + 2. * f, bottom.depth)
         } else {
             return self.panel_glass.group.SetIsVisible(false);
         };
@@ -1163,7 +1177,7 @@ impl MonitorVisualTree {
 
     pub fn set_panel_bounds(
         &mut self, reveal_rect: Option<RectF>, target_size: Option<(f32, f32)>,
-        opacity: f32, slide_progress: f32, slide_from_right: bool, slide_from_top: bool,
+        opacity: f32, slide_progress: f32, side: BarPosition,
     ) -> Result<()> {
         // The caller paints this frame, also while nothing shows yet.
         if let (Some(_), Some(size)) = (reveal_rect, target_size) {
@@ -1171,12 +1185,10 @@ impl MonitorVisualTree {
         }
         match (reveal_rect, target_size) {
             (Some(r), Some((tw, th))) if r.w >= 1.0 && r.h >= 1.0 => {
-                let sp = slide_progress.clamp(0.0, 1.0);
                 self.panel_visual.SetSize(Vector2::new(r.w.min(tw).max(1.0), r.h.min(th).max(1.0)))?;
                 self.panel_visual.SetOffset(Vector3::new(r.x, r.y, 0.0))?;
                 self.panel_visual.SetOpacity(opacity.clamp(0.0, 1.0))?;
-                let dx = if slide_from_right || slide_from_top { 0.0 } else { tw * (sp - 1.0) };
-                let dy = if slide_from_top { th * (sp - 1.0) } else { 0.0 };
+                let (dx, dy) = framed_content_offset(side, (tw, th), slide_progress);
                 self.panel_brush.SetOffset(Vector2::new(dx, dy))?;
                 if let Some(slide) = &self.slide { slide.position(dy)?; }
                 self.panel_visual.SetIsVisible(true)?;
