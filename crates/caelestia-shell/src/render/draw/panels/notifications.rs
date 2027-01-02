@@ -780,7 +780,7 @@ fn draw_clamped_body(
 
     let br = brush(ui.dc, color)?;
     unsafe {
-        ui.dc.DrawTextLayout(Vector2::new(px.x, px.y), &layout, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        draw_layout(ui.dc, Vector2::new(px.x, px.y), &layout, &br);
     }
     Ok(())
 }
@@ -984,7 +984,7 @@ mod tests {
             gauges: &Default::default(),
             notifications: &items,
             tray_icons: &[],
-            active_icon: None,
+            tasks: &Default::default(), active_icon: None,
             active_preview: None,
             brightness_pct: 0.6,
             wifi_radio: Some(true),

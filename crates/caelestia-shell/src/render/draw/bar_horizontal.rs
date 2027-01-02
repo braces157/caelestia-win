@@ -40,11 +40,11 @@ impl CachedText {
                     r.x
                 };
                 let br = brush(dc, c)?;
-                unsafe { dc.DrawTextLayout(Vector2::new(draw_x, r.y), layout, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP) };
+                unsafe { draw_layout(dc, Vector2::new(draw_x, r.y), layout, &br) };
                 return Ok(());
             } else if (r.w - self.max_w).abs() < 0.5 {
                 let br = brush(dc, c)?;
-                unsafe { dc.DrawTextLayout(Vector2::new(r.x, r.y), layout, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP) };
+                unsafe { draw_layout(dc, Vector2::new(r.x, r.y), layout, &br) };
                 return Ok(());
             }
         }
@@ -54,6 +54,7 @@ impl CachedText {
 
 enum ModKind<'a> {
     Logo,
+    Search,
     Workspaces,
     ActiveWindow { title: &'a str, icon: &'static str, text: CachedText },
     Clock {
@@ -69,6 +70,7 @@ enum ModKind<'a> {
     Sysmon,
     Notifications { unread_count: usize },
     Tray { inline: usize, overflow: bool },
+    Tasks(task_buttons::TaskStrip<'a>),
     KeyboardLayout,
     StatusIcons { ids: [&'static str; MAX_STATUS_ICONS], widths: [f32; MAX_STATUS_ICONS], len: u8 },
     Power,
@@ -77,10 +79,30 @@ enum ModKind<'a> {
 struct MeasuredMod<'a> {
     kind: ModKind<'a>,
     width: f32,
-    /// Minimum width when horizontal space is tight (only `ActiveWindow` / `Media` shrink).
+    /// Minimum width when horizontal space is tight (only `ActiveWindow` / `Media` / `Tasks` shrink).
     min_width: f32,
     /// True when the module draws a subtle tonal container in `Frame`/`Floating`/`Edge`.
     tonal_group: bool,
+}
+
+impl MeasuredMod<'_> {
+    /// Gives up to `excess` pixels back and returns how many it did.
+    fn shrink(&mut self, excess: f32) -> f32 {
+        if self.width <= self.min_width {
+            return 0.0;
+        }
+        let before = self.width;
+        match &mut self.kind {
+            ModKind::ActiveWindow { .. } | ModKind::Media { .. } => self.width = (before - excess).max(self.min_width),
+            // Whole buttons at a time, so this can free more than asked.
+            ModKind::Tasks(strip) => {
+                strip.fit(before - excess);
+                self.width = strip.length();
+            }
+            _ => {}
+        }
+        before - self.width
+    }
 }
 
 fn measure_text_layout(
@@ -147,12 +169,13 @@ fn measure_module<'a>(
     has_standalone_viz: bool,
     has_standalone_kb_layout: bool,
     local_time: &windows::Win32::Foundation::SYSTEMTIME,
+    device: &'a str,
 ) -> Option<MeasuredMod<'a>> {
     let dp = |v: f32| v * scale;
     let is_island = matches!(style, BarStyle::Island);
     match id {
-        "logo" => Some(MeasuredMod {
-            kind: ModKind::Logo,
+        "logo" | "search" => Some(MeasuredMod {
+            kind: if id == "logo" { ModKind::Logo } else { ModKind::Search },
             width: dp(if compact { 24.0 } else { 28.0 }),
             min_width: dp(20.0),
             tonal_group: false,
@@ -354,6 +377,15 @@ fn measure_module<'a>(
                 tonal_group: true,
             })
         }
+        "tasks" => {
+            let strip = task_buttons::TaskStrip::measure(snap, device, content_h, scale, true)?;
+            Some(MeasuredMod {
+                width: strip.length(),
+                min_width: strip.min_length(),
+                kind: ModKind::Tasks(strip),
+                tonal_group: false,
+            })
+        }
         "keyboard_layout" => {
             if snap.keyboard_layout.short_label.is_empty() {
                 return None;
@@ -494,6 +526,11 @@ fn draw_module<'a>(
             bar_marks::draw_bar_logo(dc, cache, fonts, rect, scale, compact, snap.config.bar.logo_kind(), &snap.config.bar.logo_color, pal)?;
             push_hit(x, w, BarHitAction::Logo);
         }
+        ModKind::Search => {
+            highlights.push((hov_pill(x, w, dp(2.0)), pal.primary));
+            draw_icon(dc, fonts, "search", dp(if compact { 18.0 } else { 20.0 }), rect, pal.on_surface_variant)?;
+            push_hit(x, w, BarHitAction::Search);
+        }
         ModKind::Workspaces => {
             if let (Some(ink), Some(m)) = (workspace.as_mut(), monitor) {
                 let active = m.active_workspace_idx.min(m.workspaces.len().saturating_sub(1));
@@ -610,6 +647,12 @@ fn draw_module<'a>(
                 push_hit(tx, item_sz, BarHitAction::TrayOverflow);
             }
         }
+        ModKind::Tasks(strip) => {
+            strip.draw(dc, fonts, cache, snap, (x, pill_y), pill_h, scale, true, |at, len, action| {
+                highlights.push((hov_pill(at, len, 0.0), pal.primary));
+                push_hit(at, len, action);
+            })?;
+        }
         ModKind::KeyboardLayout => {
             let island_tone = matches!(style, BarStyle::Island | BarStyle::Islands | BarStyle::Pills | BarStyle::Notch);
             highlights.push((hov_pill(x, w, dp(2.0)), pal.primary));
@@ -715,10 +758,11 @@ fn measure_zone<'a>(
     has_standalone_viz: bool,
     has_standalone_kb_layout: bool,
     local_time: &windows::Win32::Foundation::SYSTEMTIME,
+    device: &'a str,
 ) -> ZoneMods<'a> {
     let mut out = ZoneMods::new();
     for id in zone {
-        if let Some(m) = measure_module(id, fonts, snap, monitor, workspace, style, scale, compact, content_h, has_standalone_viz, has_standalone_kb_layout, local_time) {
+        if let Some(m) = measure_module(id, fonts, snap, monitor, workspace, style, scale, compact, content_h, has_standalone_viz, has_standalone_kb_layout, local_time, device) {
             out.push(m);
         }
     }
@@ -740,12 +784,13 @@ fn measure_three_zones<'a>(
     has_standalone_viz: bool,
     has_standalone_kb_layout: bool,
     local_time: &windows::Win32::Foundation::SYSTEMTIME,
+    device: &'a str,
 ) -> [ZoneMods<'a>; 3] {
     let z = split_zones(modules);
     [
-        measure_zone(&z.buf[0][..z.lens[0]], fonts, snap, monitor, workspace, style, scale, compact, side_h, has_standalone_viz, has_standalone_kb_layout, local_time),
-        measure_zone(&z.buf[1][..z.lens[1]], fonts, snap, monitor, workspace, style, scale, compact, center_h, has_standalone_viz, has_standalone_kb_layout, local_time),
-        measure_zone(&z.buf[2][..z.lens[2]], fonts, snap, monitor, workspace, style, scale, compact, side_h, has_standalone_viz, has_standalone_kb_layout, local_time),
+        measure_zone(&z.buf[0][..z.lens[0]], fonts, snap, monitor, workspace, style, scale, compact, side_h, has_standalone_viz, has_standalone_kb_layout, local_time, device),
+        measure_zone(&z.buf[1][..z.lens[1]], fonts, snap, monitor, workspace, style, scale, compact, center_h, has_standalone_viz, has_standalone_kb_layout, local_time, device),
+        measure_zone(&z.buf[2][..z.lens[2]], fonts, snap, monitor, workspace, style, scale, compact, side_h, has_standalone_viz, has_standalone_kb_layout, local_time, device),
     ]
 }
 
@@ -927,11 +972,7 @@ fn shrink_active_window(zones: &mut [ZoneMods<'_>; 3], excess: f32) -> f32 {
     for z in zones.iter_mut() {
         for m in z.iter_mut() {
             if remaining <= 0.0 { return 0.0; }
-            if matches!(m.kind, ModKind::ActiveWindow { .. } | ModKind::Media { .. }) && m.width > m.min_width {
-                let cut = (m.width - m.min_width).min(remaining);
-                m.width -= cut;
-                remaining -= cut;
-            }
+            remaining -= m.shrink(remaining);
         }
     }
     remaining
@@ -1054,7 +1095,7 @@ fn draw_bar_horizontal_inner(
                     flat_len += 1;
                 }
             }
-            let mut mods = measure_zone(&flat[..flat_len], fonts, snap, monitor, &mut workspace, style, scale, compact, float_h, has_standalone_viz, has_standalone_kb_layout, &local_time);
+            let mut mods = measure_zone(&flat[..flat_len], fonts, snap, monitor, &mut workspace, style, scale, compact, float_h, has_standalone_viz, has_standalone_kb_layout, &local_time, device_name);
             let mut h_pad = dp(if compact { 9.0 } else { 12.0 });
             let mut mod_gap = dp(if compact { 6.0 } else { 9.0 });
             let mut div_gap = dp(if compact { 5.0 } else { 7.0 });
@@ -1101,11 +1142,7 @@ fn draw_bar_horizontal_inner(
                     if excess > 0.0 {
                         for m in mods.iter_mut() {
                             if excess <= 0.0 { break; }
-                            if matches!(m.kind, ModKind::ActiveWindow { .. } | ModKind::Media { .. }) && m.width > m.min_width {
-                                let cut = (m.width - m.min_width).min(excess);
-                                m.width -= cut;
-                                excess -= cut;
-                            }
+                            excess -= m.shrink(excess);
                         }
                     }
                     if excess > 0.0 {
@@ -1209,7 +1246,7 @@ fn draw_bar_horizontal_inner(
             let is_notch = matches!(style, BarStyle::Notch);
             let mut zones = measure_three_zones(
                 modules, fonts, snap, monitor, &mut workspace, style, scale, compact,
-                float_h, if is_notch { bar_h_px } else { float_h }, has_standalone_viz, has_standalone_kb_layout, &local_time,
+                float_h, if is_notch { bar_h_px } else { float_h }, has_standalone_viz, has_standalone_kb_layout, &local_time, device_name,
             );
             let (mod_gap, z_pad, zone_gap) = (dp(if compact { 5.0 } else { 7.0 }), dp(if compact { 7.0 } else { 9.0 }), dp(8.0));
             let pads = [z_pad, if is_notch { dp(if compact { 12.0 } else { 16.0 }) } else { z_pad }, z_pad];
@@ -1263,7 +1300,7 @@ fn draw_bar_horizontal_inner(
             }
         }
         BarStyle::Pills => {
-            let mut zones = measure_three_zones(modules, fonts, snap, monitor, &mut workspace, style, scale, compact, float_h, float_h, has_standalone_viz, has_standalone_kb_layout, &local_time);
+            let mut zones = measure_three_zones(modules, fonts, snap, monitor, &mut workspace, style, scale, compact, float_h, float_h, has_standalone_viz, has_standalone_kb_layout, &local_time, device_name);
             let (pill_pad, pill_gap) = (dp(if compact { 6.0 } else { 7.5 }), dp(if compact { 4.5 } else { 6.0 }));
             let (min_x, max_r) = (gap_x, (mon_w_px - gap_x).max(gap_x));
             let avail_w = max_r - min_x;
@@ -1336,7 +1373,7 @@ fn draw_bar_horizontal_inner(
                     let fill = brush(dc, pal.surface.with_alpha(surface_opacity))?;
                     unsafe { dc.FillRectangle(&rect_d2d(bar_rect), &fill) };
                 }
-                if matches!(style, BarStyle::Edge) {
+                if matches!(style, BarStyle::Edge) && !snap.config.bar.popups_connect() {
                     let line_y = if matches!(pos, BarPosition::Bottom) { 0.5 * scale } else { bar_h_px - 0.5 * scale };
                     let div = brush(dc, pal.on_surface.with_alpha(0.12))?;
                     unsafe { dc.DrawLine(Vector2::new(0.0, line_y), Vector2::new(mon_w_px, line_y), &div, scale, None) };
@@ -1344,7 +1381,7 @@ fn draw_bar_horizontal_inner(
                 glass_pills.push((bar_rect, 0.0));
             }
 
-            let mut zones = measure_three_zones(modules, fonts, snap, monitor, &mut workspace, style, scale, compact, bar_rect.h, bar_rect.h, has_standalone_viz, has_standalone_kb_layout, &local_time);
+            let mut zones = measure_three_zones(modules, fonts, snap, monitor, &mut workspace, style, scale, compact, bar_rect.h, bar_rect.h, has_standalone_viz, has_standalone_kb_layout, &local_time, device_name);
             let (h_pad, mod_gap) = (dp(if compact { 10.0 } else { 14.0 }), dp(if compact { 6.0 } else { 10.0 }));
             let (inner_l, inner_r) = (bar_rect.x + h_pad, (bar_rect.right() - h_pad).max(bar_rect.x + h_pad));
             let total_w = zones[0].width(mod_gap) + zones[1].width(mod_gap) + zones[2].width(mod_gap) + mod_gap * 2.0;
@@ -1490,6 +1527,8 @@ mod tests {
         mwm.monitors.insert("TEST".into(), mon);
 
         let audio = AudioState {
+            apps: None,
+            apps_first: 0,
             volume: 0.65,
             muted: false,
             mic_volume: 0.8,
@@ -1616,7 +1655,7 @@ mod tests {
                     gauges: &gauges,
                     notifications: &notifs,
                     tray_icons: &tray,
-                    active_icon: None,
+                    tasks: &Default::default(), active_icon: None,
                     active_preview: None,
                     brightness_pct: 0.8,
                     wifi_radio: Some(true),
@@ -1805,7 +1844,7 @@ mod tests {
                     gauges: &gauges,
                     notifications: &notifs,
                     tray_icons: &tray,
-                    active_icon: None,
+                    tasks: &Default::default(), active_icon: None,
                     active_preview: None,
                     brightness_pct: 0.8,
                     wifi_radio: Some(true),
@@ -1882,7 +1921,7 @@ mod tests {
                 gauges: &gauges,
                 notifications: &notifs,
                 tray_icons: &tray,
-                active_icon: None,
+                tasks: &Default::default(), active_icon: None,
                 active_preview: None,
                 brightness_pct: 0.8,
                 wifi_radio: Some(true),
@@ -2034,7 +2073,7 @@ mod tests {
                     gauges: &gauges,
                     notifications: &notifs,
                     tray_icons: &tray,
-                    active_icon: None,
+                    tasks: &Default::default(), active_icon: None,
                     active_preview: None,
                     brightness_pct: 0.8,
                     wifi_radio: Some(true),
@@ -2148,7 +2187,7 @@ mod tests {
                     gauges: &gauges,
                     notifications: &notifs,
                     tray_icons: &tray,
-                    active_icon: None,
+                    tasks: &Default::default(), active_icon: None,
                     active_preview: None,
                     brightness_pct: 0.8,
                     wifi_radio: Some(true),
@@ -2266,7 +2305,7 @@ mod tests {
                     gauges: &gauges,
                     notifications: &notifs,
                     tray_icons: &tray,
-                    active_icon: None,
+                    tasks: &Default::default(), active_icon: None,
                     active_preview: None,
                     brightness_pct: 0.8,
                     wifi_radio: Some(true),

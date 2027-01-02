@@ -14,7 +14,12 @@ use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING;
 
 use caelestia_core::settings::PRESETS;
 
-pub const SETTINGS_SECTIONS: usize = 7;
+pub const SETTINGS_SECTIONS: usize = 8;
+/// The Taskbar page, last in `SECTIONS` so the other pages keep their numbers.
+const TASKBAR_SECTION: usize = 7;
+const RAIL_ORDER: [usize; SETTINGS_SECTIONS] = [0, TASKBAR_SECTION, 1, 2, 3, 4, 5, 6];
+/// Module chips per row on the bar order card.
+const ORDER_COLS: usize = 4;
 
 const RAIL_W: f32 = 192.0;
 const HEADER_H: f32 = 60.0;
@@ -25,7 +30,7 @@ const PAD_BOTTOM: f32 = 26.0;
 
 #[derive(Clone, Debug)]
 pub struct SettingsHubState {
-    pub section: u8,         // 0..7
+    pub section: u8,         // 0..8
     pub scroll_px: f32,      // current vertical scroll offset in physical px
     pub max_scroll_px: f32,  // updated each draw pass
     pub hovered: Option<usize>,
@@ -124,6 +129,7 @@ const SECTIONS: [SectionMeta; SETTINGS_SECTIONS] = [
     SectionMeta { icon: "palette", label: "Theme & Glass", breadcrumb: "SETTINGS  ›  THEME & GLASS" },
     SectionMeta { icon: "tune", label: "Behavior", breadcrumb: "SETTINGS  ›  BEHAVIOR" },
     SectionMeta { icon: "info", label: "About", breadcrumb: "SETTINGS  ›  ABOUT" },
+    SectionMeta { icon: "apps", label: "Taskbar", breadcrumb: "SETTINGS  ›  TASKBAR" },
 ];
 
 struct Choice<T> {
@@ -158,8 +164,9 @@ const WS_ANIMS: [Choice<WorkspaceAnimStyle>; 3] = [
     Choice { val: WorkspaceAnimStyle::Snappy, label: "Snappy", desc: "Instant snap" },
 ];
 
-const ALL_MODULES: [Choice<&'static str>; 12] = [
+const ALL_MODULES: [Choice<&'static str>; 14] = [
     Choice { val: "logo", label: "Logo", desc: "auto_awesome" },
+    Choice { val: "search", label: "Search", desc: "search" },
     Choice { val: "workspaces", label: "Workspaces", desc: "grid_view" },
     Choice { val: "active_window", label: "Window", desc: "desktop_windows" },
     Choice { val: "media", label: "Media", desc: "music_note" },
@@ -171,6 +178,7 @@ const ALL_MODULES: [Choice<&'static str>; 12] = [
     Choice { val: "status_icons", label: "Status icons", desc: "network_wifi" },
     Choice { val: "power", label: "Power", desc: "power_settings_new" },
     Choice { val: "keyboard_layout", label: "Keyboard", desc: "language" },
+    Choice { val: "tasks", label: "App buttons", desc: "apps" },
 ];
 
 const VIZ_STYLES: [Choice<VisualizerStyle>; 8] = [
@@ -199,12 +207,22 @@ const VIZ_REACTIVITIES: [Choice<VisualizerReactivity>; 3] = [
     Choice { val: VisualizerReactivity::Punchy, label: "Punchy", desc: "Snappy beat response" },
 ];
 
-const LOGO_STYLES: [Choice<LogoStyle>; 5] = [
+const LOGO_STYLES: [Choice<LogoStyle>; 15] = [
     Choice { val: LogoStyle::Windows, label: "Windows", desc: "" },
     Choice { val: LogoStyle::BlackHole, label: "Black Hole", desc: "" },
     Choice { val: LogoStyle::Moon, label: "Moon", desc: "" },
     Choice { val: LogoStyle::Sparkles, label: "Sparkles", desc: "" },
     Choice { val: LogoStyle::Apps, label: "Apps", desc: "" },
+    Choice { val: LogoStyle::Tux, label: "Tux", desc: "" },
+    Choice { val: LogoStyle::Arch, label: "Arch", desc: "" },
+    Choice { val: LogoStyle::Debian, label: "Debian", desc: "" },
+    Choice { val: LogoStyle::Ubuntu, label: "Ubuntu", desc: "" },
+    Choice { val: LogoStyle::Fedora, label: "Fedora", desc: "" },
+    Choice { val: LogoStyle::NixOs, label: "NixOS", desc: "" },
+    Choice { val: LogoStyle::Mint, label: "Mint", desc: "" },
+    Choice { val: LogoStyle::Manjaro, label: "Manjaro", desc: "" },
+    Choice { val: LogoStyle::OpenSuse, label: "openSUSE", desc: "" },
+    Choice { val: LogoStyle::Hyprland, label: "Hyprland", desc: "" },
 ];
 
 const LOGO_COLORS: [Choice<(&'static str, Rgba)>; 7] = [
@@ -590,10 +608,11 @@ impl<'a> HubCtx<'a> {
         let hot = self.hit_visible(hit) && self.is_hot(hits.len());
 
         let val_buf = match slider {
-            Slider::FrameOpacity | Slider::CardOpacity | Slider::VizSensitivity => {
+            Slider::FrameOpacity | Slider::CardOpacity | Slider::VizSensitivity | Slider::TaskZoom => {
                 stack_fmt!(16, "{:.0}%", slider.value(cfg) * 100.0)
             }
             Slider::WorkspaceMaxIcons => stack_fmt!(16, "{}", cfg.bar.workspace_max_icons.min(8)),
+            Slider::TaskMaxItems => stack_fmt!(16, "{}", cfg.taskbar.max_items),
             Slider::VizBars => stack_fmt!(16, "{}", cfg.bar.viz_bars.clamp(4, 24)),
             _ => stack_fmt!(16, "{:.0} dp", slider.value(cfg)),
         };
@@ -699,7 +718,7 @@ pub fn draw_settings_hub(
     let content_x = view_x + PAD_X;
     let content_w = (view_w - PAD_X * 2.0).max(100.0);
 
-    let total_content_h = page_content_height(section);
+    let total_content_h = page_content_height(section, snap.config);
     let max_scroll_dp = (total_content_h + PAD_TOP + PAD_BOTTOM - view_h).max(0.0);
     state.max_scroll_px = (max_scroll_dp * scale).max(0.0);
     state.scroll_px = state.scroll_px.clamp(0.0, state.max_scroll_px);
@@ -729,6 +748,7 @@ pub fn draw_settings_hub(
             3 => draw_page_modules(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
             4 => draw_page_theme(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
             5 => draw_page_behavior(&scroll_ctx, content_x, start_y, content_w, snap.config, snap.startup_enabled, state.fast_startup, state.bar_enabled, hits),
+            TASKBAR_SECTION => draw_page_taskbar(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
             _ => draw_page_about(&scroll_ctx, content_x, start_y, content_w, snap),
         };
         dc.PopAxisAlignedClip();
@@ -761,7 +781,7 @@ pub fn draw_settings_hub(
 }
 
 /// Exact logical height of each section's inner content (excluding top/bottom viewport padding).
-fn page_content_height(section: usize) -> f32 {
+fn page_content_height(section: usize, cfg: &ShellConfig) -> f32 {
     match section {
         // Style & Presets: presets (112) + gap (14) + pos card (76) + gap (18) + heading (42) + 3 rows*(134+12) - 12
         0 => 112.0 + 14.0 + 76.0 + 18.0 + 42.0 + 3.0 * 134.0 + 2.0 * 12.0,
@@ -769,12 +789,13 @@ fn page_content_height(section: usize) -> f32 {
         1 => 42.0 + 3.0 * 114.0 + 2.0 * 12.0 + 18.0 + 118.0 + 14.0 + 128.0,
         // Visualizer: hero (96) + gap (16) + heading (42) + 2 rows*(104+12) - 12 + gap (16) + color (120) + gap (14) + react (112) + gap (14) + tuning (260)
         2 => 96.0 + 16.0 + 42.0 + 2.0 * 104.0 + 12.0 + 16.0 + 120.0 + 14.0 + 112.0 + 14.0 + 260.0,
-        // Modules & Bar: modules card (234) + gap (14) + logo card (214) + gap (14) + clock & status card (397)
-        3 => 234.0 + 14.0 + 214.0 + 14.0 + 397.0,
+        // Modules & Bar: modules card (275) + gap (14) + logo card (366) + gap (14) + clock & status card (397)
+        3 => 275.0 + 14.0 + LOGO_CARD_H + 14.0 + 397.0,
         // Theme & Glass: theme card (202) + gap (14) + glass card (260) + gap (14) + geometry card (218)
         4 => 202.0 + 14.0 + 260.0 + 14.0 + 218.0,
         // Behavior: bar card (166) + gap (14) + interaction card (288) + gap (14) + media card (108) + gap (14) + utility card (106)
         5 => 166.0 + 14.0 + 288.0 + 14.0 + 108.0 + 14.0 + 106.0,
+        TASKBAR_SECTION => TASK_BUTTONS_H + 14.0 + TASK_BAR_H + 14.0 + TASK_LOOK_H + 14.0 + TASK_CLICKS_H + 14.0 + order_card_height(cfg),
         // About: hero (130) + gap (16) + 2x2 hw cards (2*92+12) + gap (16) + shortcuts card (202)
         _ => 130.0 + 16.0 + 196.0 + 16.0 + 202.0,
     }
@@ -811,14 +832,15 @@ fn draw_rail(ctx: &HubCtx<'_>, cfg: &ShellConfig, active: usize, h: f32, hits: &
 
     ctx.line(14.0, 68.0, RAIL_W - 28.0, p.outline_variant.with_alpha(0.22))?;
 
-    // 7 clean pill nav items (adaptive pitch ensures zero overlap with bottom buttons).
+    // Clean pill nav items (adaptive pitch ensures zero overlap with bottom buttons).
     let reset_y = h - 46.0;
     let edit_y = reset_y - 40.0;
     let avail_nav = (edit_y - 98.0).max(200.0);
     let pitch = (avail_nav / SETTINGS_SECTIONS as f32).clamp(32.0, 42.0);
     let item_h = (pitch - 4.0).clamp(28.0, 38.0);
     let mut y = 80.0;
-    for (i, sec) in SECTIONS.iter().enumerate() {
+    for i in RAIL_ORDER {
+        let sec = &SECTIONS[i];
         let pill = r(10.0, y, RAIL_W - 20.0, item_h);
         let selected = i == active;
         let hot = ctx.is_hot(hits.len());
@@ -924,7 +946,8 @@ fn draw_page_style(
     // 1. One-Click Curated Presets.
     y = ctx.section_heading(x, y, w, "Quick Presets", "Apply a curated desktop layout in one click")?;
     let p_gap = 10.0;
-    let p_w = (w - p_gap * 4.0) / 5.0;
+    let count = PRESETS.len() as f32;
+    let p_w = (w - p_gap * (count - 1.0)) / count;
     let p_h = 70.0;
     let cur_preset = active_preset(cfg);
     for (i, preset) in PRESETS.iter().enumerate() {
@@ -1075,6 +1098,13 @@ fn draw_preset_glyph(ctx: &HubCtx<'_>, area: RectF, id: &str, selected: bool) ->
             for i in 0..5 {
                 let bx = cx - 22.0 + i as f32 * 10.0;
                 ctx.fill(r(bx, cy - 2.0, 7.0, 4.0), 2.0, if i == 1 || i == 4 { accent } else { p.on_surface.with_alpha(0.55) })?;
+            }
+        }
+        "taskbar" => {
+            ctx.fill(r(cx - 28.0, cy - 4.5, 56.0, 9.0), 2.5, dim)?;
+            for i in 0..4 {
+                let color = if i == 1 { accent } else { p.on_surface.with_alpha(0.6) };
+                ctx.fill(r(cx - 14.0 + i as f32 * 7.5, cy - 2.5, 5.0, 5.0), 1.5, color)?;
             }
         }
         _ => {
@@ -1734,6 +1764,8 @@ fn draw_page_visualizer(
 // Page 3: Modules & Bar
 // ============================================================================
 
+const LOGO_CARD_H: f32 = 366.0;
+
 fn draw_page_modules(
     ctx: &HubCtx<'_>,
     x: f32,
@@ -1744,8 +1776,8 @@ fn draw_page_modules(
 ) -> Result<()> {
     let p = ctx.p;
 
-    // 1. All 12 Bar Modules toggle chip grid (3 cols x 4 rows).
-    let mod_card = r(x, y, w, 234.0);
+    // 1. All 14 bar modules toggle chip grid (3 cols x 5 rows).
+    let mod_card = r(x, y, w, 275.0);
     ctx.card(mod_card, 18.0)?;
     let my = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "grid_view", "Bar Modules", Some("Toggle which modules appear on your primary monitor"))?;
     let chip_gap = 8.0;
@@ -1763,8 +1795,8 @@ fn draw_page_modules(
     }
     y += mod_card.h + 14.0;
 
-    // 2. Logo Style (5 mini cards) + Logo Color (7 swatches).
-    let logo_card = r(x, y, w, 214.0);
+    // 2. Logo Style (3 rows of 5 mini cards) + Logo Color (7 swatches).
+    let logo_card = r(x, y, w, LOGO_CARD_H);
     ctx.card(logo_card, 18.0)?;
     let ly = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "auto_awesome", "Logo Style & Color", Some("Customize the leading brand mark on your bar"))?;
     let lg_gap = 10.0;
@@ -1772,7 +1804,7 @@ fn draw_page_modules(
     let lg_h = 66.0;
     let cur_logo = cfg.bar.logo_kind();
     for (i, meta) in LOGO_STYLES.iter().enumerate() {
-        let tile = r(x + 18.0 + i as f32 * (lg_w + lg_gap), ly + 2.0, lg_w, lg_h);
+        let tile = r(x + 18.0 + (i % 5) as f32 * (lg_w + lg_gap), ly + 2.0 + (i / 5) as f32 * (lg_h + lg_gap), lg_w, lg_h);
         let selected = cur_logo == meta.val;
         ctx.selectable_tile(tile, 13.0, selected, ctx.hit_visible(tile) && ctx.is_hot(hits.len()), 0.65, 1.6)?;
         let icon_box = r(tile.x + (tile.w - 30.0) * 0.5, tile.y + 8.0, 30.0, 30.0);
@@ -1781,7 +1813,7 @@ fn draw_page_modules(
         ctx.push_hit(hits, tile, PanelClickAction::Setting(Setting::LogoStyle(meta.val.as_str())));
     }
 
-    let swatch_row_y = ly + lg_h + 18.0;
+    let swatch_row_y = ly + 3.0 * lg_h + 2.0 * lg_gap + 18.0;
     ctx.text(r(x + 18.0, swatch_row_y, 100.0, 44.0), "Logo color", 12.2, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_medium())?;
     let sw_start_x = x + 114.0;
     let sw_step = ((w - 132.0) / 7.0).clamp(36.0, 68.0);
@@ -1818,6 +1850,213 @@ fn draw_page_modules(
         ("2nd screen status", "Show status icons on compact portrait monitors", compact_status, PanelClickAction::Setting(Setting::CompactStatus(!compact_status))),
     ];
     ctx.toggle_list(x + 18.0, cy, w - 36.0, 41.0, &rows, hits)?;
+    Ok(())
+}
+
+// ============================================================================
+// Taskbar page
+// ============================================================================
+
+const TASK_BUTTONS_H: f32 = 420.0;
+const TASK_BAR_H: f32 = 252.0;
+const TASK_LOOK_H: f32 = 332.0;
+const TASK_CLICKS_H: f32 = 452.0;
+
+fn order_card_height(cfg: &ShellConfig) -> f32 {
+    112.0 + cfg.bar.modules.len().div_ceil(ORDER_COLS).max(1) as f32 * 42.0
+}
+
+impl HubCtx<'_> {
+    /// A labelled row with a segmented picker on the right.
+    #[allow(clippy::too_many_arguments)]
+    fn segmented_row(
+        &self, row: RectF, label: &str, sub: &str, seg_w: f32, options: &[(&str, bool, Setting)], hits: &mut Vec<PanelHitRegion>,
+    ) -> Result<()> {
+        let p = self.p;
+        let text_w = (row.w - seg_w - 14.0).max(40.0);
+        let top = row.y + (row.h - 33.0) * 0.5;
+        self.text(r(row.x, top, text_w, 17.0), label, 12.6, p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_medium())?;
+        self.text(r(row.x, top + 17.0, text_w, 15.0), sub, 11.0, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_normal())?;
+        let seg = r(row.right() - seg_w, row.y + (row.h - 34.0) * 0.5, seg_w, 34.0);
+        self.fill(seg, 11.0, p.surface_container_low)?;
+        self.stroke(seg, 11.0, 1.0, p.outline_variant.with_alpha(0.25))?;
+        let item_w = (seg.w - 6.0) / options.len().max(1) as f32;
+        for (i, &(name, selected, setting)) in options.iter().enumerate() {
+            let pill = r(seg.x + 3.0 + i as f32 * item_w, seg.y + 3.0, item_w, seg.h - 6.0);
+            if selected {
+                self.fill(pill, 8.5, p.primary_container)?;
+            } else if self.hit_visible(pill) && self.is_hot(hits.len()) {
+                self.fill(pill, 8.5, p.on_surface.with_alpha(0.06))?;
+            }
+            let (ink, weight) = if selected {
+                (p.on_primary_container, FontEngine::weight_semibold())
+            } else {
+                (p.on_surface_variant, FontEngine::weight_medium())
+            };
+            self.text(pill, name, 11.4, ink, DWRITE_TEXT_ALIGNMENT_CENTER, weight)?;
+            self.push_hit(hits, pill, PanelClickAction::Setting(setting));
+        }
+        Ok(())
+    }
+}
+
+fn draw_page_taskbar(
+    ctx: &HubCtx<'_>, x: f32, mut y: f32, w: f32, cfg: &ShellConfig, hits: &mut Vec<PanelHitRegion>,
+) -> Result<()> {
+    use caelestia_core::config::{ClockAction, LogoAction, MiddleClick, PanelPlace, ProfileStyle, TaskIndicator, WindowsKey};
+    let t = &cfg.taskbar;
+    let (ix, iw) = (x + 18.0, w - 36.0);
+
+    // 1. What the buttons show.
+    let card = r(x, y, w, TASK_BUTTONS_H);
+    ctx.card(card, 18.0)?;
+    let cy = ctx.card_header(ix, y + 16.0, iw, "apps", "App Buttons", Some("Pinned and running apps on the bar. Right-click one to pin or close it"))?;
+    let shown = cfg.bar.modules.iter().any(|m| m == "tasks");
+    let set = PanelClickAction::Setting;
+    let compact = cfg.bar.compact_modules.iter().any(|m| m == "tasks");
+    let rows: [(&str, &str, bool, PanelClickAction); 7] = [
+        ("Show app buttons", "Works with or without a tiling window manager", shown, set(Setting::Module("tasks", !shown))),
+        ("Also on compact bars", "Second screens that use the short layout", compact, set(Setting::CompactTasks(!compact))),
+        ("Group windows by app", "One button per app instead of one per window", t.group, set(Setting::TaskGroup(!t.group))),
+        ("Show titles", "Window titles beside icons, on top and bottom bars", t.show_labels, set(Setting::TaskLabels(!t.show_labels))),
+        ("Only this monitor's windows", "Each bar lists the windows on its own screen", t.this_monitor_only, set(Setting::TaskThisMonitor(!t.this_monitor_only))),
+        ("Badges and attention", "Unread counts from notifications, and a hop when an app calls", t.show_badges, set(Setting::TaskBadges(!t.show_badges))),
+        ("Preview on hover", "Window list and live thumbnail under the pointer", t.hover_preview, set(Setting::TaskHoverPreview(!t.hover_preview))),
+    ];
+    let end = ctx.toggle_list(ix, cy, iw, 43.0, &rows, hits)?;
+    let place = caelestia_core::settings::tasks_centered(&cfg.bar.modules);
+    let start = if cfg.bar.bar_position().is_horizontal() { "Left" } else { "Top" };
+    let places = [
+        (start, place == Some(false), Setting::TasksCentered(false)),
+        ("Center", place == Some(true), Setting::TasksCentered(true)),
+    ];
+    ctx.segmented_row(r(ix, end + 2.0, iw, 44.0), "Icon position", "Where app icons sit. Island bars always center them", 300.0, &places, hits)?;
+    y += card.h + 14.0;
+
+    // The bar itself.
+    let card = r(x, y, w, TASK_BAR_H);
+    ctx.card(card, 18.0)?;
+    let cy = ctx.card_header(ix, y + 16.0, iw, "dock_to_left", "Bar & Popups", Some("Not for the classic frame on the left, which has its own motion"))?;
+    let rows: [(&str, &str, bool, PanelClickAction); 2] = [
+        ("Popups grow out of the bar", "One piece with Edge and Frame bars, instead of floating", cfg.bar.connected_popups, set(Setting::ConnectedPopups(!cfg.bar.connected_popups))),
+        ("Hide the bar automatically", "Touch the screen edge to bring it back", cfg.bar.auto_hide, set(Setting::AutoHide(!cfg.bar.auto_hide))),
+    ];
+    let end = ctx.toggle_list(ix, cy, iw, 43.0, &rows, hits)?;
+    let horizontal = cfg.bar.bar_position().is_horizontal();
+    let choices = |now: PanelPlace, along_top: bool, set: fn(&'static str) -> Setting| {
+        let (first, last) = if along_top { ("Left", "Right") } else { ("Top", "Bottom") };
+        [("At button", PanelPlace::Button), (first, PanelPlace::Left), ("Center", PanelPlace::Center), (last, PanelPlace::Right)]
+            .map(|(name, place)| (name, now == place, set(place.as_str())))
+    };
+    // The dashboard always opens along the top or bottom edge.
+    ctx.segmented_row(
+        r(ix, end + 2.0, iw, 46.0), "Dashboard position", "Calendar, media, performance and weather", 340.0,
+        &choices(cfg.bar.dashboard_place(), true, Setting::DashboardPosition), hits,
+    )?;
+    ctx.segmented_row(
+        r(ix, end + 50.0, iw, 46.0), "Popup position", "App windows, sound, network and the rest", 340.0,
+        &choices(cfg.bar.popup_place(), horizontal, Setting::PopupPosition), hits,
+    )?;
+    y += card.h + 14.0;
+
+    // 2. Size and running mark.
+    let card = r(x, y, w, TASK_LOOK_H);
+    ctx.card(card, 18.0)?;
+    let cy = ctx.card_header(ix, y + 16.0, iw, "tune", "Look", Some("Extra buttons move into a \"more\" popup"))?;
+    let cw = (iw - 28.0) * 0.5;
+    let sliders = [
+        ("Icon size", Slider::TaskIconSize), ("Spacing", Slider::TaskSpacing),
+        ("Growth under the pointer", Slider::TaskZoom), ("Button rounding", Slider::TaskRounding),
+        ("Most buttons on the bar", Slider::TaskMaxItems), ("Title width", Slider::TaskLabelWidth),
+    ];
+    for (i, (label, slider)) in sliders.into_iter().enumerate() {
+        ctx.slider_row(ix + (i % 2) as f32 * (cw + 28.0), cy + 2.0 + (i / 2) as f32 * 54.0, cw, label, slider, cfg, hits)?;
+    }
+    let mark = t.indicator_kind();
+    let marks = [("Dots", TaskIndicator::Dot), ("Line", TaskIndicator::Line), ("Filled", TaskIndicator::Pill), ("None", TaskIndicator::None)]
+        .map(|(name, kind)| (name, mark == kind, Setting::TaskIndicator(kind.as_str())));
+    ctx.segmented_row(r(ix, cy + 170.0, iw, 44.0), "Running mark", "How open apps stand out", 300.0, &marks, hits)?;
+    let colors = [("Theme", "theme"), ("White", "white"), ("Gold", "gold"), ("Ice", "ice"), ("Rose", "rose"), ("Violet", "violet")]
+        .map(|(name, id)| (name, t.mark_color.eq_ignore_ascii_case(id), Setting::TaskMarkColor(id)));
+    ctx.segmented_row(r(ix, cy + 216.0, iw, 44.0), "Mark color", "For the app in front", 390.0, &colors, hits)?;
+    y += card.h + 14.0;
+
+    // 3. Clicks and the Windows taskbar.
+    let card = r(x, y, w, TASK_CLICKS_H);
+    ctx.card(card, 18.0)?;
+    let cy = ctx.card_header(ix, y + 16.0, iw, "desktop_windows", "Clicks & Windows Taskbar", Some("Replace the Windows taskbar, or keep both"))?;
+    let middle = t.middle_click_kind();
+    let clicks = [("New window", MiddleClick::NewWindow), ("Close", MiddleClick::Close), ("Nothing", MiddleClick::None)]
+        .map(|(name, kind)| (name, middle == kind, Setting::TaskMiddleClick(kind.as_str())));
+    ctx.segmented_row(r(ix, cy, iw, 46.0), "Middle click", "On an app button", 300.0, &clicks, hits)?;
+    let logo = t.logo_action_kind();
+    let logos = [("Dashboard", LogoAction::Dashboard), ("Start menu", LogoAction::StartMenu), ("Launcher", LogoAction::Launcher)]
+        .map(|(name, kind)| (name, logo == kind, Setting::LogoAction(kind.as_str())));
+    ctx.segmented_row(r(ix, cy + 48.0, iw, 46.0), "Logo click", "Right-click always opens Settings", 300.0, &logos, hits)?;
+    let key = t.windows_key_kind();
+    let keys = [("Dashboard", WindowsKey::Dashboard), ("Start menu", WindowsKey::StartMenu), ("Launcher", WindowsKey::Launcher)]
+        .map(|(name, kind)| (name, key == kind, Setting::WindowsKey(kind.as_str())));
+    ctx.segmented_row(r(ix, cy + 96.0, iw, 46.0), "Windows key", "Pressed alone. Ctrl+Esc always opens Start", 300.0, &keys, hits)?;
+    let clock = cfg.bar.clock_action_kind();
+    let clocks = [("Dashboard", ClockAction::Dashboard), ("Calendar", ClockAction::Calendar)]
+        .map(|(name, kind)| (name, clock == kind, Setting::ClockAction(kind.as_str())));
+    ctx.segmented_row(r(ix, cy + 144.0, iw, 46.0), "Clock click", "Calendar opens as a small popup of its own", 300.0, &clocks, hits)?;
+    let fetch = cfg.appearance.profile_kind();
+    let cards = [("Card", ProfileStyle::Card), ("Fetch", ProfileStyle::Fetch)]
+        .map(|(name, kind)| (name, fetch == kind, Setting::ProfileStyle(kind.as_str())));
+    ctx.segmented_row(r(ix, cy + 192.0, iw, 46.0), "Dashboard profile", "Fetch lists the system like a Linux terminal", 300.0, &cards, hits)?;
+    let launcher = cfg.launcher.is_builtin();
+    let key = if launcher && !cfg.hotkeys.launcher.is_empty() { format!("Type to find and start apps ({})", cfg.hotkeys.launcher) } else { "Type to find and start apps, like Rofi".into() };
+    ctx.toggle_row(r(ix, cy + 242.0, iw, 44.0), "App launcher", Some(&key), launcher, set(Setting::BuiltinLauncher(!launcher)), hits)?;
+    ctx.toggle_row(
+        r(ix, cy + 290.0, iw, 44.0), "Hide the Windows taskbar", Some("Comes back when the bar is off, exits or crashes"),
+        t.hide_windows_taskbar, set(Setting::HideWindowsTaskbar(!t.hide_windows_taskbar)), hits,
+    )?;
+    let import = r(ix, cy + 342.0, 268.0, 36.0);
+    ctx.action_button(import, 12.0, "add", "Import Windows taskbar pins", None, 12.2, false, hits, PanelClickAction::ImportPins)?;
+    let pins = match t.pinned.len() {
+        0 => "No pinned apps yet".to_string(),
+        1 => "1 pinned app".to_string(),
+        n => format!("{n} pinned apps"),
+    };
+    ctx.text(r(import.right() + 14.0, import.y, iw - 282.0, import.h), &pins, 11.6, ctx.p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_medium())?;
+    y += card.h + 14.0;
+
+    draw_order_card(ctx, r(x, y, w, order_card_height(cfg)), cfg, hits)
+}
+
+/// Every module in bar order, each with arrows that move it one place.
+fn draw_order_card(ctx: &HubCtx<'_>, card: RectF, cfg: &ShellConfig, hits: &mut Vec<PanelHitRegion>) -> Result<()> {
+    let p = ctx.p;
+    ctx.card(card, 18.0)?;
+    let (ix, iw) = (card.x + 18.0, card.w - 36.0);
+    let cy = ctx.card_header(ix, card.y + 16.0, iw, "dock_to_left", "Bar Order", Some("First to last along the bar. Gaps push modules apart"))?;
+    let gap = 8.0;
+    let chip_w = (iw - gap * (ORDER_COLS - 1) as f32) / ORDER_COLS as f32;
+    let count = cfg.bar.modules.len();
+    for (i, id) in cfg.bar.modules.iter().enumerate() {
+        let chip = r(ix + (i % ORDER_COLS) as f32 * (chip_w + gap), cy + (i / ORDER_COLS) as f32 * 42.0, chip_w, 34.0);
+        let spacer = id == "spacer";
+        ctx.fill(chip, 10.0, if spacer { p.surface_container_low } else { p.surface_container_high })?;
+        ctx.stroke(chip, 10.0, 1.0, p.outline_variant.with_alpha(0.28))?;
+        let label = if spacer { "Gap" } else { ALL_MODULES.iter().find(|m| m.val == id).map_or(id.as_str(), |m| m.label) };
+        ctx.text(r(chip.x + 28.0, chip.y, chip.w - 56.0, chip.h), label, 11.6, if spacer { p.on_surface_variant } else { p.on_surface }, DWRITE_TEXT_ALIGNMENT_CENTER, FontEngine::weight_medium())?;
+        for (enabled, later, glyph, at) in [(i > 0, false, "chevron_left", chip.x), (i + 1 < count, true, "chevron_right", chip.right() - 28.0)] {
+            if !enabled { continue; }
+            let arrow = r(at, chip.y, 28.0, chip.h);
+            let hot = ctx.hit_visible(arrow) && ctx.is_hot(hits.len());
+            if hot { ctx.fill(arrow, 10.0, p.primary.with_alpha(0.18))?; }
+            ctx.icon(arrow, glyph, 17.0, if hot { p.primary } else { p.on_surface_variant })?;
+            ctx.push_hit(hits, arrow, PanelClickAction::Setting(Setting::MoveModule(i, later)));
+        }
+    }
+    let by = card.bottom() - 52.0;
+    let add = r(ix, by, 130.0, 36.0);
+    ctx.action_button(add, 12.0, "add", "Add gap", None, 12.2, false, hits, PanelClickAction::Setting(Setting::AddSpacer))?;
+    if cfg.bar.modules.iter().any(|m| m == "spacer") {
+        let remove = r(add.right() + 10.0, by, 160.0, 36.0);
+        ctx.action_button(remove, 12.0, "close", "Remove last gap", None, 12.2, false, hits, PanelClickAction::Setting(Setting::RemoveSpacer))?;
+    }
     Ok(())
 }
 
@@ -2143,7 +2382,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_hub_renders_all_six_pages_with_bounded_hits() -> Result<()> {
+    fn settings_hub_renders_all_pages_with_bounded_hits() -> Result<()> {
         let mut cfg = ShellConfig::default();
         cfg.bar.modules.push("media".into());
         let palette = M3DarkPalette::caelestia_default();
@@ -2172,7 +2411,7 @@ mod tests {
             gauges: &gauges,
             notifications: &[],
             tray_icons: &[],
-            active_icon: None,
+            tasks: &Default::default(), active_icon: None,
             active_preview: None,
             brightness_pct: 0.5,
             wifi_radio: None,
@@ -2299,7 +2538,7 @@ mod tests {
                         "expected ToggleFastStartup directly below ToggleStartup (startup={startup_rect:?}, fast={fast_startup_rect:?})"
                     );
                 }
-                if sec == 0 || sec == 1 || sec == 2 || sec == 3 || sec == 4 || sec == 5 {
+                if sec != 6 {
                     assert!(state.max_scroll_px > 1.0, "expected section {sec} to be scrollable, got {}", state.max_scroll_px);
                     // Re-render scrolled down and verify clamping & bounded hit regions.
                     state.scroll_px = 9999.0;
@@ -2320,7 +2559,7 @@ mod tests {
                     dc.EndDraw(None, None)?;
                     res2?;
                     assert!((state.scroll_px - state.max_scroll_px).abs() < 0.5);
-                    if (sec == 0 || sec == 1 || sec == 2)
+                    if matches!(sec, 0 | 1 | 2 | TASKBAR_SECTION)
                         && let Ok(dir) = std::env::var("SHELL_RENDER_DIR")
                     {
                         let path = std::path::Path::new(&dir).join(format!("settings_hub_{sec}_scrolled.png"));

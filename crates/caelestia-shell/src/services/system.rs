@@ -542,6 +542,33 @@ fn read_cpu_name() -> &'static str {
     })
 }
 
+/// Name of a Windows version. Both of them call themselves 10.0.
+pub fn windows_name(kernel: &str) -> &'static str {
+    match kernel.rsplit('.').next().and_then(|build| build.parse::<u32>().ok()) {
+        Some(build) if build >= 22000 => "Windows 11",
+        Some(build) if build >= 10240 => "Windows 10",
+        _ => "Windows",
+    }
+}
+
+/// Windows' own version, such as "NT 10.0.26100".
+pub fn kernel_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+        let mut buf = [0u16; 32];
+        let mut size = (buf.len() * 2) as u32;
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuild"),
+                RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size),
+            )
+        };
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if read.is_ok() && end > 0 { format!("NT 10.0.{}", String::from_utf16_lossy(&buf[..end])) } else { "NT 10.0".into() }
+    })
+}
+
 fn cached_gpu_name() -> String {
     GPU_NAME_CACHE.get().cloned().unwrap_or_else(|| "Hardware GPU".into())
 }
@@ -754,6 +781,9 @@ pub fn prime_cpu_tracker(include_network: bool) {
     if include_network {
         let _ = sample_network_throughput(false);
     }
+    if super::gpu::wanted() {
+        let _ = super::gpu::sample();
+    }
 }
 
 fn cached_network_throughput() -> (f32, f32, Vec<f32>, Vec<f32>) {
@@ -817,6 +847,12 @@ pub fn sample_sys_gauges_with_network(include_network: bool) -> SysGaugesState {
     } else {
         cached_network_throughput()
     };
+    let gpu = if super::gpu::wanted() {
+        super::gpu::sample()
+    } else {
+        super::gpu::stop();
+        None
+    };
 
     SysGaugesState {
         cpu_pct,
@@ -828,6 +864,11 @@ pub fn sample_sys_gauges_with_network(include_network: bool) -> SysGaugesState {
         uptime_secs: unsafe { GetTickCount64() / 1000 },
         cpu_name: read_cpu_name().to_string(),
         gpu_name: cached_gpu_name(),
+        gpu_pct: gpu.map(|g| g.load_pct),
+        gpu_temp_c: if super::gpu::wanted() { super::gpu::temperature() } else { None },
+        cpu_temp_c: if include_network { super::temperature::cpu() } else { None },
+        gpu_mem_used_gb: gpu.map_or(0.0, |g| g.memory_used as f32 / GIB),
+        gpu_mem_total_gb: gpu.map_or(0.0, |g| if g.memory_total as f32 >= 0.5 * GIB { g.memory_total as f32 / GIB } else { 0.0 }),
         net_down_bps,
         net_up_bps,
         net_down_hist,
@@ -926,7 +967,18 @@ pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<W
         }
         let mut wr = RECT::default();
         GetWindowRect(hwnd, &mut wr).ok()?;
-        let (sw, sh) = ((wr.right - wr.left).max(0) as u32, (wr.bottom - wr.top).max(0) as u32);
+        // Windows stretches apps that are not DPI-aware. They draw at their own, smaller
+        // size, and capturing the stretched size would leave black bars.
+        let own_dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+        let monitor = windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
+        let (mut dpi_x, mut dpi_y) = (0, 0);
+        let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(monitor, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let drawn = |px: i32| if own_dpi > 0 && dpi_x > own_dpi {
+            (px as f32 * own_dpi as f32 / dpi_x as f32).round() as u32
+        } else {
+            px.max(0) as u32
+        };
+        let (sw, sh) = (drawn(wr.right - wr.left), drawn(wr.bottom - wr.top));
         if sw < 32 || sh < 32 {
             return None;
         }

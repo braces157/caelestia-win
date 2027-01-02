@@ -3,6 +3,7 @@
 //! across all active sessions, and MediaPropertiesChanged / TimelinePropertiesChanged on
 //! the selected session.
 
+mod cover;
 mod worker;
 
 use std::cmp::Reverse;
@@ -476,6 +477,8 @@ struct SmtcLoopState {
     rebind: bool,
     reevaluate: bool,
     refresh: bool,
+    /// The player says something about the track changed, maybe only its cover.
+    properties: bool,
     timeline: bool,
     has_enumerated: bool,
     init_epoch: Option<u64>,
@@ -493,6 +496,7 @@ impl SmtcLoopState {
             rebind: false,
             reevaluate: false,
             refresh: false,
+            properties: false,
             timeline: false,
             has_enumerated: false,
             init_epoch: None,
@@ -598,8 +602,9 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
 
     let mut st = SmtcLoopState::new(MediaConfig::default().preferred_players);
     let mut last_published_pin: Option<(u64, Option<PersistedPin>)> = None;
-    let mut last_art_key = String::new();
-    let mut cached_art: Option<SharedBitmap> = None;
+    let mut cover = cover::Cover::default();
+    // The cover changed while the player gave no track to show it with.
+    let mut cover_changed = false;
     let mut sent_art: Option<SharedBitmap> = None;
     let mut wic_cache: Option<IWICImagingFactory> = None;
     let mut write_buf: Vec<u8> = Vec::with_capacity(512);
@@ -607,8 +612,15 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
     let _ = tx.send(MediaCommand::RebindSessions);
 
     loop {
-        let cmd = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(cmd) => cmd,
+        let look = cover.next_look().map(|at| at.saturating_duration_since(std::time::Instant::now()));
+        let idle = std::time::Duration::from_secs(5);
+        let cmd = match rx.recv_timeout(look.unwrap_or(idle).min(idle)) {
+            Ok(cmd) => Some(cmd),
+            Err(mpsc::RecvTimeoutError::Timeout) if look.is_some_and(|wait| wait <= idle) => {
+                // Looking for a cover may take a while, and the shell restarts a silent worker.
+                worker::publish(Update::Alive, &mut sent_art, &mut write_buf);
+                None
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 worker::publish(Update::Alive, &mut sent_art, &mut write_buf);
                 continue;
@@ -623,11 +635,12 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
         // A track change raises several events at once. Coalesce reads while
         // preserving order for explicit user selection and transport commands.
         st.refresh = false;
+        st.properties = false;
         st.timeline = false;
         st.rebind = false;
         st.reevaluate = false;
 
-        for cmd in std::iter::once(cmd).chain(rx.try_iter()) {
+        for cmd in cmd.into_iter().chain(rx.try_iter()) {
             match cmd {
                 MediaCommand::Init { epoch, preferred_players, pin } => {
                     st.init_epoch = Some(epoch);
@@ -687,7 +700,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                     }
                 }
                 MediaCommand::Timeline => st.timeline = true,
-                MediaCommand::Refresh => st.refresh = true,
+                MediaCommand::Refresh => (st.refresh, st.properties) = (true, true),
             }
         }
 
@@ -698,7 +711,12 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
             .as_ref()
             .and_then(|k| st.tracked.iter().position(|t| &t.key == k));
 
-        if st.refresh && let Some(epoch) = st.init_epoch {
+        let look_again = cover.next_look().is_some_and(|at| std::time::Instant::now() >= at);
+        if (st.refresh || look_again) && let Some(epoch) = st.init_epoch {
+            // Looking for a late cover is no news by itself.
+            let mut news = st.refresh || st.timeline;
+            // Whether the title is known, which a saved choice of player includes.
+            let mut read = st.refresh;
             let state = if let Some(idx) = selected_idx {
                 let t = &st.tracked[idx];
                 let s = &t.session;
@@ -731,15 +749,9 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                     let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
                     let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
                     let key = format!("{app_id}#{occurrence}|{title}|{artist}|{album}");
-                    if key != last_art_key {
-                        last_art_key = key;
-                        cached_art = props
-                            .Thumbnail()
-                            .ok()
-                            .and_then(|thumb| decode_thumbnail(&thumb, &mut wic_cache))
-                            .map(SharedBitmap::new);
-                    }
-                    MediaState {
+                    read = true;
+                    let changed = cover.set_track(&key, std::time::Instant::now());
+                    let mut state = MediaState {
                         active: !title.is_empty() || !artist.is_empty(),
                         playing,
                         title,
@@ -749,17 +761,43 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         timeline: read_timeline(s, rate),
                         can_seek,
                         sessions: st.current_sessions.clone(),
-                        art_bgra: cached_art.clone(),
+                        art_bgra: cover.art(),
+                    };
+                    if changed {
+                        // The title need not wait for a cover that is slow to load.
+                        worker::publish(Update::Media(state.clone()), &mut sent_art, &mut write_buf);
+                        news = false;
                     }
+                    if changed || st.properties || look_again {
+                        let picture = props.Thumbnail().ok().and_then(|thumb| read_thumbnail(&thumb));
+                        news |= std::mem::take(&mut cover_changed);
+                        news |= cover.offer(picture.as_deref(), std::time::Instant::now(), |bytes| {
+                            decode_image_with_wic(&mut wic_cache, bytes, (256, 256), false).map(SharedBitmap::new)
+                        });
+                        state.art_bgra = cover.art();
+                    }
+                    state
                 } else {
+                    // Counts as a look, or a player that stopped answering would be asked nonstop.
+                    cover_changed |= cover.offer(None, std::time::Instant::now(), |_| None);
+                    if st.refresh {
+                        // This blanks the track, so the next look that works has to send it again.
+                        cover_changed = true;
+                    } else {
+                        // Only the cover was wanted: the shell keeps the track it shows.
+                        news = false;
+                        if st.timeline {
+                            worker::publish(Update::Timeline(read_timeline(s, rate)), &mut sent_art, &mut write_buf);
+                        }
+                    }
                     MediaState {
                         sessions: st.current_sessions.clone(),
                         ..Default::default()
                     }
                 }
             } else {
-                last_art_key.clear();
-                cached_art = None;
+                cover.clear();
+                (news, read) = (true, true);
                 MediaState::default()
             };
             let effective_pin = st.selector.pinned_key().map(|k| PersistedPin {
@@ -767,11 +805,13 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                 title: state.title.clone(),
             });
             let tagged_pin = (epoch, effective_pin.clone());
-            if last_published_pin.as_ref() != Some(&tagged_pin) {
+            if read && last_published_pin.as_ref() != Some(&tagged_pin) {
                 last_published_pin = Some(tagged_pin);
                 worker::publish(Update::Pin { epoch, pin: effective_pin }, &mut sent_art, &mut write_buf);
             }
-            worker::publish(Update::Media(state), &mut sent_art, &mut write_buf);
+            if news {
+                worker::publish(Update::Media(state), &mut sent_art, &mut write_buf);
+            }
         } else if st.timeline && st.init_epoch.is_some() {
             let timeline = selected_idx.and_then(|idx| read_timeline(&st.tracked[idx].session, st.rate));
             worker::publish(Update::Timeline(timeline), &mut sent_art, &mut write_buf);
@@ -860,13 +900,9 @@ pub(crate) fn fit_logo_size(w: u32, h: u32, max_px: u32) -> Option<(u32, u32)> {
     }
 }
 
-fn decode_thumbnail(
-    thumb: &windows::Storage::Streams::IRandomAccessStreamReference,
-    wic_cache: &mut Option<IWICImagingFactory>,
-) -> Option<(u32, u32, Vec<u8>)> {
+fn read_thumbnail(thumb: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<Vec<u8>> {
     let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
-    let bytes = read_winrt_stream_bytes(&stream, 4 * 1024 * 1024)?;
-    decode_image_with_wic(wic_cache, &bytes, (256, 256), false)
+    read_winrt_stream_bytes(&stream, 16 * 1024 * 1024)
 }
 
 /// Decode embedded profile images and media thumbnails at the same texture size.

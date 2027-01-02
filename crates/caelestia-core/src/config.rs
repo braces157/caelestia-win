@@ -11,6 +11,7 @@ use std::collections::HashMap;
 pub struct ShellConfig {
     pub appearance: AppearanceConfig,
     pub bar: BarConfig,
+    pub taskbar: TaskbarConfig,
     pub monitors: HashMap<String, MonitorOverride>,
     pub interaction: InteractionConfig,
     pub hotkeys: HotkeyConfig,
@@ -27,6 +28,8 @@ pub struct ShellConfig {
 pub struct AppearanceConfig {
     /// Display name on the dashboard profile card.
     pub profile_name: String,
+    /// Profile card on the dashboard: "card" | "fetch" (like fastfetch in a terminal).
+    pub profile_style: String,
     /// Fixed palettes include caelestia, sakura and light.
     pub theme: String,
     /// Extract Material You HCT dark scheme from live Windows wallpaper.
@@ -143,6 +146,91 @@ str_enum!(LogoStyle {
     Moon => "moon",
     Sparkles => "sparkles",
     Apps => "apps",
+    Tux => "tux",
+    Arch => "arch",
+    Debian => "debian",
+    Ubuntu => "ubuntu",
+    Fedora => "fedora",
+    NixOs => "nixos",
+    Mint => "mint",
+    Manjaro => "manjaro",
+    OpenSuse => "opensuse",
+    Hyprland => "hyprland",
+});
+
+impl LogoStyle {
+    /// Nerd Fonts character and brand color of a Linux logo.
+    pub fn distro(self) -> Option<(char, u32)> {
+        Some(match self {
+            Self::Tux => ('\u{f31a}', 0xF5C542),
+            Self::Arch => ('\u{f303}', 0x1793D1),
+            Self::Debian => ('\u{f306}', 0xE0336B),
+            Self::Ubuntu => ('\u{f31b}', 0xE95420),
+            Self::Fedora => ('\u{f30a}', 0x51A2DA),
+            Self::NixOs => ('\u{f313}', 0x7EBAE4),
+            Self::Mint => ('\u{f30e}', 0x87CF3E),
+            Self::Manjaro => ('\u{f312}', 0x35BF5C),
+            Self::OpenSuse => ('\u{f314}', 0x73BA25),
+            Self::Hyprland => ('\u{f359}', 0x58E1FF),
+            _ => return None,
+        })
+    }
+}
+
+str_enum!(ProfileStyle {
+    Card => "card",
+    Fetch => "fetch",
+});
+
+str_enum!(TaskIndicator {
+    Dot => "dot",
+    Line => "line",
+    Pill => "pill",
+    None => "none",
+});
+
+str_enum!(PanelPlace {
+    Button => "button",
+    Left => "left",
+    Center => "center",
+    Right => "right",
+});
+
+impl PanelPlace {
+    /// Start of a panel `size` long between `lo` and `hi`. `anchor` is the
+    /// middle of the button it belongs to.
+    pub fn start(self, anchor: f32, size: f32, lo: f32, hi: f32) -> f32 {
+        let last = (hi - size).max(lo);
+        match self {
+            Self::Button => (anchor - size * 0.5).clamp(lo, last),
+            Self::Left => lo,
+            Self::Center => ((lo + hi - size) * 0.5).clamp(lo, last),
+            Self::Right => last,
+        }
+    }
+}
+
+str_enum!(MiddleClick {
+    NewWindow => "new",
+    Close => "close",
+    None => "none",
+});
+
+str_enum!(ClockAction {
+    Dashboard => "dashboard",
+    Calendar => "calendar",
+});
+
+str_enum!(LogoAction {
+    Dashboard => "dashboard",
+    StartMenu => "start_menu",
+    Launcher => "launcher",
+});
+
+str_enum!(WindowsKey {
+    StartMenu => "start_menu",
+    Dashboard => "dashboard",
+    Launcher => "launcher",
 });
 
 str_enum!(VisualizerStyle {
@@ -199,11 +287,23 @@ pub struct BarConfig {
     pub width_dp: f32,
     /// Compact bar width in dp (used by default on secondary portrait monitor).
     pub compact_width_dp: f32,
+    /// Popups grow out of bars that touch the screen edge instead of floating beside them.
+    pub connected_popups: bool,
+    /// Where the dashboard opens: "button" (at what opened it) | "left" | "center" | "right".
+    pub dashboard_position: String,
+    /// Where the popups of bar buttons open, with the same choices. On vertical
+    /// bars "left" is the top and "right" the bottom.
+    pub popup_position: String,
+    /// Slide the bar off screen until the pointer touches its edge. Not for the classic frame.
+    pub auto_hide: bool,
+    /// How long the bar stays after the pointer leaves it.
+    pub auto_hide_delay_ms: u64,
     /// Floating margin from screen edge in dp for floating/island/islands/pills styles.
     pub pill_gap_dp: f32,
     /// Ordered list of modules for full monitors.
     /// Supported: "logo", "workspaces", "spacer", "active_window", "media", "visualizer",
-    /// "weather", "sysmon", "tray", "clock", "notifications", "keyboard_layout", "status_icons", "power"
+    /// "weather", "sysmon", "tray", "clock", "notifications", "keyboard_layout", "status_icons", "power",
+    /// "tasks" (pinned and running apps, see `[taskbar]`), "search" (a button that opens the app launcher)
     pub modules: Vec<String>,
     /// Ordered list of modules for compact monitors.
     pub compact_modules: Vec<String>,
@@ -217,7 +317,8 @@ pub struct BarConfig {
     pub workspace_trail: bool,
     /// Maximum number of app icons stacked under each workspace (0 = dots only).
     pub workspace_max_icons: usize,
-    /// Top/leading logo mark: "windows" | "blackhole" | "moon" | "sparkles" | "apps".
+    /// Top/leading logo mark: "windows" | "blackhole" | "moon" | "sparkles" | "apps", or a Linux logo:
+    /// "tux" | "arch" | "debian" | "ubuntu" | "fedora" | "nixos" | "mint" | "manjaro" | "opensuse" | "hyprland".
     pub logo_style: String,
     /// Logo accent palette: "default" | "theme" | "white" | "gold" | "ice" | "rose" | "violet".
     pub logo_color: String,
@@ -234,6 +335,8 @@ pub struct BarConfig {
     pub clock_show_icon: bool,
     pub clock_24h: bool,
     pub clock_show_seconds: bool,
+    /// What the clock opens: "dashboard" | "calendar" (a popup of its own).
+    pub clock_action: String,
     /// Bar audio visualizer style: "cava" | "mirror" | "ribbon" | "led" | "matrix" | "dual" | "pulse" | "waveform".
     pub viz_style: String,
     /// Bar audio visualizer color mode: "theme" | "gradient" | "spectrum" | "album" | "heat" | "mono".
@@ -252,6 +355,48 @@ pub struct BarConfig {
     pub viz_glow: bool,
     /// Collapse the standalone `visualizer` module when system audio is silent.
     pub viz_hide_when_silent: bool,
+}
+
+/// The `tasks` bar module and how the bar relates to the Windows taskbar.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskbarConfig {
+    /// Pinned apps in order: executable paths, or "shell:AppsFolder\\<app id>" for Store apps.
+    pub pinned: Vec<String>,
+    /// Button order set by dragging, as launch targets. Apps not listed follow after.
+    pub order: Vec<String>,
+    /// One button per app instead of one per window.
+    pub group: bool,
+    /// Show titles beside the icons of running apps (top and bottom bars).
+    pub show_labels: bool,
+    pub label_width_dp: f32,
+    pub icon_size_dp: f32,
+    pub spacing_dp: f32,
+    /// Running-app mark: "dot" | "line" | "pill" | "none".
+    pub indicator: String,
+    /// Color of the running mark: "theme" | "white" | "gold" | "ice" | "rose" | "violet".
+    pub mark_color: String,
+    /// Corner radius of the button behind an icon.
+    pub button_rounding_dp: f32,
+    /// How much icons grow under the pointer, like a dock (1 = not at all).
+    pub hover_zoom: f32,
+    /// Show unread counts on icons, and mark apps that ask for attention.
+    pub show_badges: bool,
+    /// Most buttons on a bar; the rest move into an overflow popup.
+    pub max_items: usize,
+    /// Each bar lists only the windows on its own monitor.
+    pub this_monitor_only: bool,
+    /// Show the window list and preview when hovering over a button.
+    pub hover_preview: bool,
+    /// Middle click on a button: "new" | "close" | "none".
+    pub middle_click: String,
+    /// Click on the bar logo: "dashboard" | "start_menu" | "launcher".
+    pub logo_action: String,
+    /// What a tap of the Windows key opens: "start_menu" | "dashboard" | "launcher".
+    /// Shortcuts such as Win+E are not affected.
+    pub windows_key: String,
+    /// Hide the Windows taskbar while the bar is on. It comes back on exit.
+    pub hide_windows_taskbar: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -348,6 +493,7 @@ impl Default for ShellConfig {
         Self {
             appearance: AppearanceConfig::default(),
             bar: BarConfig::default(),
+            taskbar: TaskbarConfig::default(),
             monitors,
             interaction: InteractionConfig::default(),
             hotkeys: HotkeyConfig::default(),
@@ -363,6 +509,7 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             profile_name: "Caelestia".to_string(),
+            profile_style: "card".to_string(),
             theme: "caelestia".to_string(),
             dynamic_wallpaper: false,
             pinned_seed: "#8b68c8".to_string(),
@@ -374,6 +521,18 @@ impl Default for AppearanceConfig {
             border_smoothing_dp: 20.0,
             panel_rounding_dp: 28.0,
         }
+    }
+}
+
+impl LauncherConfig {
+    pub fn is_builtin(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("builtin")
+    }
+}
+
+impl AppearanceConfig {
+    pub fn profile_kind(&self) -> ProfileStyle {
+        ProfileStyle::parse(&self.profile_style)
     }
 }
 
@@ -410,6 +569,32 @@ impl BarConfig {
         VisualizerReactivity::parse(&self.viz_reactivity)
     }
 
+    /// The classic frame, whose border runs around the whole screen.
+    pub fn is_classic_frame(&self) -> bool {
+        self.bar_style().has_frame() && self.bar_position() == BarPosition::Left
+    }
+
+    /// Whether popups join a borderless bar. The classic frame always does this its own way.
+    pub fn popups_connect(&self) -> bool {
+        self.connected_popups && !self.is_classic_frame() && matches!(self.bar_style(), BarStyle::Edge | BarStyle::Frame)
+    }
+
+    pub fn dashboard_place(&self) -> PanelPlace {
+        PanelPlace::parse(&self.dashboard_position)
+    }
+
+    pub fn clock_action_kind(&self) -> ClockAction {
+        ClockAction::parse(&self.clock_action)
+    }
+
+    pub fn popup_place(&self) -> PanelPlace {
+        PanelPlace::parse(&self.popup_position)
+    }
+
+    pub fn auto_hides(&self) -> bool {
+        self.auto_hide && !self.is_classic_frame()
+    }
+
     pub fn is_island(&self) -> bool {
         !self.bar_style().has_frame()
     }
@@ -422,6 +607,11 @@ impl Default for BarConfig {
             position: "left".into(),
             width_dp: 60.0,
             compact_width_dp: 46.0,
+            connected_popups: false,
+            dashboard_position: "center".into(),
+            popup_position: "button".into(),
+            auto_hide: false,
+            auto_hide_delay_ms: 500,
             pill_gap_dp: 8.0,
             modules: DEFAULT_MODULES.iter().copied().map(String::from).collect(),
             compact_modules: DEFAULT_COMPACT_MODULES.iter().copied().map(String::from).collect(),
@@ -440,6 +630,7 @@ impl Default for BarConfig {
             clock_show_icon: true,
             clock_24h: true,
             clock_show_seconds: false,
+            clock_action: "dashboard".into(),
             viz_style: "cava".into(),
             viz_color: "theme".into(),
             viz_reactivity: "balanced".into(),
@@ -449,6 +640,50 @@ impl Default for BarConfig {
             viz_peak_hold: true,
             viz_glow: true,
             viz_hide_when_silent: false,
+        }
+    }
+}
+
+impl TaskbarConfig {
+    pub fn indicator_kind(&self) -> TaskIndicator {
+        TaskIndicator::parse(&self.indicator)
+    }
+
+    pub fn middle_click_kind(&self) -> MiddleClick {
+        MiddleClick::parse(&self.middle_click)
+    }
+
+    pub fn logo_action_kind(&self) -> LogoAction {
+        LogoAction::parse(&self.logo_action)
+    }
+
+    pub fn windows_key_kind(&self) -> WindowsKey {
+        WindowsKey::parse(&self.windows_key)
+    }
+}
+
+impl Default for TaskbarConfig {
+    fn default() -> Self {
+        Self {
+            pinned: Vec::new(),
+            order: Vec::new(),
+            group: true,
+            show_labels: false,
+            label_width_dp: 120.0,
+            icon_size_dp: 22.0,
+            spacing_dp: 4.0,
+            indicator: "dot".into(),
+            mark_color: "theme".into(),
+            button_rounding_dp: 8.0,
+            hover_zoom: 1.35,
+            show_badges: true,
+            max_items: 14,
+            this_monitor_only: false,
+            hover_preview: true,
+            middle_click: "new".into(),
+            logo_action: "dashboard".into(),
+            windows_key: "start_menu".into(),
+            hide_windows_taskbar: false,
         }
     }
 }
@@ -574,8 +809,19 @@ impl ShellConfig {
         clamp_f32(&mut b.pill_gap_dp, bd.pill_gap_dp, 2.0, 20.0);
         b.workspace_max_icons = b.workspace_max_icons.min(8);
         b.viz_bars = b.viz_bars.clamp(4, 24);
+        b.auto_hide_delay_ms = b.auto_hide_delay_ms.min(5000);
         clamp_f32(&mut b.viz_width_dp, bd.viz_width_dp, 28.0, 180.0);
         clamp_f32(&mut b.viz_sensitivity, bd.viz_sensitivity, 0.5, 2.0);
+
+        let td = TaskbarConfig::default();
+        let t = &mut self.taskbar;
+        clamp_f32(&mut t.icon_size_dp, td.icon_size_dp, 14.0, 40.0);
+        clamp_f32(&mut t.spacing_dp, td.spacing_dp, 0.0, 16.0);
+        clamp_f32(&mut t.label_width_dp, td.label_width_dp, 40.0, 240.0);
+        clamp_f32(&mut t.button_rounding_dp, td.button_rounding_dp, 0.0, 20.0);
+        clamp_f32(&mut t.hover_zoom, td.hover_zoom, 1.0, 1.6);
+        t.max_items = t.max_items.clamp(3, 30);
+        t.order.truncate(crate::tasks::MAX_ORDER);
 
         self.interaction.hover_close_delay_ms = self.interaction.hover_close_delay_ms.min(5000);
 
@@ -607,9 +853,11 @@ impl ShellConfig {
             || framed_now != framed_next
             || self.bar.bar_position() != next.bar.bar_position()
             || self.bar.width_dp != next.bar.width_dp
+            || self.bar.auto_hides() != next.bar.auto_hides()
             || self.bar.compact_width_dp != next.bar.compact_width_dp
             || frame_geom_changed
             || a.panel_rounding_dp != b.panel_rounding_dp
+            || self.taskbar.hide_windows_taskbar != next.taskbar.hide_windows_taskbar
             || self.motionwm.outer_gap_compensation_dp != next.motionwm.outer_gap_compensation_dp
     }
 
@@ -692,6 +940,21 @@ mod tests {
         let jcfg = ShellConfig::parse_str(json).unwrap();
         assert_eq!(jcfg.appearance.blur_sigma_dp, 24.0);
         assert_eq!(jcfg.bar.modules, vec!["workspaces", "clock"]);
+    }
+
+    #[test]
+    fn panels_stay_on_screen_wherever_they_are_placed() {
+        use PanelPlace::*;
+        for (place, anchor, want) in [
+            (Button, 500.0, 400.0), (Button, 5.0, 20.0), (Button, 990.0, 780.0),
+            (Left, 500.0, 20.0), (Center, 5.0, 400.0), (Right, 5.0, 780.0),
+        ] {
+            assert_eq!(place.start(anchor, 200.0, 20.0, 980.0), want, "{place:?} at {anchor}");
+            // A panel wider than the room starts at the near end.
+            assert_eq!(place.start(anchor, 2000.0, 20.0, 980.0), 20.0);
+        }
+        let bar = BarConfig::default();
+        assert_eq!((bar.dashboard_place(), bar.popup_place()), (Center, Button));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::config::{BarConfig, ShellConfig, DEFAULT_MODULES};
+use crate::config::{BarConfig, ShellConfig, TaskbarConfig, DEFAULT_MODULES};
 
 /// One change from the settings page.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,6 +24,8 @@ pub enum Setting {
     Module(&'static str, bool),
     /// Status icons on compact (second screen) bars.
     CompactStatus(bool),
+    /// App buttons on compact (second screen) bars.
+    CompactTasks(bool),
     WorkspaceStyle(&'static str),
     WorkspaceAnim(&'static str),
     WorkspaceTrail(bool),
@@ -50,12 +52,48 @@ pub enum Setting {
     VizPeakHold(bool),
     VizGlow(bool),
     VizHideWhenSilent(bool),
-    /// Apply a complete curated preset ("caelestia" | "oyasumi" | "focus" | "minimal" | "everything").
+    TaskGroup(bool),
+    TaskLabels(bool),
+    TaskThisMonitor(bool),
+    TaskHoverPreview(bool),
+    TaskIndicator(&'static str),
+    TaskMiddleClick(&'static str),
+    TaskIconSize(f32),
+    TaskSpacing(f32),
+    TaskLabelWidth(f32),
+    TaskMaxItems(usize),
+    TaskMarkColor(&'static str),
+    /// App buttons in the middle of the bar (`true`) or at its start.
+    TasksCentered(bool),
+    TaskRounding(f32),
+    TaskZoom(f32),
+    TaskBadges(bool),
+    ConnectedPopups(bool),
+    ProfileStyle(&'static str),
+    /// The app launcher, with a hotkey when it has none yet.
+    BuiltinLauncher(bool),
+    DashboardPosition(&'static str),
+    PopupPosition(&'static str),
+    ClockAction(&'static str),
+    AutoHide(bool),
+    LogoAction(&'static str),
+    WindowsKey(&'static str),
+    HideWindowsTaskbar(bool),
+    /// Move the bar module at an index one place later (`true`) or earlier.
+    MoveModule(usize, bool),
+    /// Add a flexible gap to the end of the bar.
+    AddSpacer,
+    /// Remove the last flexible gap.
+    RemoveSpacer,
+    /// Apply a complete curated preset ("caelestia" | "oyasumi" | "focus" | "minimal" | "everything" | "taskbar").
     ApplyPreset(&'static str),
 }
 
 /// A changed `[section] key` in the config file.
 pub type Field = (&'static str, &'static str);
+
+/// Set with the built-in launcher when no other key was chosen.
+const LAUNCHER_HOTKEY: &str = "Alt+Shift+Space";
 
 /// The blur used when frosted glass is switched on.
 const FROSTED_SIGMA_DP: f32 = 22.0;
@@ -77,6 +115,7 @@ pub struct PresetSpec {
     pub show_date: bool,
     pub show_battery_pct: bool,
     pub show_signal_bars: bool,
+    pub connected_popups: bool,
     pub modules: &'static [&'static str],
 }
 
@@ -94,6 +133,7 @@ impl PresetSpec {
         bar.show_date = self.show_date;
         bar.show_battery_pct = self.show_battery_pct;
         bar.show_signal_bars = self.show_signal_bars;
+        bar.connected_popups = self.connected_popups;
         bar.modules = self.modules.iter().copied().map(String::from).collect();
     }
 
@@ -117,7 +157,7 @@ pub const PRESETS: &[PresetSpec] = &[
         style: "frame", position: "left", width_dp: 60.0,
         logo_style: "windows", logo_color: "default",
         workspace_style: "apps", workspace_anim: "smooth",
-        clock_pill: false, show_date: true, show_battery_pct: true, show_signal_bars: false,
+        clock_pill: false, show_date: true, show_battery_pct: true, show_signal_bars: false, connected_popups: false,
         modules: DEFAULT_MODULES,
     },
     PresetSpec {
@@ -125,7 +165,7 @@ pub const PRESETS: &[PresetSpec] = &[
         style: "island", position: "top", width_dp: 46.0,
         logo_style: "blackhole", logo_color: "default",
         workspace_style: "dots", workspace_anim: "bouncy",
-        clock_pill: true, show_date: true, show_battery_pct: true, show_signal_bars: true,
+        clock_pill: true, show_date: true, show_battery_pct: true, show_signal_bars: true, connected_popups: false,
         modules: &["logo", "workspaces", "clock", "weather", "status_icons", "power"],
     },
     PresetSpec {
@@ -133,7 +173,7 @@ pub const PRESETS: &[PresetSpec] = &[
         style: "islands", position: "top", width_dp: 44.0,
         logo_style: "windows", logo_color: "default",
         workspace_style: "apps", workspace_anim: "snappy",
-        clock_pill: true, show_date: false, show_battery_pct: true, show_signal_bars: true,
+        clock_pill: true, show_date: false, show_battery_pct: true, show_signal_bars: true, connected_popups: false,
         modules: &["workspaces", "spacer", "clock", "spacer", "status_icons", "power"],
     },
     PresetSpec {
@@ -141,7 +181,7 @@ pub const PRESETS: &[PresetSpec] = &[
         style: "island", position: "top", width_dp: 42.0,
         logo_style: "moon", logo_color: "default",
         workspace_style: "dots", workspace_anim: "smooth",
-        clock_pill: true, show_date: false, show_battery_pct: false, show_signal_bars: false,
+        clock_pill: true, show_date: false, show_battery_pct: false, show_signal_bars: false, connected_popups: false,
         modules: &["workspaces", "clock", "status_icons", "power"],
     },
     PresetSpec {
@@ -149,10 +189,21 @@ pub const PRESETS: &[PresetSpec] = &[
         style: "floating", position: "top", width_dp: 48.0,
         logo_style: "sparkles", logo_color: "theme",
         workspace_style: "apps", workspace_anim: "bouncy",
-        clock_pill: true, show_date: true, show_battery_pct: true, show_signal_bars: true,
+        clock_pill: true, show_date: true, show_battery_pct: true, show_signal_bars: true, connected_popups: false,
         modules: &[
             "logo", "workspaces", "media", "spacer", "clock", "weather", "spacer",
             "sysmon", "tray", "notifications", "status_icons", "power",
+        ],
+    },
+    PresetSpec {
+        id: "taskbar", label: "Taskbar", sub: "Dock & popups",
+        style: "edge", position: "bottom", width_dp: 48.0,
+        logo_style: "windows", logo_color: "default",
+        workspace_style: "numbers", workspace_anim: "smooth",
+        clock_pill: false, show_date: true, show_battery_pct: true, show_signal_bars: false, connected_popups: true,
+        modules: &[
+            "logo", "search", "workspaces", "spacer", "tasks", "spacer",
+            "tray", "status_icons", "clock", "notifications", "power",
         ],
     },
 ];
@@ -161,11 +212,36 @@ const PRESET_FIELDS: &[Field] = &[
     ("bar", "style"), ("bar", "position"), ("bar", "width_dp"), ("bar", "logo_style"),
     ("bar", "logo_color"), ("bar", "workspace_style"), ("bar", "workspace_anim"),
     ("bar", "clock_pill"), ("bar", "show_date"), ("bar", "show_battery_pct"),
-    ("bar", "show_signal_bars"), ("bar", "modules"),
+    ("bar", "show_signal_bars"), ("bar", "connected_popups"), ("bar", "modules"),
 ];
 
+/// What the Taskbar preset sets besides the bar: how app buttons look and behave.
+const TASKBAR_LOOK_FIELDS: &[Field] = &[
+    ("taskbar", "group"), ("taskbar", "show_labels"), ("taskbar", "icon_size_dp"),
+    ("taskbar", "spacing_dp"), ("taskbar", "indicator"), ("taskbar", "mark_color"),
+    ("taskbar", "button_rounding_dp"), ("taskbar", "hover_zoom"), ("taskbar", "show_badges"),
+    ("taskbar", "max_items"), ("taskbar", "hover_preview"),
+];
+
+/// Resets the look of the app buttons. Pins, their order, click actions and the
+/// Windows taskbar are choices of the user, which no preset should undo.
+fn reset_taskbar_look(taskbar: &mut TaskbarConfig) {
+    let d = TaskbarConfig::default();
+    *taskbar = TaskbarConfig {
+        pinned: std::mem::take(&mut taskbar.pinned),
+        order: std::mem::take(&mut taskbar.order),
+        label_width_dp: taskbar.label_width_dp,
+        this_monitor_only: taskbar.this_monitor_only,
+        middle_click: std::mem::take(&mut taskbar.middle_click),
+        logo_action: std::mem::take(&mut taskbar.logo_action),
+        windows_key: std::mem::take(&mut taskbar.windows_key),
+        hide_windows_taskbar: taskbar.hide_windows_taskbar,
+        ..d
+    };
+}
+
 const RESET_DEFAULTS_FIELDS: &[Field] = &[
-    ("appearance", "theme"), ("appearance", "dynamic_wallpaper"), ("appearance", "pinned_seed"),
+    ("appearance", "profile_style"), ("appearance", "theme"), ("appearance", "dynamic_wallpaper"), ("appearance", "pinned_seed"),
     ("appearance", "blur_sigma_dp"),
     ("appearance", "surface_opacity"), ("appearance", "layer_opacity"),
     ("appearance", "border_thickness_dp"), ("appearance", "border_rounding_dp"),
@@ -184,6 +260,13 @@ const RESET_DEFAULTS_FIELDS: &[Field] = &[
     ("interaction", "hover_popouts"), ("interaction", "hover_dashboard"),
     ("interaction", "hover_close_delay_ms"), ("interaction", "hide_on_fullscreen"),
     ("media", "lyrics"),
+    ("taskbar", "group"), ("taskbar", "show_labels"), ("taskbar", "label_width_dp"),
+    ("taskbar", "icon_size_dp"), ("taskbar", "spacing_dp"), ("taskbar", "indicator"),
+    ("taskbar", "mark_color"), ("taskbar", "button_rounding_dp"), ("taskbar", "hover_zoom"),
+    ("taskbar", "show_badges"), ("bar", "connected_popups"),
+    ("bar", "clock_action"), ("bar", "dashboard_position"), ("bar", "popup_position"), ("bar", "auto_hide"), ("bar", "auto_hide_delay_ms"),
+    ("taskbar", "max_items"), ("taskbar", "this_monitor_only"), ("taskbar", "hover_preview"),
+    ("taskbar", "middle_click"), ("taskbar", "logo_action"), ("taskbar", "windows_key"), ("taskbar", "hide_windows_taskbar"),
 ];
 
 #[inline]
@@ -197,10 +280,24 @@ impl Setting {
     /// Applies the change and returns all config fields modified.
     pub fn apply_fields(self, cfg: &mut ShellConfig) -> Vec<Field> {
         match self {
-            Self::ApplyPreset(name) => apply_preset(cfg, name).to_vec(),
+            Self::ApplyPreset(name) => {
+                let mut fields = apply_preset(cfg, name).to_vec();
+                if name == "taskbar" {
+                    fields.extend_from_slice(TASKBAR_LOOK_FIELDS);
+                }
+                fields
+            }
             Self::ShowKeyboardLayout(on) => {
                 apply_show_keyboard_layout(cfg, on);
                 vec![("bar", "show_keyboard_layout"), ("bar", "status_icons")]
+            }
+            Self::BuiltinLauncher(_) => {
+                self.apply(cfg);
+                vec![("launcher", "mode"), ("hotkeys", "launcher")]
+            }
+            Self::TasksCentered(_) => {
+                self.apply(cfg);
+                vec![("bar", "modules"), ("bar", "compact_modules")]
             }
             other => vec![other.apply(cfg)],
         }
@@ -255,6 +352,10 @@ impl Setting {
                 show_module(&mut cfg.bar.compact_modules, "status_icons", show);
                 ("bar", "compact_modules")
             }
+            Self::CompactTasks(show) => {
+                show_module(&mut cfg.bar.compact_modules, "tasks", show);
+                ("bar", "compact_modules")
+            }
             Self::WorkspaceStyle(v) => set!(str cfg.bar.workspace_style, v, ("bar", "workspace_style")),
             Self::WorkspaceAnim(v) => set!(str cfg.bar.workspace_anim, v, ("bar", "workspace_anim")),
             Self::WorkspaceTrail(on) => set!(cfg.bar.workspace_trail, on, ("bar", "workspace_trail")),
@@ -284,6 +385,64 @@ impl Setting {
             Self::VizPeakHold(on) => set!(cfg.bar.viz_peak_hold, on, ("bar", "viz_peak_hold")),
             Self::VizGlow(on) => set!(cfg.bar.viz_glow, on, ("bar", "viz_glow")),
             Self::VizHideWhenSilent(on) => set!(cfg.bar.viz_hide_when_silent, on, ("bar", "viz_hide_when_silent")),
+            Self::TaskGroup(on) => set!(cfg.taskbar.group, on, ("taskbar", "group")),
+            Self::TaskLabels(on) => set!(cfg.taskbar.show_labels, on, ("taskbar", "show_labels")),
+            Self::TaskThisMonitor(on) => set!(cfg.taskbar.this_monitor_only, on, ("taskbar", "this_monitor_only")),
+            Self::TaskHoverPreview(on) => set!(cfg.taskbar.hover_preview, on, ("taskbar", "hover_preview")),
+            Self::TaskIndicator(v) => set!(str cfg.taskbar.indicator, v, ("taskbar", "indicator")),
+            Self::TaskMiddleClick(v) => set!(str cfg.taskbar.middle_click, v, ("taskbar", "middle_click")),
+            Self::TaskIconSize(v) => set!(f32 cfg.taskbar.icon_size_dp, v, Slider::TaskIconSize, ("taskbar", "icon_size_dp")),
+            Self::TaskSpacing(v) => set!(f32 cfg.taskbar.spacing_dp, v, Slider::TaskSpacing, ("taskbar", "spacing_dp")),
+            Self::TaskLabelWidth(v) => set!(f32 cfg.taskbar.label_width_dp, v, Slider::TaskLabelWidth, ("taskbar", "label_width_dp")),
+            Self::TaskMaxItems(n) => set!(cfg.taskbar.max_items, n.clamp(3, 30), ("taskbar", "max_items")),
+            Self::TaskMarkColor(v) => set!(str cfg.taskbar.mark_color, v, ("taskbar", "mark_color")),
+            Self::TasksCentered(centered) => {
+                show_module(&mut cfg.bar.modules, "tasks", true);
+                for list in [&mut cfg.bar.modules, &mut cfg.bar.compact_modules] {
+                    align_tasks(list, centered);
+                }
+                ("bar", "modules")
+            }
+            Self::TaskRounding(v) => set!(f32 cfg.taskbar.button_rounding_dp, v, Slider::TaskRounding, ("taskbar", "button_rounding_dp")),
+            Self::TaskZoom(v) => set!(f32 cfg.taskbar.hover_zoom, v, Slider::TaskZoom, ("taskbar", "hover_zoom")),
+            Self::TaskBadges(on) => set!(cfg.taskbar.show_badges, on, ("taskbar", "show_badges")),
+            Self::ConnectedPopups(on) => set!(cfg.bar.connected_popups, on, ("bar", "connected_popups")),
+            Self::DashboardPosition(v) => set!(str cfg.bar.dashboard_position, v, ("bar", "dashboard_position")),
+            Self::PopupPosition(v) => set!(str cfg.bar.popup_position, v, ("bar", "popup_position")),
+            Self::BuiltinLauncher(on) => {
+                cfg.launcher.mode = if on { "builtin" } else { "external" }.into();
+                if on && cfg.hotkeys.launcher.trim().is_empty() {
+                    cfg.hotkeys.launcher = LAUNCHER_HOTKEY.into();
+                } else if !on && cfg.hotkeys.launcher == LAUNCHER_HOTKEY {
+                    // Free the key again, but leave one the user chose.
+                    cfg.hotkeys.launcher.clear();
+                }
+                ("launcher", "mode")
+            }
+            Self::ProfileStyle(v) => set!(str cfg.appearance.profile_style, v, ("appearance", "profile_style")),
+            Self::ClockAction(v) => set!(str cfg.bar.clock_action, v, ("bar", "clock_action")),
+            Self::AutoHide(on) => set!(cfg.bar.auto_hide, on, ("bar", "auto_hide")),
+            Self::LogoAction(v) => set!(str cfg.taskbar.logo_action, v, ("taskbar", "logo_action")),
+            Self::WindowsKey(v) => set!(str cfg.taskbar.windows_key, v, ("taskbar", "windows_key")),
+            Self::HideWindowsTaskbar(on) => set!(cfg.taskbar.hide_windows_taskbar, on, ("taskbar", "hide_windows_taskbar")),
+            Self::MoveModule(index, later) => {
+                let list = &mut cfg.bar.modules;
+                let other = if later { index + 1 } else { index.wrapping_sub(1) };
+                if index < list.len() && other < list.len() {
+                    list.swap(index, other);
+                }
+                ("bar", "modules")
+            }
+            Self::AddSpacer => {
+                cfg.bar.modules.push("spacer".into());
+                ("bar", "modules")
+            }
+            Self::RemoveSpacer => {
+                if let Some(index) = cfg.bar.modules.iter().rposition(|m| m == "spacer") {
+                    cfg.bar.modules.remove(index);
+                }
+                ("bar", "modules")
+            }
             Self::ApplyPreset(name) => {
                 let _ = apply_preset(cfg, name);
                 ("bar", "style")
@@ -295,6 +454,9 @@ impl Setting {
 fn apply_preset(cfg: &mut ShellConfig, name: &str) -> &'static [Field] {
     let spec = PRESETS.iter().find(|p| p.id == name).unwrap_or(&PRESETS[0]);
     spec.apply(&mut cfg.bar);
+    if spec.id == "taskbar" {
+        reset_taskbar_look(&mut cfg.taskbar);
+    }
     PRESET_FIELDS
 }
 
@@ -313,6 +475,12 @@ pub enum Slider {
     VizWidth,
     VizBars,
     VizSensitivity,
+    TaskIconSize,
+    TaskSpacing,
+    TaskLabelWidth,
+    TaskMaxItems,
+    TaskRounding,
+    TaskZoom,
 }
 
 impl Slider {
@@ -331,6 +499,12 @@ impl Slider {
             Self::VizWidth => (28.0, 160.0),
             Self::VizBars => (4.0, 24.0),
             Self::VizSensitivity => (0.5, 2.0),
+            Self::TaskIconSize => (14.0, 40.0),
+            Self::TaskSpacing => (0.0, 16.0),
+            Self::TaskLabelWidth => (40.0, 240.0),
+            Self::TaskMaxItems => (3.0, 30.0),
+            Self::TaskRounding => (0.0, 20.0),
+            Self::TaskZoom => (1.0, 1.6),
         }
     }
 
@@ -348,6 +522,12 @@ impl Slider {
             Self::VizWidth => cfg.bar.viz_width_dp.clamp(28.0, 160.0),
             Self::VizBars => cfg.bar.viz_bars.clamp(4, 24) as f32,
             Self::VizSensitivity => cfg.bar.viz_sensitivity.clamp(0.5, 2.0),
+            Self::TaskIconSize => cfg.taskbar.icon_size_dp,
+            Self::TaskSpacing => cfg.taskbar.spacing_dp,
+            Self::TaskLabelWidth => cfg.taskbar.label_width_dp,
+            Self::TaskMaxItems => cfg.taskbar.max_items as f32,
+            Self::TaskRounding => cfg.taskbar.button_rounding_dp,
+            Self::TaskZoom => cfg.taskbar.hover_zoom,
         }
     }
 
@@ -379,6 +559,12 @@ impl Slider {
             Self::VizWidth => Setting::VizWidth(raw.round()),
             Self::VizBars => Setting::VizBars(raw.round().clamp(4., 24.) as usize),
             Self::VizSensitivity => Setting::VizSensitivity((raw * 20.).round() / 20.),
+            Self::TaskIconSize => Setting::TaskIconSize(raw.round()),
+            Self::TaskSpacing => Setting::TaskSpacing(raw.round()),
+            Self::TaskLabelWidth => Setting::TaskLabelWidth((raw / 10.).round() * 10.),
+            Self::TaskRounding => Setting::TaskRounding(raw.round()),
+            Self::TaskZoom => Setting::TaskZoom((raw * 20.).round() / 20.),
+            Self::TaskMaxItems => Setting::TaskMaxItems(raw.round().clamp(3., 30.) as usize),
         }
     }
 }
@@ -401,6 +587,48 @@ fn apply_show_keyboard_layout(cfg: &mut ShellConfig, on: bool) {
     }
 }
 
+/// Whether the app buttons sit between two gaps (`Some(true)`), before the first
+/// (`Some(false)`), or somewhere else.
+pub fn tasks_centered(modules: &[String]) -> Option<bool> {
+    let at = modules.iter().position(|m| m == "tasks")?;
+    let gap = |list: &[String]| list.iter().any(|m| m == "spacer");
+    match (gap(&modules[..at]), gap(&modules[at..])) {
+        (true, true) => Some(true),
+        (false, true) => Some(false),
+        // Without any gap the whole bar sits in the middle, buttons included.
+        (_, false) => None,
+    }
+}
+
+/// Moves the app buttons to the middle or the start of a bar that has them.
+/// Gaps decide where a module goes, so missing ones are added.
+fn align_tasks(list: &mut Vec<String>, centered: bool) {
+    if !list.iter().any(|m| m == "tasks") || tasks_centered(list) == Some(centered) {
+        return;
+    }
+    list.retain(|m| m != "tasks");
+    let first = list.iter().position(|m| m == "spacer");
+    if !centered {
+        // Without a gap the whole bar would stay in the middle.
+        let at = first.unwrap_or_else(|| {
+            let at = list.iter().rposition(|m| matches!(m.as_str(), "logo" | "search" | "workspaces")).map_or(0, |i| i + 1);
+            list.insert(at, "spacer".into());
+            at
+        });
+        list.insert(at, "tasks".into());
+        return;
+    }
+    let first = first.unwrap_or_else(|| {
+        let at = list.iter().rposition(|m| matches!(m.as_str(), "logo" | "search" | "workspaces")).map_or(0, |i| i + 1);
+        list.insert(at, "spacer".into());
+        at
+    });
+    list.insert(first + 1, "tasks".into());
+    if !list[first + 2..].iter().any(|m| m == "spacer") {
+        list.insert(first + 2, "spacer".into());
+    }
+}
+
 /// Adds or removes a bar module, putting it back where the default layout has it.
 fn show_module(list: &mut Vec<String>, name: &str, show: bool) {
     if !show {
@@ -415,6 +643,22 @@ fn show_module(list: &mut Vec<String>, name: &str, show: bool) {
             list.insert(pos, name.into());
             return;
         }
+    }
+    if name == "tasks" {
+        // Running apps belong before the tray and clock, not after the power button.
+        let index = list
+            .iter()
+            .position(|m| matches!(m.as_str(), "active_window" | "media"))
+            .or_else(|| list.iter().position(|m| m == "workspaces").map(|i| i + 1))
+            .or_else(|| list.iter().rposition(|m| m == "logo" || m == "search").map(|i| i + 1))
+            .unwrap_or(0);
+        list.insert(index, name.into());
+        return;
+    }
+    if name == "search" {
+        let index = list.iter().position(|m| m == "logo").map_or(0, |i| i + 1);
+        list.insert(index, name.into());
+        return;
     }
     let at = DEFAULT_MODULES.iter().position(|&module| module == name).unwrap_or(DEFAULT_MODULES.len());
     // Just after the nearest default neighbour above it that is still listed.
@@ -431,7 +675,9 @@ fn show_module(list: &mut Vec<String>, name: &str, show: bool) {
                 .map(|(i, _)| i + 1)
         })
         .unwrap_or(0);
-    list.insert(index.min(list.len()), name.into());
+    // The search button stays next to the logo.
+    let after_search = name != "logo" && list.get(index).is_some_and(|m| m == "search");
+    list.insert((index + usize::from(after_search)).min(list.len()), name.into());
 }
 
 /// Rewrites `fields` in the config text with their values from `cfg`, keeping
@@ -643,6 +889,130 @@ mod tests {
     }
 
     #[test]
+    fn the_search_button_stays_next_to_the_logo() {
+        let mut cfg = ShellConfig::default();
+        Setting::Module("search", true).apply(&mut cfg);
+        assert_eq!(cfg.bar.modules[..3], ["logo", "search", "workspaces"]);
+        for name in ["workspaces", "logo"] {
+            let before = cfg.bar.modules.clone();
+            Setting::Module(name, false).apply(&mut cfg);
+            Setting::Module(name, true).apply(&mut cfg);
+            assert_eq!(cfg.bar.modules, before, "{name}");
+        }
+        cfg.bar.modules = vec!["logo".into(), "search".into(), "clock".into()];
+        Setting::Module("tasks", true).apply(&mut cfg);
+        assert_eq!(cfg.bar.modules, ["logo", "search", "tasks", "clock"]);
+        cfg.bar.modules = vec!["clock".into()];
+        Setting::Module("search", true).apply(&mut cfg);
+        assert_eq!(cfg.bar.modules, ["search", "clock"]);
+    }
+
+    #[test]
+    fn taskbar_settings_write_their_own_section_and_modules_can_be_reordered() {
+        let text = "[bar]\nmodules = [\"logo\", \"spacer\", \"power\"] # mine\n";
+        let mut cfg = ShellConfig::parse_str(text).unwrap();
+        cfg.taskbar.pinned = vec![r"C:\Apps\a.exe".into()];
+        let mut fields = vec![("taskbar", "pinned")];
+        for change in [
+            Setting::Module("tasks", true),
+            Setting::MoveModule(1, true),
+            Setting::MoveModule(0, false), // already first
+            Setting::MoveModule(99, true), // gone
+            Setting::TaskIndicator("line"),
+            Setting::TaskMaxItems(500),
+            Setting::HideWindowsTaskbar(true),
+            Setting::WindowsKey("dashboard"),
+        ] {
+            fields.extend(change.apply_fields(&mut cfg));
+        }
+        assert_eq!(cfg.bar.modules, ["logo", "spacer", "tasks", "power"]);
+        assert_eq!(cfg.taskbar.max_items, 30);
+        assert!(ShellConfig::parse_str(text).unwrap().needs_rebuild(&cfg));
+        let out = write_fields(text, false, &cfg, &fields).unwrap();
+        assert!(out.contains("# mine") && out.contains("[taskbar]"), "{out}");
+        assert_eq!(ShellConfig::parse_str(&out).unwrap(), cfg);
+
+        Setting::RemoveSpacer.apply(&mut cfg);
+        Setting::RemoveSpacer.apply(&mut cfg);
+        assert_eq!(cfg.bar.modules, ["logo", "tasks", "power"]);
+        Setting::CompactTasks(true).apply(&mut cfg);
+        assert_eq!(cfg.bar.compact_modules, ["workspaces", "tasks", "spacer", "clock", "power"]);
+        Setting::CompactTasks(false).apply(&mut cfg);
+        assert!(!cfg.bar.compact_modules.iter().any(|m| m == "tasks"));
+        Setting::AddSpacer.apply(&mut cfg);
+        assert_eq!(cfg.bar.modules.last().unwrap(), "spacer");
+    }
+
+    #[test]
+    fn the_taskbar_preset_sets_its_look_but_keeps_the_users_choices() {
+        let mut cfg = ShellConfig::default();
+        assert!(!cfg.bar.connected_popups, "existing bars keep their floating popups");
+        cfg.taskbar = TaskbarConfig {
+            pinned: vec![r"C:\a.exe".into()], order: vec![r"C:\a.exe".into()], hide_windows_taskbar: true,
+            this_monitor_only: true, label_width_dp: 90.0, middle_click: "close".into(), logo_action: "start_menu".into(),
+            windows_key: "launcher".into(),
+            ..Default::default()
+        };
+        let want = cfg.taskbar.clone();
+        for change in [
+            Setting::TaskZoom(1.0), Setting::TaskBadges(false), Setting::TaskIndicator("none"), Setting::TaskGroup(false),
+            Setting::TaskLabels(true), Setting::TaskIconSize(40.0), Setting::TaskSpacing(0.0), Setting::TaskMarkColor("rose"),
+            Setting::TaskRounding(0.0), Setting::TaskMaxItems(3), Setting::TaskHoverPreview(false),
+        ] {
+            change.apply(&mut cfg);
+        }
+        let text = cfg.to_pretty_toml();
+        let fields = Setting::ApplyPreset("taskbar").apply_fields(&mut cfg);
+        assert_eq!(cfg.taskbar, want);
+        assert!(cfg.bar.popups_connect());
+        // Everything that changed is also written.
+        let out = write_fields(&text, false, &cfg, &fields).unwrap();
+        assert_eq!(ShellConfig::parse_str(&out).unwrap(), cfg);
+    }
+
+    #[test]
+    fn the_launcher_brings_its_hotkey_but_respects_a_chosen_one() {
+        let mut cfg = ShellConfig::default();
+        assert_eq!(Setting::BuiltinLauncher(true).apply_fields(&mut cfg), [("launcher", "mode"), ("hotkeys", "launcher")]);
+        assert!(cfg.launcher.is_builtin());
+        assert_eq!(cfg.hotkeys.launcher, LAUNCHER_HOTKEY);
+        Setting::BuiltinLauncher(false).apply(&mut cfg);
+        assert!(!cfg.launcher.is_builtin() && cfg.hotkeys.launcher.is_empty());
+        cfg.hotkeys.launcher = "Ctrl+F1".into();
+        for on in [true, false] {
+            Setting::BuiltinLauncher(on).apply(&mut cfg);
+            assert_eq!(cfg.hotkeys.launcher, "Ctrl+F1");
+        }
+    }
+
+    #[test]
+    fn app_buttons_move_between_the_start_and_the_middle() {
+        let mut cfg = ShellConfig::default();
+        Setting::ApplyPreset("taskbar").apply_fields(&mut cfg);
+        let preset = cfg.bar.modules.clone();
+        assert_eq!(tasks_centered(&preset), Some(true));
+        Setting::CompactTasks(true).apply(&mut cfg);
+        let fields = Setting::TasksCentered(false).apply_fields(&mut cfg);
+        assert_eq!(fields, [("bar", "modules"), ("bar", "compact_modules")]);
+        assert_eq!(cfg.bar.modules[..6], ["logo", "search", "workspaces", "tasks", "spacer", "spacer"]);
+        assert_eq!(tasks_centered(&cfg.bar.modules), Some(false));
+        Setting::TasksCentered(true).apply(&mut cfg);
+        assert_eq!(cfg.bar.modules, preset);
+        assert_eq!(cfg.bar.compact_modules, ["workspaces", "spacer", "tasks", "spacer", "clock", "power"]);
+
+        // Bars without gaps, or with the buttons at the end, work too.
+        for list in [vec!["logo", "clock", "tasks"], vec!["tasks"], vec!["logo", "spacer", "clock", "tasks"], vec!["logo", "tasks", "clock"]] {
+            for centered in [true, false, true] {
+                cfg.bar.modules = list.iter().map(|m| m.to_string()).collect();
+                Setting::TasksCentered(centered).apply(&mut cfg);
+                assert_eq!(tasks_centered(&cfg.bar.modules), Some(centered), "{list:?}");
+                assert!(cfg.bar.modules.iter().any(|m| m == "spacer"), "{list:?}: nothing to push the buttons aside");
+                assert_eq!(cfg.bar.modules.iter().filter(|m| *m == "tasks").count(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn writing_keeps_comments_and_other_fields() {
         let text = "# mine\n[appearance]\ntheme = \"sakura\" # pink\nsurface_opacity = 0.95\n\n[bar]\nmodules = [\n    \"logo\",\n    \"clock\",\n]\n";
         let mut cfg = ShellConfig::parse_str(text).unwrap();
@@ -845,8 +1215,8 @@ hover_close_delay_ms = 9223372036854775807
     }
 
     #[test]
-    fn all_five_presets_set_complete_distinct_state_across_all_transitions() {
-        let presets = ["caelestia", "oyasumi", "focus", "minimal", "everything"];
+    fn all_presets_set_complete_distinct_state_across_all_transitions() {
+        let presets = ["caelestia", "oyasumi", "focus", "minimal", "everything", "taskbar"];
         let mut expected = Vec::new();
         for &p in &presets {
             let mut dirty = ShellConfig::default();
@@ -862,11 +1232,12 @@ hover_close_delay_ms = 9223372036854775807
             dirty.bar.show_battery_pct = !dirty.bar.show_battery_pct;
             dirty.bar.show_signal_bars = !dirty.bar.show_signal_bars;
             let fields = Setting::ApplyPreset(p).apply_fields(&mut dirty);
-            assert_eq!(fields.len(), 12, "preset {p} should report all 12 fields");
+            let extra = if p == "taskbar" { TASKBAR_LOOK_FIELDS.len() } else { 0 };
+            assert_eq!(fields.len(), PRESET_FIELDS.len() + extra, "preset {p} should report every field it sets");
             expected.push((p, dirty.bar.clone()));
         }
 
-        // All 5 presets must produce distinct BarConfigs.
+        // All presets must produce distinct BarConfigs.
         for i in 0..expected.len() {
             for j in (i + 1)..expected.len() {
                 assert_ne!(
@@ -889,7 +1260,7 @@ hover_close_delay_ms = 9223372036854775807
 
         // Focus, Minimal, Everything, and Oyasumi all explicitly anchor to top.
         for &(p, ref bar) in &expected {
-            let want_pos = if p == "caelestia" { "left" } else { "top" };
+            let want_pos = match p { "caelestia" => "left", "taskbar" => "bottom", _ => "top" };
             assert_eq!(bar.position, want_pos, "preset {p} position mismatch");
         }
     }

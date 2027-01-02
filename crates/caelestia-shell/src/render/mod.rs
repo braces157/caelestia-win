@@ -5,3 +5,5 @@ pub mod fonts;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod task_tests;

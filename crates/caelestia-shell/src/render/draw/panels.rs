@@ -22,6 +22,7 @@ fn gradient(
 }
 
 mod devices;
+mod tasks;
 mod notifications;
 mod performance;
 mod settings_page;
@@ -41,6 +42,10 @@ const TRAY_ICON: f32 = 16.;
 /// Output devices listed in the volume popup.
 const OUTPUT_ROWS: usize = 6;
 const OUTPUT_ROW: f32 = 42.;
+/// The "App volumes" row, and each app below it when open.
+const APPS_HEADER: f32 = 46.;
+const APP_ROW: f32 = 46.;
+const APP_ROWS: usize = 8;
 
 /// Keyboard layouts listed in the layout picker popup.
 const LAYOUT_ROWS: usize = 6;
@@ -56,6 +61,8 @@ pub struct PopoutContent {
     pub tray_icons: usize,
     pub preview_aspect: Option<f32>,
     pub audio_outputs: usize,
+    /// Rows in the list of app volumes, when open.
+    pub audio_apps: usize,
     pub wifi_switch: bool,
     /// Rows in the Wi-Fi popup's network list.
     pub wifi_rows: usize,
@@ -65,6 +72,27 @@ pub struct PopoutContent {
     pub keyboard_layouts: usize,
     /// Logical height of the notifications popout when anchored to the bar.
     pub notification_height: f32,
+    /// Rows in the app button popup.
+    pub task_rows: usize,
+    pub task_preview: bool,
+    /// Whether that popup belongs to one app and so has actions.
+    pub task_actions: bool,
+}
+
+fn outputs_height(rows: usize) -> f32 {
+    if rows > 0 { 23. + rows as f32 * OUTPUT_ROW } else { 0. }
+}
+
+/// Rows the list of app volumes takes. An open list without apps says so in one.
+pub fn audio_app_rows(audio: &AudioState) -> usize {
+    audio.apps.as_ref().map_or(0, |apps| apps.len().clamp(1, APP_ROWS))
+}
+
+/// Scrolls the list of app volumes, or with 0 keeps it in range. Returns whether it moved.
+pub fn scroll_audio_apps(audio: &mut AudioState, by: isize) -> bool {
+    let last = audio.apps.as_ref().map_or(0, |apps| apps.len().saturating_sub(APP_ROWS));
+    let first = audio.apps_first.saturating_add_signed(by).min(last);
+    std::mem::replace(&mut audio.apps_first, first) != first
 }
 
 pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
@@ -78,7 +106,7 @@ pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
         },
         PopoutKind::Audio => {
             let rows = content.audio_outputs.min(OUTPUT_ROWS);
-            (334., 202. + if rows > 0 { 23. + rows as f32 * OUTPUT_ROW } else { 0. })
+            (334., 202. + outputs_height(rows) + APPS_HEADER + content.audio_apps.min(APP_ROWS) as f32 * APP_ROW)
         }
         PopoutKind::Network => (308., devices::network_height(content)),
         PopoutKind::Bluetooth => (308., devices::bluetooth_height(content)),
@@ -93,6 +121,8 @@ pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
             TRAY_TOP + content.tray_icons.div_ceil(TRAY_COLUMNS).max(1) as f32 * TRAY_CELL + TRAY_PAD,
         ),
         PopoutKind::Notifications => (380., content.notification_height.max(150.)),
+        PopoutKind::Tasks => tasks::size(content.task_rows, content.task_preview, content.task_actions),
+        PopoutKind::Calendar => (344., 404.),
         PopoutKind::None => (0., 0.),
     }
 }
@@ -340,6 +370,62 @@ impl<'a> Panel<'a> {
         let knob = mix(p.outline, p.on_primary, on);
         self.fill(r(cx - radius, cy - radius, 2. * radius, 2. * radius), radius, knob)
     }
+    fn app_volumes(
+        &self, y: f32, cache: &RenderCache, audio: &AudioState, hover: Hover, hits: &mut Vec<PanelHitRegion>,
+    ) -> Result<()> {
+        let (p, w) = (self.p, self.width());
+        let open = audio.apps.is_some();
+        let row = r(14., y + 2., w - 28., 38.);
+        self.fill(row, 13., p.surface_container_high.with_alpha(if open { 1. } else { 0.55 }))?;
+        self.fill(row, 13., p.primary.with_alpha(0.16 * hover.at(hits.len())))?;
+        self.icon(r(row.x + 12., row.y, 20., row.h), "tune", 17., p.primary)?;
+        self.text(r(row.x + 42., row.y, row.w - 170., row.h), "App volumes", 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        self.icon(r(row.right() - 34., row.y, 24., row.h), if open { "expand_less" } else { "expand_more" }, 18., p.on_surface_variant)?;
+        hits.push(PanelHitRegion { rect: self.px(row), action: PanelClickAction::AudioApps });
+        let Some(apps) = &audio.apps else { return Ok(()) };
+        let top = y + APPS_HEADER;
+        if apps.is_empty() {
+            return self.text(r(20., top, w - 40., APP_ROW - 6.), "No app is using sound", 12.5, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+        }
+        // With more apps than fit, those that play come first and the wheel reaches the rest.
+        let mut shown: Vec<&AudioApp> = apps.iter().collect();
+        if shown.len() > APP_ROWS {
+            shown.sort_by_key(|app| !app.playing);
+            let range = stack_fmt!(24, "{}-{} of {}", audio.apps_first + 1, (audio.apps_first + APP_ROWS).min(apps.len()), apps.len());
+            self.text(r(row.right() - 124., row.y, 84., row.h), range.as_str(), 11.5, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
+        }
+        for (i, app) in shown.into_iter().skip(audio.apps_first).take(APP_ROWS).enumerate() {
+            let y = top + i as f32 * APP_ROW;
+            let tint = if app.muted { p.error } else if app.playing { p.primary } else { p.on_surface_variant };
+            let button = r(18., y + 4., 36., 36.);
+            let hot = hover.at(hits.len());
+            self.fill(button, 18., tint.with_alpha(0.10 + 0.14 * hot))?;
+            let icon = self.px(r(25., y + 11., 22., 22.));
+            let drawn = !app.muted && app.icon.as_ref().is_some_and(|source| {
+                cache.icon(self.dc, source).and_then(|bitmap| draw_bitmap(self.dc, &bitmap, icon)).is_ok()
+            });
+            if !drawn {
+                self.icon(button, if app.muted { "volume_off" } else { "volume_up" }, 17., tint)?;
+            }
+            hits.push(PanelHitRegion { rect: self.px(button), action: PanelClickAction::AppToggleMute(app.key.clone()) });
+
+            let (x, span) = (66., w - 66. - 25.);
+            let level = app.volume.clamp(0., 1.);
+            let ink = if app.playing { p.on_surface } else { p.on_surface_variant };
+            self.text(r(x, y + 4., span - 50., 18.), &app.name, 12.5, ink, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+            let pct = stack_fmt!(8, "{:.0}%", level * 100.);
+            self.text(r(x + span - 55., y + 4., 60., 18.), if app.muted { "Muted" } else { pct.as_str() }, 11.5, tint, DWRITE_TEXT_ALIGNMENT_TRAILING, true)?;
+            let track = y + 31.;
+            let rad = 5. + 1.8 * hover.at(hits.len());
+            let knob = x + span * level;
+            self.fill(r(x, track - 2.5, span, 5.), 2.5, p.surface_container_highest)?;
+            self.fill(r(x, track - 2.5, span * level, 5.), 2.5, if app.muted { p.outline } else { tint })?;
+            self.fill(r(knob - rad - 1.5, track - rad - 1.5, 2. * rad + 3., 2. * rad + 3.), 12., p.surface)?;
+            self.fill(r(knob - rad, track - rad, 2. * rad, 2. * rad), rad, tint)?;
+            hits.push(PanelHitRegion { rect: self.px(r(x, track - 9., span, 20.)), action: PanelClickAction::AppSetVolume(app.key.clone()) });
+        }
+        Ok(())
+    }
     fn outputs(
         &self,
         y: f32,
@@ -459,6 +545,7 @@ pub fn draw_popout_panel(
             ui.line(76., 73., w - 98.)?;
             ui.slider(82., true, snap.audio, hover, hits)?;
             ui.outputs(137., &snap.audio.outputs, hover, hits)?;
+            ui.app_volumes(141. + outputs_height(snap.audio.outputs.len().min(OUTPUT_ROWS)), cache, snap.audio, hover, hits)?;
             ui.settings("Sound settings", "ms-settings:sound", hover, hits)?;
         }
         PopoutKind::Network => devices::network(&ui, snap, switch, hover, hits)?,
@@ -617,7 +704,8 @@ pub fn draw_popout_panel(
                 hits.push(PanelHitRegion { rect: ui.px(tile), action: PanelClickAction::TrayClick(i) });
             }
         }
-        PopoutKind::Notifications | PopoutKind::None => {}
+        PopoutKind::Tasks => tasks::draw(&ui, cache, snap, hover, hits)?,
+        PopoutKind::Calendar | PopoutKind::Notifications | PopoutKind::None => {}
     }
     Ok(())
 }
@@ -837,6 +925,9 @@ pub(super) fn profile(
 ) -> Result<()> {
     let p = snap.palette;
     let ui = Panel::new(dc, fonts, p, bounds, scale);
+    if snap.config.appearance.profile_kind() == caelestia_core::config::ProfileStyle::Fetch {
+        return fetch(&ui, snap, cache, bounds, hovered);
+    }
     let (cx, cy, radius) = profile_avatar(bounds, scale);
     let frame = D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: radius + 3. * scale, radiusY: radius + 3. * scale };
     let ring = brush(dc, p.primary.with_alpha(0.52))?;
@@ -868,6 +959,83 @@ pub(super) fn profile(
     for (glyph, label, y) in [("desktop_windows", platform, 49.), ("schedule", uptime.as_str(), 74.)] {
         ui.icon(r(x, y, 17., 20.), glyph, 15., p.primary)?;
         ui.sub(r(x + 24., y, ui.width() - x - 36., 20.), label)?;
+    }
+    Ok(())
+}
+
+/// Processor names without the parts every one of them has.
+fn short_hardware(name: &str) -> String {
+    let mut out = name.replace("(R)", "").replace("(TM)", "");
+    for (noise, keep) in [(" CPU", ""), (" Processor", ""), ("NVIDIA GeForce ", ""), ("AMD ", ""), ("Intel Core ", "Core ")] {
+        out = out.replace(noise, keep);
+    }
+    let out = out.split(" @ ").next().unwrap_or("").split(" with ").next().unwrap_or("");
+    let out = out.split_once(" Gen ").map_or(out, |(_, rest)| rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+#[test]
+fn hardware_names_lose_only_their_noise() {
+    assert_eq!(short_hardware("11th Gen Intel(R) Core(TM) i5-11400F @ 2.60GHz"), "Core i5-11400F");
+    assert_eq!(short_hardware("AMD Ryzen 9 9950X3D 16-Core Processor"), "Ryzen 9 9950X3D 16-Core");
+    assert_eq!(short_hardware("NVIDIA GeForce RTX 5060 Ti"), "RTX 5060 Ti");
+    assert_eq!(short_hardware("Intel Arc 130T GPU (16GB)"), "Intel Arc 130T GPU (16GB)");
+}
+
+#[cfg(test)]
+#[test]
+fn windows_versions_are_told_apart_by_build() {
+    use crate::services::system::windows_name;
+    assert_eq!(["NT 10.0.19045", "NT 10.0.22000", "NT 10.0.26300", "NT 10.0"].map(windows_name), ["Windows 10", "Windows 11", "Windows 11", "Windows"]);
+}
+
+/// The profile card as `fastfetch` would print it.
+fn fetch(ui: &Panel<'_>, snap: &RenderSnapshot<'_>, cache: &RenderCache, bounds: RectF, hovered: bool) -> Result<()> {
+    use caelestia_core::config::LogoStyle;
+    let (p, g, scale) = (ui.p, snap.gauges, ui.scale);
+    let (cx, cy, radius) = profile_avatar(bounds, scale);
+    let logo = RectF::new(cx - radius, cy - radius, 2. * radius, 2. * radius);
+    let key = &snap.config.bar.logo_color;
+    let (kind, accent) = match snap.config.bar.logo_kind() {
+        kind if kind.distro().is_some() => (kind, bar_marks::distro_color(key, kind.distro().map_or(0, |d| d.1), p)),
+        kind => (kind, bar_marks::logo_accent(key, p)),
+    };
+    if hovered {
+        ui.icon(r(20., (ui.height() - 78.) * 0.5, 78., 78.), "settings", 34., p.on_surface)?;
+    } else if let Some((glyph, _)) = kind.distro() {
+        bar_marks::draw_distro(ui.dc, ui.fonts, glyph, accent, 70. * scale, logo)?;
+    } else {
+        // The bar marks size themselves by scale, so ask for a larger one.
+        let grow = if kind == LogoStyle::BlackHole { 2.6 } else { 3.3 };
+        bar_marks::draw_bar_logo(ui.dc, cache, ui.fonts, logo, scale * grow, false, kind, key, p)?;
+    }
+    let minutes = g.uptime_secs / 60;
+    let kernel = crate::services::system::kernel_version();
+    let lines = [
+        ("OS", crate::services::system::windows_name(kernel).to_string()),
+        ("Kernel", kernel.to_string()),
+        ("WM", if snap.motionwm.connected { "MotionWM".into() } else { "DWM".into() }),
+        ("CPU", short_hardware(&g.cpu_name)),
+        ("GPU", short_hardware(&g.gpu_name)),
+        ("Uptime", if minutes >= 1440 { format!("{}d {}h", minutes / 1440, minutes / 60 % 24) } else { format!("{}h {}m", minutes / 60, minutes % 60) }),
+    ];
+    let mono = |b: RectF, text: &str, color: Rgba, strong: bool| draw_text(
+        ui.dc, ui.fonts, text, FAMILY_MONO, 11. * scale, if strong { FontEngine::weight_bold() } else { FontEngine::weight_normal() },
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, ui.px(b), color, false,
+    );
+    let (x, step) = (116., ((ui.height() - 14.) / 7.).min(15.5));
+    let top = (ui.height() - step * 7.) * 0.5;
+    let user = snap.config.appearance.profile_name.to_lowercase().replace(' ', "-");
+    mono(r(x, top, ui.width() - x - 10., step), &format!("{user}@windows"), accent, true)?;
+    for (i, (label, value)) in lines.iter().enumerate() {
+        let y = top + step * (i + 1) as f32;
+        mono(r(x, y, 50., step), label, accent, true)?;
+        mono(r(x + 52., y, ui.width() - x - 62., step), value, p.on_surface, false)?;
+    }
+    // The palette, as the last line of such tools.
+    for (i, color) in [p.primary, p.secondary, p.tertiary, p.error, p.primary_container].into_iter().enumerate() {
+        ui.fill(r(ui.width() - 78. + i as f32 * 13., top + step * 6.5 - 4.5, 9., 9.), 4.5, color)?;
     }
     Ok(())
 }

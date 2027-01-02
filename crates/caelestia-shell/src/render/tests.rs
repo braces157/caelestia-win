@@ -61,6 +61,11 @@ fn render_shell() -> Result<()> {
         gauges: &SysGaugesState {
             cpu_name: "Intel Core i7".into(),
             gpu_name: "NVIDIA GeForce RTX".into(),
+            gpu_pct: Some(27.),
+            gpu_mem_used_gb: 2.6,
+            gpu_temp_c: Some(46.),
+            cpu_temp_c: Some(54.),
+            gpu_mem_total_gb: 8.,
             uptime_secs: 6432,
             ram_used_gb: 9.8,
             ram_total_gb: 32.,
@@ -70,7 +75,7 @@ fn render_shell() -> Result<()> {
         },
         notifications: &[],
         tray_icons: &[],
-        active_icon: None,
+        tasks: &Default::default(), active_icon: None,
         active_preview: None,
         brightness_pct: 0.6,
         wifi_radio: None,
@@ -242,7 +247,7 @@ fn render_shell() -> Result<()> {
             (2, dash),
             (3, dash),
             (4, (60, 1080)),
-            (5, (334, 202)),
+            (5, (334, 248)),
             (6, dash),
             (7, dash),
             (32, dash),
@@ -282,7 +287,7 @@ fn render_shell() -> Result<()> {
             (37, dash),
             (42, dash),
             (43, dash),
-            (44, (334, 351)),
+            (44, (334, 397)),
             (45, (308, 176)),
             (46, dash),
             (47, dash),
@@ -664,6 +669,7 @@ fn render_shell() -> Result<()> {
                             if view == 36 { 100. } else { 18. },
                             31.,
                             49.,
+                            27.,
                             hovered,
                             &mut hits,
                         )?;
@@ -754,20 +760,36 @@ fn render_shell() -> Result<()> {
                 for gauges in [false, true] {
                     let left = dashboard.overview_update_left(gauges);
                     assert!(left > 0);
-                    let clip = Common::D2D_RECT_F { left: left as f32, top: 0., right: width, bottom: height };
+                    let part = if gauges { dashboard.overview_meters_part() } else { dashboard.overview_playing_part(snap.media.art_bgra.is_some()) };
+                    assert_eq!(part.left, left);
+                    let clip = Common::D2D_RECT_F { left: left as f32, top: part.top as f32, right: width.min(part.right as f32), bottom: height.min(part.bottom as f32) };
+                    // The meters change without the wave, which has a part of its own.
                     for phase in [1.75, 0.5] {
+                        let wave = if gauges { 0.5 } else { phase };
                         let mut partial_hits = vec![];
                         dc.BeginDraw();
                         dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
                         draw_dashboard_panel(
                             &dc, off, left, &fonts, &snap, &dashboard, &cache,
-                            &PlaybackMotion::new(snap.media.playing), 0, phase, 0.4,
-                            if gauges && phase > 1. { 90. } else { 18. }, 31., 49., None, &mut partial_hits,
+                            &PlaybackMotion::new(snap.media.playing), 0, wave, 0.4,
+                            if gauges && phase > 1. { 90. } else { 18. }, 31., 49., 27., None, &mut partial_hits,
                         )?;
                         dc.PopAxisAlignedClip();
                         dc.EndDraw(None, None)?;
                         assert_eq!(partial_hits, hits);
                         assert_eq!(read()? == reference, phase == 0.5, "view {view}, gauges {gauges}");
+                        if phase > 1. {
+                            // Nothing that moves may be outside of the repainted part.
+                            let partial = read()?;
+                            dc.BeginDraw();
+                            draw_dashboard_panel(
+                                &dc, off, 0, &fonts, &snap, &dashboard, &cache,
+                                &PlaybackMotion::new(snap.media.playing), 0, wave, 0.4,
+                                if gauges { 90. } else { 18. }, 31., 49., 27., None, &mut vec![],
+                            )?;
+                            dc.EndDraw(None, None)?;
+                            assert!(read()? == partial, "view {view}, gauges {gauges}: something moved outside");
+                        }
                     }
                 }
             }
@@ -862,7 +884,7 @@ fn export_demo(
             dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
             draw_dashboard_panel(
                 &dc, POINT { x: 60, y: 0 }, 0, fonts, &sample, &dashboard, &cache, &motion,
-                0, t, 0.38 + 0.25 * (t * 5.).sin(), 18. + 6. * (t * 2.).sin(), 31., 49., None, &mut hits,
+                0, t, 0.38 + 0.25 * (t * 5.).sin(), 18. + 6. * (t * 2.).sin(), 31., 49., 27., None, &mut hits,
             )?;
             dc.PopAxisAlignedClip();
             dc.EndDraw(None, None)?;
@@ -937,7 +959,7 @@ fn workspaces_pill_hides_when_empty_and_snaps_on_reopen() -> Result<()> {
                 gauges: &Default::default(),
                 notifications: &[],
                 tray_icons: &[],
-                active_icon: None,
+                tasks: &Default::default(), active_icon: None,
                 active_preview: None,
                 brightness_pct: 0.5,
                 wifi_radio: None,
@@ -1072,7 +1094,7 @@ fn hidden_compositor_reveal() -> Result<()> {
                 media: &Default::default(), network: &Default::default(), bluetooth: &Default::default(),
                 battery: &Default::default(), lock_keys: &Default::default(), keyboard_layout: &KeyboardLayoutState::default(), weather: &Default::default(),
                 gauges: &Default::default(), notifications: &[], tray_icons: &[],
-                active_icon: None, active_preview: None, brightness_pct: 0.5, wifi_radio: None, keep_awake: false, startup_enabled: false,
+                tasks: &Default::default(), active_icon: None, active_preview: None, brightness_pct: 0.5, wifi_radio: None, keep_awake: false, startup_enabled: false,
                 wifi: &Default::default(), bluetooth_devices: &[], lyrics: None, spectrum: &[],
             };
             trail.step(0.04);
@@ -1295,7 +1317,7 @@ fn island_bar_renders_floating_capsule_with_clock_weather_and_battery() -> Resul
         gauges: &Default::default(),
         notifications: &[],
         tray_icons: &[],
-        active_icon: None,
+        tasks: &Default::default(), active_icon: None,
         active_preview: None,
         brightness_pct: 0.5,
         wifi_radio: Some(true),
@@ -1419,7 +1441,7 @@ fn keyboard_layout_badge_and_popout_render_with_bounded_hits() -> Result<()> {
                 gauges: &gauges,
                 notifications: &[],
                 tray_icons: &[],
-                active_icon: None,
+                tasks: &Default::default(), active_icon: None,
                 active_preview: None,
                 brightness_pct: 0.5,
                 wifi_radio: Some(true),

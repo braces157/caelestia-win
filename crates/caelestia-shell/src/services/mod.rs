@@ -1,5 +1,8 @@
+pub mod app_list;
+pub mod app_volume;
 pub mod audio;
 pub mod config_watch;
+pub mod gpu;
 pub mod keyboard;
 pub mod motionwm;
 pub mod media;
@@ -9,5 +12,7 @@ pub mod spectrum;
 pub mod startup;
 pub mod notifications;
 pub mod system;
+pub mod tasks;
+pub mod temperature;
 pub mod tray;
 pub mod wallpaper;

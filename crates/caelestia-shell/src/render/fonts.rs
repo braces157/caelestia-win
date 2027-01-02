@@ -21,9 +21,10 @@ use windows::core::{Interface, PCWSTR, Result, w};
 static FONT_MATERIAL_SYMBOLS: &[u8] = include_bytes!("../../../../assets/fonts/MaterialSymbolsRounded.ttf");
 static FONT_OUTLINED: &[u8] = include_bytes!("../../../../assets/fonts/MaterialSymbolsOutlined.ttf");
 static FONT_RUBIK: &[u8] = include_bytes!("../../../../assets/fonts/Rubik.ttf");
+static FONT_MONO: &[u8] = include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf");
 static FONT_GOOGLE_SANS: &[u8] = include_bytes!("../../../../assets/fonts/GoogleSansFlex.ttf");
 
-// DirectWrite retains this owner instead of copying the font data. All four
+// DirectWrite retains this owner instead of copying the font data. All
 // slices live in the executable for the lifetime of the process.
 #[windows::core::implement()]
 struct EmbeddedFonts;
@@ -31,6 +32,8 @@ struct EmbeddedFonts;
 pub const FAMILY_ICONS: PCWSTR = w!("Material Symbols Rounded");
 pub const FAMILY_OUTLINED: PCWSTR = w!("Material Symbols Outlined");
 pub const FAMILY_RUBIK: PCWSTR = w!("Rubik");
+/// Terminal-style text, and the distribution logos of Nerd Fonts.
+pub const FAMILY_MONO: PCWSTR = w!("JetBrainsMono NF");
 pub const FAMILY_SANS: PCWSTR = w!("Google Sans Flex");
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,7 +73,7 @@ impl FontEngine {
 
         let builder: IDWriteFontSetBuilder1 = unsafe { factory.CreateFontSetBuilder()? };
         let owner: windows::core::IUnknown = EmbeddedFonts.into();
-        for font_bytes in [FONT_MATERIAL_SYMBOLS, FONT_OUTLINED, FONT_RUBIK, FONT_GOOGLE_SANS] {
+        for font_bytes in [FONT_MATERIAL_SYMBOLS, FONT_OUTLINED, FONT_RUBIK, FONT_GOOGLE_SANS, FONT_MONO] {
             let font_file = unsafe {
                 loader.CreateInMemoryFontFileReference(
                     &factory,

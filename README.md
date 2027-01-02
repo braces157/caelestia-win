@@ -19,9 +19,10 @@
 Anchor a translucent bar to any screen edge—or float it as a capsule, split pills or notch—and reveal a bento dashboard with your calendar, now playing, weather and system meters. Hover over bar modules for audio devices, network details, notifications or a live window preview. With MotionWM (or GlazeWM) running, switch workspaces straight from the bar.
 
 - **7 bar styles × 4 edges** — Switch live between `frame`, `island`, `floating`, `edge`, `islands`, `pills` and `notch` on the `left`, `right`, `top` or `bottom` edge, with full or compact layouts per monitor.
-- **Standalone Settings Hub** — A frosted-glass configuration window with 5 one-click presets (`Caelestia`, `Oyasumi`, `Focus`, `Minimal`, `Everything`), live previews for every style, module toggles and geometry sliders—released from memory when closed.
+- **Standalone Settings Hub** — A frosted-glass configuration window with 6 one-click presets (`Caelestia`, `Oyasumi`, `Focus`, `Minimal`, `Everything`, `Taskbar`), live previews for every style, module toggles and geometry sliders—released from memory when closed.
 - **8 live audio visualizers** — Native WASAPI loopback spectrum (`cava`, `mirror`, `ribbon`, `led`, `matrix`, `dual`, `pulse`, `waveform`) with 6 color modes and 3 reactivity curves, running smoothly at your display refresh rate inside the bar's `media` pill, a standalone `visualizer` module, or the Media dashboard.
 - **Workspaces & bar marks** — 7 workspace styles (`apps`, `single`, `dots`, `numbers`, `letters`, `pacman`, `lines`) with smooth/bouncy/snappy motion curves, plus 5 leading logo marks (`windows`, `blackhole`, `moon`, `sparkles`, `apps`) in 7 accent colors.
+- **Taskbar** — Pinned and running apps with dock-style icons, unread badges, window lists and live previews. Group windows, show titles, pick a running mark, reorder the bar, and hide the Windows taskbar. No window manager needed.
 - **Media, networks & notifications** — Control and seek playback with synced lyrics, pick audio output devices, join Wi-Fi networks, connect Bluetooth headsets with battery readouts, and manage grouped notifications with quick toggles.
 - **Appearance** — Pick `caelestia`, `sakura` or `light`, pin a custom hex seed, or extract a Material You HCT dark scheme from your wallpaper behind live Windows Composition blur.
 - **Native rendering** — Rust, Direct2D 1.1, DirectWrite and Windows Composition with embedded fonts and Material Symbols.
@@ -104,10 +105,17 @@ To disable automatic startup, turn off the switch in Settings or run `.\caelesti
 | Toggle bar on/off | **Alt + Shift + B**, Windows taskbar tray icon click/menu, Session menu, Settings Hub → Behavior, or CLI (`--toggle`, `--hide`/`--off`, `--show`/`--on`) |
 | Restart / Exit bar | Session menu, Settings Hub → Behavior, Windows taskbar tray icon menu, or CLI (`--restart`, `--exit`/`--quit`) |
 | Refresh tray icons | Windows taskbar tray icon menu, Settings Hub → Behavior, or CLI (`--refresh-tray`) |
+| Switch to, minimize or start an app | Click its button. Clicking a group again moves to its next window |
+| Find and start an app | **Alt + Shift + Space** once the launcher is on. Arrows or Ctrl + N / P select, Enter starts, Esc closes |
+| Rearrange app buttons | Drag a button along the bar. The order is saved, also for apps that are not pinned |
+| Open a file with an app | Drag it from Explorer onto the app's button |
+| Pin, close or open another window | Hover over or right-click an app button |
+| Open a new window (or close, or nothing) | Middle-click an app button; choose the action in Settings → Taskbar |
 | Switch MotionWM workspaces | Click a workspace or scroll over the workspace list |
 | Change volume | Scroll on the upper half (vertical bar) or left half (horizontal bar), outside workspaces |
 | Mute or unmute | Right-click the speaker icon |
 | Change display brightness | Scroll on the lower half (vertical bar) or right half (horizontal bar), on supported displays |
+| Set the volume of one app | Hover or click the speaker icon and open **App volumes**. Click an app's icon to mute it. Scroll when there are more than eight |
 | Choose speakers or headphones | Hover or click the speaker icon and pick a device |
 | Jump within a song | Click the arc around the cover, or the progress bar on the Media page |
 | Read the whole song | Click the lyrics on the Media page; click a line to jump to it |
@@ -167,8 +175,11 @@ hover_close_delay_ms = 280
 hide_on_fullscreen = true
 ```
 
-- **Presets** — Pick **Caelestia** (classic left frame), **Oyasumi** (top island with black hole mark), **Focus** (three split floating pills), **Minimal** (dots & clock), or **Everything** (full-width floating bar with all modules) from Settings.
-- **Modules** — Supported module names are `logo`, `workspaces`, `spacer`, `active_window`, `media`, `visualizer`, `weather`, `sysmon`, `tray`, `clock`, `notifications`, `status_icons` and `power`. Add `"visualizer"` in `config.toml` for a standalone bar visualizer alongside or instead of `"media"`.
+- **Presets** — Pick **Caelestia** (classic left frame), **Oyasumi** (top island with black hole mark), **Focus** (three split floating pills), **Minimal** (dots & clock), **Everything** (full-width floating bar with all modules), or **Taskbar** (bottom bar with dock-style app buttons and popups that grow out of it) from Settings.
+- **Modules** — Supported module names are `logo`, `workspaces`, `spacer`, `active_window`, `tasks`, `search`, `media`, `visualizer`, `weather`, `sysmon`, `tray`, `clock`, `notifications`, `status_icons` and `power`. Add `"visualizer"` in `config.toml` for a standalone bar visualizer alongside or instead of `"media"`.
+- **Bar order** — Move modules and gaps with the arrows in **Settings → Taskbar → Bar Order**, or edit `modules` directly.
+- **Linux touches** — Pick a logo of 9 distributions or Hyprland (`logo_style = "arch"` and so on), and set `profile_style = "fetch"` under `[appearance]` to list the system on the dashboard like fastfetch.
+- **Launcher** — Turn on **Settings → Taskbar → App launcher**, or set `mode = "builtin"` under `[launcher]` and a key under `[hotkeys]`. Type to search every app in the Start menu, or to run a command. The `search` module adds a button for it next to the logo, which works without these settings too.
 - **Themes & glass** — Choose `caelestia`, `sakura` or `light`, set `pinned_seed = "#a8627b"` for a fixed Material You accent, or enable `dynamic_wallpaper = true` for a wallpaper-derived dark palette. `surface_opacity` controls the bar/popup backdrop, `layer_opacity` controls pills and cards, and `blur_sigma_dp = 0` disables backdrop blur.
 - **Portrait** — Place a square `profile.png` beside the config and restart. Without a picture the profile card shows a moon.
 - **Displays** — Edit the generated `monitors` entries. The default for `DISPLAY2` is a compact bar. Set `compact = false` to use the full layout, or supply per-monitor `modules` and `bar_width_dp`.
@@ -176,6 +187,54 @@ hide_on_fullscreen = true
 - **Reloading** — Bar styles, modules, visualizer settings and themes hot-reload on save. Restart for changes to the portrait, weather provider settings or MotionWM connection.
 
 See the [configuration definitions and defaults](crates/caelestia-core/src/config.rs) for the complete field list.
+
+### Taskbar
+
+Add app buttons with the **Taskbar** preset, with **Settings → Taskbar → Show app buttons**, or by listing `"tasks"` in `modules`. Window tracking uses Windows itself, so it works without MotionWM. Workspaces still need MotionWM or GlazeWM.
+
+```toml
+[taskbar]
+pinned = ['C:\Program Files\Mozilla Firefox\firefox.exe']  # or 'shell:AppsFolder\<app id>' for Store apps
+order = []                    # filled in when you drag buttons
+group = true                  # one button per app
+show_labels = false           # window titles on top and bottom bars
+label_width_dp = 120.0
+icon_size_dp = 22.0           # 14..=40
+spacing_dp = 4.0              # 0..=16
+indicator = "dot"             # dot | line | pill | none
+mark_color = "theme"          # theme | white | gold | ice | rose | violet
+button_rounding_dp = 8.0      # 0..=20
+hover_zoom = 1.35             # 1..=1.6, 1 turns growth off
+show_badges = true
+max_items = 14                # 3..=30, the rest go into a "more" popup
+this_monitor_only = false     # each bar lists only the windows on its screen
+hover_preview = true
+middle_click = "new"          # new | close | none
+logo_action = "dashboard"     # dashboard | start_menu | launcher
+windows_key = "start_menu"    # start_menu | dashboard | launcher
+hide_windows_taskbar = false
+```
+
+These settings are under `[bar]`. `connected_popups` and `auto_hide` do not apply to the classic left frame:
+
+```toml
+[bar]
+connected_popups = false      # popups grow out of edge and frame bars; the Taskbar preset turns it on
+auto_hide = false             # touch the screen edge to bring the bar back
+auto_hide_delay_ms = 500
+dashboard_position = "center"  # button | left | center | right
+popup_position = "button"      # same choices; top and bottom on vertical bars
+clock_action = "dashboard"     # dashboard | calendar (a popup of its own)
+```
+
+- Joined popups that reach the end of the bar grow out of the screen edge as well.
+- **Badges** count waiting Windows notifications per app, or the number an app puts in its title, such as `(3) Discord`. Apps that flash their taskbar button hop and bring back a hidden bar.
+- **Icon position** puts app icons on the left (or top) or in the center by moving `"tasks"` between the gaps in `modules`.
+- **Import Windows taskbar pins** copies desktop apps. Pin Store apps from their button instead. A shortcut that passes arguments, such as a browser profile or a web app, is kept as its own pin. Its windows get a button beside it, because they belong to the program behind it.
+- Compact bars (`DISPLAY2` by default) use `compact_modules`. Turn on **Also on compact bars**, or add `"tasks"` there, for app buttons on that screen.
+- **Hide the Windows taskbar** hides it on every screen without closing Explorer. It returns with its old auto-hide setting when the bar is turned off or exits. A small guard process also restores it after a crash. If it ever stays hidden, start Caelestia and turn the option off, or restart `explorer.exe`.
+
+- **Windows key** opens the dashboard or the launcher instead of the Start menu when pressed alone. With the dashboard open you can type right away to search, as in the Start menu. Shortcuts such as Win + E stay the same, and Ctrl + Esc still opens Start. While a program that runs as administrator has the focus, Windows does not tell Caelestia about the key, so Start opens.
 
 ### Weather, lyrics and privacy
 
@@ -201,6 +260,7 @@ The window preview captures the focused window locally. Notifications depend on 
 
 - **No bar on one monitor?** Exit fullscreen or set `hide_on_fullscreen = false`. Check that the monitor is enabled in the config.
 - **Two bars appear after sign-in?** Check the startup settings of any other bar you have installed.
+- **No processor temperature on the Performance page?** Windows only gives it to drivers. Caelestia reads it from MSI Afterburner (turn on **CPU temperature** under Monitoring) or Core Temp while one of them runs.
 - **No media controls or notifications?** Use an app that exposes a Windows media session. Notification access varies by Windows installation.
 - **Updating or removing Caelestia?** Disable startup first if removing it. End `caelestia-shell.exe` in Task Manager, then replace or remove the extracted folder. Settings stay in `%APPDATA%\caelestia-win`.
 
@@ -215,6 +275,8 @@ cargo test --workspace --locked
 cargo build --release --locked
 .\target\release\caelestia-shell.exe
 ```
+
+Without Visual Studio, the `x86_64-pc-windows-gnu` toolchain also works. Put [MinGW-w64](https://winlibs.com/) (`gcc` and `windres`) and Cargo on PATH, then run the same commands.
 
 The [core crate](crates/caelestia-core) handles layout, color, animation, presets and state. The [shell crate](crates/caelestia-shell) connects Windows services to the Direct2D/DirectComposition renderer. See [Contributing](CONTRIBUTING.md) for visual checks and demo generation.
 

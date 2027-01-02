@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
     D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE,
     D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_COMBINE_MODE_EXCLUDE,
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
@@ -47,21 +47,27 @@ use caelestia_core::motionwm::{
     app_category_icon, window_category_icon, MotionWmMonitorState, MotionWmState,
 };
 use caelestia_core::state::{
-    AudioOutput, AudioState, BatteryState, BluetoothState, KeyboardLayoutState, LockKeysState,
+    AudioApp, AudioOutput, AudioState, BatteryState, BluetoothState, KeyboardLayoutState, LockKeysState,
     MediaState, MediaTimeline, NetworkState, NotificationItem, OsdKind, PopoutKind, SharedBitmap,
     SysGaugesState, TrayIconInfo, WeatherState, WindowPreview,
 };
 
-use crate::render::fonts::{FontEngine, FAMILY_ICONS, FAMILY_RUBIK, FAMILY_SANS};
+use crate::render::fonts::{FontEngine, FAMILY_ICONS, FAMILY_MONO, FAMILY_RUBIK, FAMILY_SANS};
 use crate::services::system::wmo_icon;
 
 #[derive(Clone, Debug)]
 pub enum BarHitAction {
     Logo,
+    /// The button that opens the app launcher.
+    Search,
     Workspace(String),
     ActiveWindow,
     TrayIcon(usize),
     TrayOverflow,
+    /// An app button, by `TaskItem::id`.
+    Task(String),
+    /// The app buttons that do not fit, by id.
+    TaskOverflow(Vec<String>),
     Clock,
     Weather,
     Sysmon,
@@ -88,6 +94,10 @@ impl HitRegion {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelClickAction {
     AudioSetVolume,
+    /// Opens or closes the list of app volumes.
+    AudioApps,
+    AppSetVolume(String),
+    AppToggleMute(String),
     AudioToggleMute,
     MicSetVolume,
     MicToggleMute,
@@ -95,6 +105,18 @@ pub enum PanelClickAction {
     MediaPlayPause,
     MediaNext,
     SessionAction(&'static str),
+    /// Brings a window forward.
+    TaskFocus(u64),
+    TaskClose(u64),
+    /// Closes every window of an app button.
+    TaskCloseAll(String),
+    /// Clicks an app button that is in the overflow popup.
+    TaskActivate(String),
+    TaskLaunch(String),
+    /// Pins or unpins a launch target.
+    TaskPin(String),
+    /// Copies the apps pinned to the Windows taskbar.
+    ImportPins,
     NotifDismiss(u32),
     NotifClearAll,
     TrayClick(usize),
@@ -208,6 +230,7 @@ pub struct RenderSnapshot<'a> {
     pub gauges: &'a SysGaugesState,
     pub notifications: &'a [NotificationItem],
     pub tray_icons: &'a [TrayIconInfo],
+    pub tasks: &'a caelestia_core::tasks::TaskbarState,
     pub active_icon: Option<&'a SharedBitmap>,
     pub active_preview: Option<&'a WindowPreview>,
     pub brightness_pct: f32,
@@ -419,9 +442,19 @@ fn draw_text(
     let br = brush(dc, c)?;
     let layout = fonts.layout(&fmt, text, r.w, r.h)?;
     unsafe {
-        dc.DrawTextLayout(Vector2::new(r.x, r.y), &layout, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        draw_layout(dc, Vector2::new(r.x, r.y), &layout, &br);
     }
     Ok(())
+}
+
+/// Draws text, cut at its box only if something reaches over it. Every cut ends a
+/// batch, which made a page of short labels several times as expensive to paint.
+pub(crate) unsafe fn draw_layout(dc: &ID2D1DeviceContext, at: Vector2, layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, ink: &ID2D1SolidColorBrush) {
+    unsafe {
+        let fits = layout.GetOverhangMetrics().is_ok_and(|o| o.left <= 0. && o.top <= 0. && o.right <= 0. && o.bottom <= 0.);
+        let options = if fits { D2D1_DRAW_TEXT_OPTIONS_NONE } else { D2D1_DRAW_TEXT_OPTIONS_CLIP };
+        dc.DrawTextLayout(at, layout, ink, options);
+    }
 }
 
 /// Linear channel interpolation between two `Rgba` colors (`t` clamped to `0..=1`).
@@ -639,6 +672,8 @@ pub struct RenderCache {
     /// Gradient ramps are small textures. Building one costs more than
     /// everything it fills, so each set of stops is built once.
     ramps: RefCell<Vec<(Vec<D2D1_GRADIENT_STOP>, ID2D1GradientStopCollection)>>,
+    /// App icons for the compositor while a bar with a dock is being drawn.
+    dock: RefCell<Option<Vec<DockIcon>>>,
     album: OnceCell<ID2D1Bitmap1>,
     companion: OnceCell<std::cell::RefCell<media_scene::Companion>>,
     portrait: OnceCell<ID2D1Bitmap1>,
@@ -786,6 +821,25 @@ impl RenderCache {
             crescent
         };
         Ok(self.unit_crescent.get_or_init(|| path))
+    }
+
+    /// From now until `take_dock`, app icons are collected instead of drawn.
+    pub fn begin_dock(&self) {
+        *self.dock.borrow_mut() = Some(Vec::new());
+    }
+
+    pub fn take_dock(&self) -> Vec<DockIcon> {
+        self.dock.borrow_mut().take().unwrap_or_default()
+    }
+
+    fn push_dock(&self, icon: impl FnOnce() -> DockIcon) -> bool {
+        match self.dock.borrow_mut().as_mut() {
+            Some(list) => {
+                list.push(icon());
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn clear_album(&mut self) {
@@ -939,6 +993,10 @@ pub(super) mod bar_marks;
 pub(super) mod bar_horizontal;
 pub mod bar_visualizer;
 pub mod settings_hub;
+pub mod launcher;
+mod task_buttons;
+pub use task_buttons::{paint_dock_icon, DockIcon, DockLook};
+pub(crate) use task_buttons::BADGE_ROOM;
 mod workspaces;
 use workspaces::WorkspaceInk;
 
@@ -1038,7 +1096,8 @@ fn draw_floating_card_rim(
     scale: f32,
     snap: &RenderSnapshot<'_>,
 ) -> Result<()> {
-    if (snap.config.bar.bar_style().has_frame() && snap.config.bar.bar_position() == BarPosition::Left)
+    if snap.config.bar.is_classic_frame()
+        || snap.config.bar.popups_connect()
         || w < 4.0
         || h < 4.0
     {
@@ -1193,6 +1252,14 @@ fn draw_bar_inner(
         dp(8.0) + rows as f32 * tray_item_sz + (rows.saturating_sub(1)) as f32 * tray_gap
     };
 
+    // App buttons get at most 45% of the bar; the rest go to their overflow popup.
+    let tasks = modules.iter().any(|m| m == "tasks").then(|| {
+        let mut strip = task_buttons::TaskStrip::measure(snap, device_name, inner_w, scale, false)?;
+        strip.fit(mon_h_px * 0.45);
+        Some(strip)
+    }).flatten();
+    let tasks_h = tasks.as_ref().map_or(0.0, |strip| strip.length());
+
     // Clock height (honors clock_pill & show_date toggles as well as Island mode).
     // Vertical bars stack month/day and HH/MM so narrow bars (e.g. 42 dp Island) never clip with "...".
     let use_clock_pill = snap.config.bar.clock_pill || is_island;
@@ -1239,9 +1306,10 @@ fn draw_bar_inner(
     // Single height lookup shared by measurement and `mod_boxes` passes.
     let raw_mod_h = |name: &str, ws_h: f32| -> Option<f32> {
         let h = match name {
-            "logo" => dp(28.0),
+            "logo" | "search" => dp(28.0),
             "workspaces" => ws_h,
             "tray" => tray_h,
+            "tasks" => tasks_h,
             "clock" => clock_h,
             "weather" => weather_h,
             "sysmon" => sysmon_h,
@@ -1396,7 +1464,8 @@ fn draw_bar_inner(
                 unsafe { dc.FillRectangle(&rect_d2d(bar_r), &fill) };
             }
             let line_x = if matches!(pos, BarPosition::Right) { 0.5 * scale } else { bar_w_px - 0.5 * scale };
-            let div = brush(dc, pal.on_surface.with_alpha(0.12))?;
+            // A line here would cut off popups that grow out of the bar.
+            let div = brush(dc, pal.on_surface.with_alpha(if snap.config.bar.popups_connect() { 0.0 } else { 0.12 }))?;
             unsafe {
                 dc.DrawLine(Vector2::new(line_x, 0.0), Vector2::new(line_x, mon_h_px), &div, scale, None);
             }
@@ -1486,6 +1555,13 @@ fn draw_bar_inner(
                 push_hit(y, slot_h, BarHitAction::Logo);
                 y += slot_h + mod_spacing;
             }
+            "search" => {
+                let (slot_h, r) = slot_for(dp(28.0));
+                highlight(r, pal.primary);
+                draw_icon(dc, fonts, "search", dp(if compact { 18.0 } else { 20.0 }), r, pal.on_surface_variant)?;
+                push_hit(y, slot_h, BarHitAction::Search);
+                y += slot_h + mod_spacing;
+            }
             "workspaces" => {
                 let (Some(ink), Some(m)) = (workspace.as_mut(), monitor) else { continue };
                 let (slot_h, pill) = slot_for(ink.bounds.h);
@@ -1535,6 +1611,15 @@ fn draw_bar_inner(
                 }
                 push_hit(top, r.h, BarHitAction::ActiveWindow);
                 y += active_win_h + mod_spacing;
+            }
+            "tasks" if tasks_h > 0.0 => {
+                let Some(strip) = &tasks else { continue };
+                let (slot_h, area) = slot_for(tasks_h);
+                strip.draw(dc, fonts, cache, snap, (left_x, area.y), inner_w, scale, false, |at, len, action| {
+                    highlight(RectF::new(left_x, at, inner_w, len), pal.primary);
+                    push_hit(at, len, action);
+                })?;
+                y += slot_h + mod_spacing;
             }
             "tray" if tray_h > 0.0 => {
                 let (slot_h, pill_r) = slot_for(tray_h);
@@ -1723,6 +1808,7 @@ mod media_scene;
 mod playback;
 pub use playback::PlaybackMotion;
 pub use panels::{
+    audio_app_rows, scroll_audio_apps,
     bluetooth_rows, notification_max_scroll, notification_panel_height, popout_size, wifi_rows, Hover, PopoutContent,
 };
 
@@ -1746,6 +1832,43 @@ pub fn draw_popout_panel(
     panels::draw_popout_panel(dc, offset, fonts, cache, snap, kind, w, h, scale, hover_tray, switch, hover, hits)?;
     draw_floating_card_rim(dc, w, h, scale, snap)
 }
+
+/// The calendar as a popup of its own, under the time and date.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_calendar_panel(
+    dc: &ID2D1DeviceContext,
+    offset: POINT,
+    fonts: &FontEngine,
+    snap: &RenderSnapshot<'_>,
+    w: f32,
+    h: f32,
+    scale: f32,
+    month_offset: i32,
+    hovered: Option<usize>,
+    hits: &mut Vec<PanelHitRegion>,
+) -> Result<()> {
+    hits.clear();
+    let _brushes = BrushScope::enter(dc);
+    unsafe {
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+        dc.Clear(Some(&D2D1_COLOR_F::default()));
+    }
+    let (dp, pal) = (|v: f32| v * scale, snap.palette);
+    let now = unsafe { GetLocalTime() };
+    let time = fmt_clock_time(&now, snap.config.bar.clock_24h, false);
+    let date = format!("{}, {} {} {}", WEEKDAY_NAMES[(now.wDayOfWeek as usize).min(6)], now.wDay, MONTHS[(now.wMonth.clamp(1, 12) - 1) as usize], now.wYear);
+    draw_centered_text(dc, fonts, time.as_str(), FAMILY_RUBIK, dp(34.0), FontEngine::weight_semibold(), RectF::new(0., dp(12.0), w, dp(42.0)), pal.primary)?;
+    draw_centered_text(dc, fonts, &date, FAMILY_SANS, dp(13.0), FontEngine::weight_medium(), RectF::new(0., dp(54.0), w, dp(20.0)), pal.on_surface_variant)?;
+    let a = &snap.config.appearance;
+    let card = RectF::new(dp(12.0), dp(84.0), w - dp(24.0), h - dp(96.0));
+    fill_rr(dc, card, dp(20.0), pal.layer_surface(pal.surface_container, a.surface_opacity, a.layer_opacity, snap.wall_luminance))?;
+    draw_calendar_card(dc, fonts, pal, card, scale, month_offset, hovered, hits, 0.0)?;
+    draw_floating_card_rim(dc, w, h, scale, snap)
+}
+
+const WEEKDAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_session_panel(
@@ -1819,6 +1942,7 @@ pub fn draw_dashboard_panel(
     smooth_cpu: f32,
     smooth_ram: f32,
     smooth_disk: f32,
+    smooth_gpu: f32,
     hovered_panel_idx: Option<usize>,
     out_hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
@@ -1872,7 +1996,7 @@ pub fn draw_dashboard_panel(
             2 => {
                 return panels::draw_performance(
                     dc, fonts, snap, RectF::new(0., split, w, h - split), scale, cache,
-                    [smooth_ram, smooth_cpu, smooth_disk],
+                    [smooth_ram, smooth_cpu, smooth_gpu, smooth_disk],
                 );
             }
             3 => {
@@ -1928,8 +2052,8 @@ pub fn draw_dashboard_panel(
             draw_centered_text(dc, fonts, day_tag.as_str(), FAMILY_SANS, dp(14.0), FontEngine::weight_medium(), RectF::new(dt_rect.x, dt_rect.bottom() - dp(50.0), dt_w, dp(20.0)), pal.tertiary)?;
         }
 
-        // The three meters share a baseline.
-        let res_w = dp(106.0);
+        // The four meters share a baseline.
+        let res_w = dp(crate::render::dashboard::OVERVIEW_METERS_W);
         let res_x = pad + left_area_w - res_w;
         let res_rect = RectF::new(res_x, row1_y, res_w, row1_h);
         if res_rect.right() + 2. > left {
@@ -1937,6 +2061,7 @@ pub fn draw_dashboard_panel(
             let meters = [
                 ("memory", smooth_cpu, pal.primary),
                 ("memory_alt", smooth_ram, pal.tertiary),
+                ("desktop_windows", smooth_gpu, mix_rgba(pal.primary, pal.tertiary, 0.5)),
                 ("hard_drive", smooth_disk, pal.secondary),
             ];
             for (i, (glyph, pct, accent)) in meters.into_iter().enumerate() {

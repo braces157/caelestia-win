@@ -20,6 +20,24 @@ pub struct AudioState {
     pub device_name: String,
     /// Playback devices that are plugged in, for the output picker.
     pub outputs: Vec<AudioOutput>,
+    /// Apps with sound, while the list of app volumes is open.
+    pub apps: Option<Vec<AudioApp>>,
+    /// First app the popup shows when there are more than fit.
+    pub apps_first: usize,
+}
+
+/// The volume of one app, relative to the main volume.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioApp {
+    /// Identifies the app across updates.
+    pub key: String,
+    pub name: String,
+    /// Executable, empty for the sounds of Windows itself.
+    pub path: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub playing: bool,
+    pub icon: Option<SharedBitmap>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -340,6 +358,14 @@ pub struct SysGaugesState {
     pub uptime_secs: u64,
     pub cpu_name: String,
     pub gpu_name: String,
+    /// `None` until measured, or when Windows cannot tell.
+    pub gpu_pct: Option<f32>,
+    pub gpu_mem_used_gb: f32,
+    pub gpu_temp_c: Option<f32>,
+    /// Only while a tool that can read it is running.
+    pub cpu_temp_c: Option<f32>,
+    /// Zero for GPUs that share system memory.
+    pub gpu_mem_total_gb: f32,
     pub net_down_bps: f32,
     pub net_up_bps: f32,
     pub net_down_hist: Vec<f32>,
@@ -420,6 +446,9 @@ pub enum PopoutKind {
     KeyboardLayout,
     TrayOverflow,
     Notifications,
+    /// Windows of an app button, or the buttons that do not fit.
+    Tasks,
+    Calendar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,6 +487,12 @@ pub enum ShellEvent {
     NotificationsUpdated { items: Vec<NotificationItem>, newest_toast: Option<NotificationItem> },
     TrayUpdated(Vec<TrayIconInfo>),
     WindowIconReady(WindowIcon),
+    /// Every window that belongs on a taskbar, in the order they appeared.
+    TaskWindowsUpdated(Vec<crate::tasks::TaskWindow>),
+    /// Every app in the Start menu.
+    LauncherApps(Vec<crate::launcher::AppEntry>),
+    /// The icon of a launch target, `None` when it has none.
+    TaskIconReady { target: String, icon: Option<SharedBitmap> },
     WindowPreviewReady(WindowPreview),
     FullscreenChanged { monitor_device: String, is_fullscreen: bool },
     HotkeyTriggered(String),

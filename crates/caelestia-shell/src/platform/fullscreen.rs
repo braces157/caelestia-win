@@ -1,7 +1,9 @@
 //! Probe the current desktop on the UI thread, after shell callbacks return.
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -9,6 +11,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -19,11 +22,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
     LWA_ALPHA, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_MAXIMIZE,
+    WS_MAXIMIZE, DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    WM_QUIT,
 };
 use windows::core::BOOL;
 
 use super::monitors::MonitorDesc;
+use crate::event_bus::EventSender;
 
 const LOCATION_PROBE_INTERVAL_MS: u64 = 90;
 
@@ -94,10 +99,81 @@ fn window_covers_its_monitor(hwnd: HWND) -> bool {
     }
 }
 
-pub struct FullscreenWatcher([HWINEVENTHOOK; 5]);
+/// Look for fullscreen windows again.
+pub const PROBE: u8 = 1;
+/// Another window has the focus.
+pub const FOREGROUND: u8 = 2;
+/// Explorer showed its taskbar.
+pub const TASKBAR: u8 = 4;
+
+/// What happened since the UI thread last looked. Repeats add nothing.
+static SIGNALS: AtomicU8 = AtomicU8::new(0);
+
+thread_local! {
+    static UI: RefCell<Option<EventSender>> = const { RefCell::new(None) };
+}
+
+/// Whether a window that moved is on another monitor than the last time. Programs
+/// that place windows raise no event of their own for it.
+fn changed_monitor(hwnd: HWND) -> bool {
+    thread_local! {
+        static MONITORS: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
+    }
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return false;
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+    MONITORS.with_borrow_mut(|known| {
+        // Closed windows are not worth tracking; starting over costs one scan each.
+        if known.len() >= 512 {
+            known.clear();
+        }
+        known.insert(hwnd.0 as isize, monitor) != Some(monitor)
+    })
+}
+
+fn signal(what: u8) {
+    if SIGNALS.fetch_or(what, Ordering::AcqRel) & what == 0 {
+        UI.with_borrow(|ui| if let Some(ui) = ui { ui.wake() });
+    }
+}
+
+pub fn take_signals() -> u8 {
+    SIGNALS.swap(0, Ordering::AcqRel)
+}
+
+pub fn has_signals() -> bool {
+    SIGNALS.load(Ordering::Acquire) != 0
+}
+
+/// Watches windows from a thread of its own. Windows reports every step of the
+/// mouse pointer and of moving windows, which must not wake the UI each time.
+pub struct FullscreenWatcher(Option<u32>);
 
 impl FullscreenWatcher {
-    pub fn new() -> Self {
+    pub fn new(ui: EventSender) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new().name("window-watch".into()).spawn(move || unsafe {
+            UI.set(Some(ui));
+            let hooks = Self::hook();
+            let mut msg = MSG::default();
+            // Makes the message queue, so the message that ends the thread cannot get lost.
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let _ = tx.send(GetCurrentThreadId());
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+            for hook in hooks.into_iter().filter(|hook| !hook.is_invalid()) {
+                let _ = UnhookWinEvent(hook);
+            }
+        });
+        if let Err(err) = started {
+            eprintln!("Could not watch for fullscreen windows: {err}");
+        }
+        Self(rx.recv().ok())
+    }
+
+    fn hook() -> [HWINEVENTHOOK; 5] {
         unsafe extern "system" fn changed(
             _: HWINEVENTHOOK,
             event: u32,
@@ -109,11 +185,11 @@ impl FullscreenWatcher {
         ) {
             match event {
                 EVENT_SYSTEM_FOREGROUND => {
-                    crate::push_ui(crate::UiMsg::FullscreenProbe);
-                    crate::push_ui(crate::UiMsg::ForegroundChanged);
+                    signal(PROBE);
+                    signal(FOREGROUND);
                 }
                 EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => {
-                    crate::push_ui(crate::UiMsg::FullscreenProbe);
+                    signal(PROBE);
                 }
                 EVENT_OBJECT_LOCATIONCHANGE
                 | EVENT_OBJECT_SHOW
@@ -135,17 +211,23 @@ impl FullscreenWatcher {
                         if len > 0 {
                             const SWITCHER: &str = "Shell_InputSwitchTopLevelWindow";
                             let slice = &class[..len as usize];
+                            if event == EVENT_OBJECT_SHOW && super::win_taskbar::is_hidden() && is_taskbar_class(slice) {
+                                signal(TASKBAR);
+                            }
                             if slice.len() == SWITCHER.len()
                                 && slice.iter().zip(SWITCHER.bytes()).all(|(&w, b)| w == u16::from(b))
                             {
-                                crate::push_ui(crate::UiMsg::ForegroundChanged);
+                                signal(FOREGROUND);
                             }
                         }
+                    }
+                    if event == EVENT_OBJECT_LOCATIONCHANGE && changed_monitor(hwnd) {
+                        crate::services::tasks::rescan();
                     }
                     match event {
                         EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {
                             if FULLSCREEN_ACTIVE.load(Ordering::Relaxed) {
-                                crate::push_ui(crate::UiMsg::FullscreenProbe);
+                                signal(PROBE);
                             }
                         }
                         EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => {
@@ -155,7 +237,7 @@ impl FullscreenWatcher {
                                 || (FULLSCREEN_ACTIVE.load(Ordering::Relaxed)
                                     && (event != EVENT_OBJECT_LOCATIONCHANGE || should_probe_location_now()))
                             {
-                                crate::push_ui(crate::UiMsg::FullscreenProbe);
+                                signal(PROBE);
                             }
                         }
                         _ => {}
@@ -165,7 +247,6 @@ impl FullscreenWatcher {
             }
         }
 
-        Self(
             [
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -189,18 +270,15 @@ impl FullscreenWatcher {
                     eprintln!("Failed to watch fullscreen events {first}..={last}");
                 }
                 hook
-            }),
-        )
+            })
     }
 }
 
 impl Drop for FullscreenWatcher {
     fn drop(&mut self) {
-        for &hook in &self.0 {
-            if !hook.is_invalid() {
-                unsafe {
-                    let _ = UnhookWinEvent(hook);
-                }
+        if let Some(thread) = self.0 {
+            unsafe {
+                let _ = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -321,6 +399,10 @@ const SHELL_CLASSES: &[&str] = &[
 #[cfg(test)]
 fn shell_class(name: &str) -> bool {
     SHELL_CLASSES.contains(&name)
+}
+
+fn is_taskbar_class(name: &[u16]) -> bool {
+    ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"].iter().any(|cls| name.iter().copied().eq(cls.encode_utf16()))
 }
 
 fn shell_class_utf16(name: &[u16]) -> bool {
@@ -474,6 +556,17 @@ mod tests {
 
     fn game() -> WindowCandidate {
         WindowCandidate { pid: 2, rect: PRIMARY, monitor_hmon: 10, visible: true, ..Default::default() }
+    }
+
+    #[test]
+    fn signals_wait_for_the_ui_and_repeats_merge() {
+        take_signals();
+        for what in [PROBE, FOREGROUND, PROBE] {
+            signal(what);
+        }
+        assert!(has_signals());
+        assert_eq!(take_signals(), PROBE | FOREGROUND);
+        assert!(!has_signals());
     }
 
     #[test]

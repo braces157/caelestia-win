@@ -8,3 +8,4 @@ pub mod settings;
 pub mod launcher;
 pub mod lyrics;
 pub mod state;
+pub mod tasks;

@@ -28,6 +28,13 @@ pub struct EventSender {
 }
 
 impl EventSender {
+    /// Wakes the UI thread without an event.
+    pub fn wake(&self) {
+        unsafe {
+            let _ = SetEvent(HANDLE(self.wake_event.0 as *mut _));
+        }
+    }
+
     pub fn send(&self, ev: ShellEvent) {
         self.try_send(ev);
     }
