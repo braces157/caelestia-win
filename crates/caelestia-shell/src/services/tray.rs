@@ -7,7 +7,7 @@
 //!    and re-broadcast `TaskbarCreated` after a 1.5s settle delay.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
@@ -122,10 +122,93 @@ enum TrayKey {
 
 #[derive(Clone, Debug)]
 struct TrayEntry {
-    guid: Option<u128>,
     stale: bool,
-    rect: Option<(i32, i32, i32, i32)>,
     info: TrayIconInfo,
+}
+
+type ScreenRect = (i32, i32, i32, i32);
+
+/// Keep the clicked icon's rect active long enough for async click callbacks
+/// (`WM_*BUTTON*` / `NIN_SELECT` / `WM_CONTEXTMENU`) and paired size+pos queries,
+/// without leaving closed overflow panels or stale bar positions behind permanently.
+const CLICKED_RECT_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClickedIconRect {
+    host_id: usize,
+    key: TrayKey,
+    rect: ScreenRect,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HostTrayLayout {
+    icons: HashMap<TrayKey, ScreenRect>,
+    anchor: Option<ScreenRect>,
+}
+
+#[derive(Default)]
+struct TrayRectStore {
+    hosts: BTreeMap<usize, HostTrayLayout>,
+    clicked: Option<ClickedIconRect>,
+}
+
+impl TrayRectStore {
+    fn set_host_layout(
+        &mut self,
+        host_id: usize,
+        icons: HashMap<TrayKey, ScreenRect>,
+        anchor: Option<ScreenRect>,
+    ) {
+        if icons.is_empty() && anchor.is_none() {
+            self.hosts.remove(&host_id);
+        } else {
+            self.hosts.insert(host_id, HostTrayLayout { icons, anchor });
+        }
+    }
+
+    fn remove_host(&mut self, host_id: usize) {
+        self.hosts.remove(&host_id);
+        if self.clicked.is_some_and(|c| c.host_id == host_id) {
+            self.clicked = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.hosts.clear();
+        self.clicked = None;
+    }
+
+    fn clear_key(&mut self, key: TrayKey) {
+        if self.clicked.is_some_and(|c| c.key == key) {
+            self.clicked = None;
+        }
+        for host in self.hosts.values_mut() {
+            host.icons.remove(&key);
+        }
+    }
+
+    fn record_click(&mut self, host_id: usize, key: TrayKey, rect: ScreenRect, now: Instant) {
+        self.clicked = Some(ClickedIconRect {
+            host_id,
+            key,
+            rect,
+            expires_at: now + CLICKED_RECT_TTL,
+        });
+    }
+
+    fn resolve(&self, key: TrayKey, now: Instant) -> Option<ScreenRect> {
+        if let Some(clicked) = self.clicked
+            && clicked.key == key
+            && now < clicked.expires_at
+        {
+            return Some(clicked.rect);
+        }
+        self.hosts
+            .values()
+            .find_map(|host| host.icons.get(&key).copied())
+            .or_else(|| self.hosts.values().find_map(|host| host.anchor))
+    }
 }
 
 #[derive(Default)]
@@ -174,6 +257,7 @@ impl Drop for BoolGuard<'_> {
 }
 
 static TRAY_MAP: OnceLock<Mutex<HashMap<TrayKey, TrayEntry>>> = OnceLock::new();
+static TRAY_RECTS: OnceLock<Mutex<TrayRectStore>> = OnceLock::new();
 static TRAY_SENDER: OnceLock<EventSender> = OnceLock::new();
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static EXPLORER_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -183,7 +267,6 @@ static TRAY_COPYDATA_COUNT: AtomicU32 = AtomicU32::new(0);
 static ZORDER_LIMITER: Mutex<BroadcastLimiter> = Mutex::new(BroadcastLimiter::new());
 static STALE_RECONCILE_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 static MARK_STALE_ON_STOP: AtomicBool = AtomicBool::new(false);
-static LAST_TRAY_ANCHOR: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 // A full event queue must not make a dropped update look like a duplicate
 // on the next tray message.
 static TRAY_RETRY: AtomicBool = AtomicBool::new(false);
@@ -195,6 +278,10 @@ pub fn tray_debug_counts() -> (u32, usize) {
 
 fn map() -> &'static Mutex<HashMap<TrayKey, TrayEntry>> {
     TRAY_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn rect_store() -> &'static Mutex<TrayRectStore> {
+    TRAY_RECTS.get_or_init(|| Mutex::new(TrayRectStore::default()))
 }
 
 #[inline]
@@ -240,7 +327,7 @@ fn broadcast_taskbar_created(wm_tc: u32, clear_after: Duration) {
 }
 
 fn sort_tray_icons(list: &mut [TrayIconInfo]) {
-    list.sort_by_cached_key(|icon| (icon.tooltip.to_lowercase(), icon.uid, icon.hwnd));
+    list.sort_by_cached_key(|icon| (icon.tooltip.to_lowercase(), icon.uid, icon.hwnd, icon.guid));
 }
 
 fn find_existing_key(
@@ -254,7 +341,7 @@ fn find_existing_key(
         if map.contains_key(&gk) {
             return Some(gk);
         }
-        if let Some((&k, _)) = map.iter().find(|(_, e)| e.guid == Some(g)) {
+        if let Some((&k, _)) = map.iter().find(|(_, e)| e.info.guid == Some(g)) {
             return Some(k);
         }
     }
@@ -276,19 +363,33 @@ fn find_existing_key(
     None
 }
 
+#[cfg(test)]
 fn apply_tray_packet<F>(
     map: &mut HashMap<TrayKey, TrayEntry>,
     message: u32,
     raw_nid: &[u8],
     pid: u32,
-    mut rasterize: F,
+    rasterize: F,
 ) -> bool
+where
+    F: FnMut(u32) -> Option<(u32, u32, Vec<u8>)>,
+{
+    apply_tray_packet_with_removed(map, message, raw_nid, pid, rasterize).0
+}
+
+fn apply_tray_packet_with_removed<F>(
+    map: &mut HashMap<TrayKey, TrayEntry>,
+    message: u32,
+    raw_nid: &[u8],
+    pid: u32,
+    mut rasterize: F,
+) -> (bool, Option<TrayKey>)
 where
     F: FnMut(u32) -> Option<(u32, u32, Vec<u8>)>,
 {
     let tip_start = offset_of!(NotifyIconData32W, szTip);
     if raw_nid.len() < tip_start {
-        return false;
+        return (false, None);
     }
 
     let mut nid: NotifyIconData32W = unsafe { zeroed() };
@@ -322,18 +423,17 @@ where
             let key = match existing_key {
                 Some(k) => k,
                 None if hwnd != 0 => guid.map(TrayKey::Guid).unwrap_or(TrayKey::HwndUid(hwnd, uid)),
-                None => return false,
+                None => return (false, None),
             };
             let mut changed = false;
             let entry = map.entry(key).or_insert_with(|| {
                 changed = true;
                 TrayEntry {
-                    guid,
                     stale: false,
-                    rect: None,
                     info: TrayIconInfo {
                         hwnd,
                         uid,
+                        guid,
                         pid,
                         callback_msg: 0,
                         version: 0,
@@ -344,8 +444,9 @@ where
                 }
             });
             entry.stale = false;
-            if let Some(g) = guid {
-                entry.guid = Some(g);
+            if let Some(g) = guid && entry.info.guid != Some(g) {
+                entry.info.guid = Some(g);
+                changed = true;
             }
             let replaces_owner = message == NIM_ADD && hwnd != 0 && entry.info.hwnd != hwnd;
             if hwnd != 0 {
@@ -391,21 +492,24 @@ where
                 changed |= entry.info.hidden != hidden;
                 entry.info.hidden = hidden;
             }
-            changed
+            (changed, None)
         }
-        NIM_DELETE => existing_key.and_then(|k| map.remove(&k)).is_some(),
+        NIM_DELETE => match existing_key {
+            Some(k) if map.remove(&k).is_some() => (true, Some(k)),
+            _ => (false, None),
+        },
         NIM_SETVERSION if has_version => {
             if let Some(k) = existing_key
                 && let Some(entry) = map.get_mut(&k)
             {
                 let changed = entry.info.version != nid.uTimeoutOrVersion;
                 entry.info.version = nid.uTimeoutOrVersion;
-                changed
+                (changed, None)
             } else {
-                false
+                (false, None)
             }
         }
-        _ => false,
+        _ => (false, None),
     }
 }
 
@@ -415,61 +519,101 @@ fn pack_point_lresult(x: i32, y: i32) -> LRESULT {
     LRESULT(((hi << 16) | lo) as i32 as isize)
 }
 
-fn resolve_tray_rect_query(
+fn parse_tray_rect_query(
     entries: &HashMap<TrayKey, TrayEntry>,
-    fallback: Option<(i32, i32, i32, i32)>,
     raw: &[u8],
-) -> Option<LRESULT> {
+) -> Option<(u32, TrayKey)> {
     if raw.len() < size_of::<WinNotifyIconIdentifier>() {
         return None;
     }
     let req = unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const WinNotifyIconIdentifier) };
-    if req.dwMagic != SHELL_TRAY_SIGNATURE {
+    if req.dwMagic != SHELL_TRAY_SIGNATURE
+        || !matches!(req.dwMessage, TRAY_GET_RECT_POS | TRAY_GET_RECT_SIZE)
+    {
         return None;
     }
     let hwnd = sign_extend_handle(req.hWnd) as usize;
     let guid_u128 = req.guidItem.to_u128();
     let guid = (guid_u128 != 0).then_some(guid_u128);
     let key = find_existing_key(entries, hwnd, req.uID, guid)?;
-    let (l, t, r, b) = entries.get(&key)?.rect.or(fallback)?;
-    match req.dwMessage {
+    Some((req.dwMessage, key))
+}
+
+fn resolve_tray_rect_response(
+    rects: &TrayRectStore,
+    dw_message: u32,
+    key: TrayKey,
+    now: Instant,
+) -> Option<LRESULT> {
+    let (l, t, r, b) = rects.resolve(key, now)?;
+    match dw_message {
         TRAY_GET_RECT_POS => Some(pack_point_lresult(l, t)),
         TRAY_GET_RECT_SIZE => Some(pack_point_lresult((r - l).max(1), (b - t).max(1))),
         _ => None,
     }
 }
 
-/// Records the live screen-space rects of tray icons rendered on Caelestia's bar so
-/// `Shell_NotifyIconGetRect` queries from apps like `tray-icon` (Discord, Tauri, etc.) succeed.
-pub fn update_tray_icon_rects(
-    rects: &[(usize, u32, (i32, i32, i32, i32))],
-    fallback_anchor: Option<(i32, i32, i32, i32)>,
-) {
-    if let Ok(mut g) = map().lock() {
-        for &(hwnd, uid, rect) in rects {
-            if let Some(key) = find_existing_key(&g, hwnd, uid, None)
-                && let Some(entry) = g.get_mut(&key)
-            {
-                entry.rect = Some(rect);
-            }
+#[cfg(test)]
+fn resolve_tray_rect_query(
+    entries: &HashMap<TrayKey, TrayEntry>,
+    rects: &TrayRectStore,
+    raw: &[u8],
+    now: Instant,
+) -> Option<LRESULT> {
+    let (dw_message, key) = parse_tray_rect_query(entries, raw)?;
+    resolve_tray_rect_response(rects, dw_message, key, now)
+}
+
+fn resolve_host_tray_rects(
+    entries: &HashMap<TrayKey, TrayEntry>,
+    rects: &[(usize, u32, Option<u128>, ScreenRect)],
+) -> HashMap<TrayKey, ScreenRect> {
+    let mut out = HashMap::with_capacity(rects.len());
+    for &(hwnd, uid, guid, rect) in rects {
+        if let Some(key) = find_existing_key(entries, hwnd, uid, guid) {
+            out.insert(key, rect);
         }
     }
-    if let Some(anchor) = fallback_anchor
-        && let Ok(mut fb) = LAST_TRAY_ANCHOR.lock()
-    {
-        *fb = Some(anchor);
+    out
+}
+
+/// Records the live screen-space rects of tray icons rendered on one monitor host's bar so
+/// `Shell_NotifyIconGetRect` queries from apps like `tray-icon` (Discord, Tauri, etc.) succeed.
+/// Icons omitted from `rects` are invalidated for `host_id` while preserving other active hosts.
+pub fn update_tray_icon_rects(
+    host_id: usize,
+    rects: &[(usize, u32, Option<u128>, ScreenRect)],
+    fallback_anchor: Option<ScreenRect>,
+) {
+    let Ok(resolved) = map().lock().map(|g| resolve_host_tray_rects(&g, rects)) else {
+        return;
+    };
+    if let Ok(mut store) = rect_store().lock() {
+        store.set_host_layout(host_id, resolved, fallback_anchor);
     }
 }
 
-fn record_clicked_icon_rect(icon: &TrayIconInfo, rect: (i32, i32, i32, i32)) {
-    if let Ok(mut g) = map().lock()
-        && let Some(key) = find_existing_key(&g, icon.hwnd, icon.uid, None)
-        && let Some(entry) = g.get_mut(&key)
-    {
-        entry.rect = Some(rect);
+pub fn remove_tray_host_rects(host_id: usize) {
+    if let Ok(mut store) = rect_store().lock() {
+        store.remove_host(host_id);
     }
-    if let Ok(mut fb) = LAST_TRAY_ANCHOR.lock() {
-        *fb = Some(rect);
+}
+
+pub fn clear_tray_host_rects() {
+    if let Ok(mut store) = rect_store().lock() {
+        store.clear();
+    }
+}
+
+fn record_clicked_icon_rect(host_id: usize, icon: &TrayIconInfo, rect: ScreenRect, now: Instant) {
+    let key = map()
+        .lock()
+        .ok()
+        .and_then(|g| find_existing_key(&g, icon.hwnd, icon.uid, icon.guid));
+    if let Some(key) = key
+        && let Ok(mut store) = rect_store().lock()
+    {
+        store.record_click(host_id, key, rect, now);
     }
 }
 
@@ -788,7 +932,7 @@ fn update_icon_pixels(entry: &mut TrayIconInfo, bmp: (u32, u32, Vec<u8>)) -> boo
 #[test]
 fn duplicate_pixels_keep_the_shared_snapshot() {
     let mut entry = TrayIconInfo {
-        hwnd: 1, uid: 2, pid: 3, callback_msg: 0, version: 0,
+        hwnd: 1, uid: 2, guid: None, pid: 3, callback_msg: 0, version: 0,
         tooltip: String::new(), hidden: false, icon_bgra: None,
     };
     let pixels = (1, 1, vec![0, 0, 0, 255]);
@@ -1005,9 +1149,10 @@ unsafe extern "system" fn tray_wnd_proc(
             let raw = unsafe {
                 std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
             };
-            let fallback = LAST_TRAY_ANCHOR.lock().ok().and_then(|fb| *fb);
-            if let Ok(g) = map().lock()
-                && let Some(res) = resolve_tray_rect_query(&g, fallback, raw)
+            let parsed = map().lock().ok().and_then(|g| parse_tray_rect_query(&g, raw));
+            if let Some((dw_message, key)) = parsed
+                && let Ok(rects) = rect_store().lock()
+                && let Some(res) = resolve_tray_rect_response(&rects, dw_message, key, Instant::now())
             {
                 return res;
             }
@@ -1040,14 +1185,20 @@ unsafe extern "system" fn tray_wnd_proc(
                 // Skip Caelestia's own tray icon in TRAY_MAP, but still forward to Explorer below.
                 if !should_skip_self_pid(pid, std::process::id()) {
                     let mut changed = false;
+                    let mut removed_key = None;
                     if let Ok(mut g) = map().lock() {
-                        changed = apply_tray_packet(
+                        (changed, removed_key) = apply_tray_packet_with_removed(
                             &mut g,
                             hdr.dwMessage,
                             raw_nid,
                             pid,
                             rasterize_tray_icon,
                         );
+                    }
+                    if let Some(key) = removed_key
+                        && let Ok(mut rects) = rect_store().lock()
+                    {
+                        rects.clear_key(key);
                     }
                     if changed
                         || matches!(hdr.dwMessage, NIM_ADD | NIM_MODIFY)
@@ -1370,9 +1521,10 @@ pub fn stop_tray_service() -> bool {
 }
 
 pub fn dispatch_tray_click(
+    host_id: usize,
     icon: &TrayIconInfo,
     screen_pt: POINT,
-    icon_rect: (i32, i32, i32, i32),
+    icon_rect: ScreenRect,
     right_click: bool,
     double_click: bool,
 ) {
@@ -1380,7 +1532,7 @@ pub fn dispatch_tray_click(
     if !unsafe { IsWindow(Some(target)) }.as_bool() || icon.callback_msg == 0 {
         return;
     }
-    record_clicked_icon_rect(icon, icon_rect);
+    record_clicked_icon_rect(host_id, icon, icon_rect, Instant::now());
     unsafe {
         let _ = SetCursorPos(screen_pt.x, screen_pt.y);
         // Grant foreground rights even when invoked from a WS_EX_NOACTIVATE bar/panel window:
@@ -1563,7 +1715,7 @@ mod tests {
         ));
         assert_eq!(g.len(), 1);
         let entry = g.get(&TrayKey::HwndUid(expected_hwnd, 7)).unwrap();
-        assert_eq!(entry.guid, Some(guid.to_u128()));
+        assert_eq!(entry.info.guid, Some(guid.to_u128()));
         assert_eq!(entry.info.tooltip, "Upgraded");
 
         // Subsequent delete by GUID alone removes it.
@@ -1601,7 +1753,7 @@ mod tests {
         let short = nid_bytes(&nid, offset_of!(NotifyIconData32W, szTip) + 64 * 2);
         assert!(apply_tray_packet(&mut g, NIM_ADD, &short, 10, |_| None));
         let entry = g.get(&TrayKey::HwndUid(0x2002, 3)).expect("stored under HwndUid");
-        assert_eq!(entry.guid, None);
+        assert_eq!(entry.info.guid, None);
         assert!(!entry.info.hidden);
         assert_eq!(entry.info.tooltip, "OldApp");
 
@@ -1638,6 +1790,7 @@ mod tests {
         let mk = |tooltip: &str, uid: u32, hwnd: usize| TrayIconInfo {
             hwnd,
             uid,
+            guid: None,
             pid: 1,
             callback_msg: 0,
             version: 0,
@@ -1824,6 +1977,42 @@ mod tests {
         assert_eq!(offset_of!(WinNotifyIconIdentifier, guidItem), 24);
     }
 
+    fn query_rect_at(
+        g: &HashMap<TrayKey, TrayEntry>,
+        store: &TrayRectStore,
+        hwnd: u32,
+        uid: u32,
+        guid_item: GUID,
+        now: Instant,
+    ) -> Option<ScreenRect> {
+        let ask = |dw_message: u32| {
+            let req = WinNotifyIconIdentifier {
+                dwMagic: SHELL_TRAY_SIGNATURE,
+                dwMessage: dw_message,
+                cbSize: 32,
+                dwPadding: 0,
+                hWnd: hwnd,
+                uID: uid,
+                guidItem: guid_item,
+            };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(&req as *const _ as *const u8, size_of::<WinNotifyIconIdentifier>())
+            };
+            resolve_tray_rect_query(g, store, bytes, now)
+        };
+        let pos = ask(TRAY_GET_RECT_POS)?;
+        let sz = ask(TRAY_GET_RECT_SIZE)?;
+        assert_ne!(sz.0, 0);
+        // Mirrors shell32!Shell_NotifyIconGetRect unpacking: left/top from msg 1, width/height from msg 2.
+        let p = pos.0 as u32;
+        let s = sz.0 as u32;
+        let left = (p & 0xFFFF) as u16 as i16 as i32;
+        let top = ((p >> 16) & 0xFFFF) as u16 as i16 as i32;
+        let width = (s & 0xFFFF) as u16 as i16 as i32;
+        let height = ((s >> 16) & 0xFFFF) as u16 as i16 as i32;
+        Some((left, top, left + width, top + height))
+    }
+
     #[test]
     fn tray_rect_query_returns_pos_and_size_for_guid_and_hwnd_uid_including_negative_coords() {
         let mut g = HashMap::new();
@@ -1839,48 +2028,204 @@ mod tests {
 
         // Negative left coordinate on a secondary monitor to the left of primary.
         let rect = (-1040, 1870, -1012, 1898);
-        let key = find_existing_key(&g, 0x8C04EC, 1001, None).unwrap();
-        g.get_mut(&key).unwrap().rect = Some(rect);
-
-        let query = |dw_message: u32, hwnd: u32, uid: u32, guid_item: GUID| {
-            let req = WinNotifyIconIdentifier {
-                dwMagic: SHELL_TRAY_SIGNATURE,
-                dwMessage: dw_message,
-                cbSize: 32,
-                dwPadding: 0,
-                hWnd: hwnd,
-                uID: uid,
-                guidItem: guid_item,
-            };
-            let bytes = unsafe {
-                std::slice::from_raw_parts(&req as *const _ as *const u8, size_of::<WinNotifyIconIdentifier>())
-            };
-            resolve_tray_rect_query(&g, None, bytes)
-        };
-
-        // Mirrors shell32!Shell_NotifyIconGetRect unpacking: left/top from msg 1, width/height from msg 2.
-        let unpack = |pos: LRESULT, sz: LRESULT| {
-            let p = pos.0 as u32;
-            let s = sz.0 as u32;
-            let left = (p & 0xFFFF) as u16 as i16 as i32;
-            let top = ((p >> 16) & 0xFFFF) as u16 as i16 as i32;
-            let width = (s & 0xFFFF) as u16 as i16 as i32;
-            let height = ((s >> 16) & 0xFFFF) as u16 as i16 as i32;
-            (left, top, left + width, top + height)
-        };
+        let mut store = TrayRectStore::default();
+        let resolved = resolve_host_tray_rects(&g, &[(0x8C04EC, 1001, Some(guid.to_u128()), rect)]);
+        store.set_host_layout(0, resolved, Some(rect));
+        let now = Instant::now();
 
         // Lookup by GUID (with hWnd/uID zeroed, as Shell_NotifyIconGetRect allows)
-        let pos_guid = query(TRAY_GET_RECT_POS, 0, 0, guid).unwrap();
-        let sz_guid = query(TRAY_GET_RECT_SIZE, 0, 0, guid).unwrap();
-        assert_ne!(sz_guid.0, 0);
-        assert_eq!(unpack(pos_guid, sz_guid), rect);
+        assert_eq!(query_rect_at(&g, &store, 0, 0, guid, now), Some(rect));
 
         // Lookup by (hWnd, uID) without GUID
-        let pos_hwnd = query(TRAY_GET_RECT_POS, 0x8C04EC, 1001, GUID::zeroed()).unwrap();
-        let sz_hwnd = query(TRAY_GET_RECT_SIZE, 0x8C04EC, 1001, GUID::zeroed()).unwrap();
-        assert_eq!(unpack(pos_hwnd, sz_hwnd), rect);
+        assert_eq!(query_rect_at(&g, &store, 0x8C04EC, 1001, GUID::zeroed(), now), Some(rect));
 
         // Unknown icon returns None so proxy forwards to Explorer
-        assert!(query(TRAY_GET_RECT_POS, 0x9999, 1, GUID::zeroed()).is_none());
+        assert!(query_rect_at(&g, &store, 0x9999, 1, GUID::zeroed(), now).is_none());
+    }
+
+    #[test]
+    fn shared_hwnd_uid_guid_icons_keep_distinct_bar_and_click_rects() {
+        let mut g = HashMap::new();
+        let g1 = GUID::from_u128(0x1111_0000_0000_0000_0000_0000_0000_0001);
+        let g2 = GUID::from_u128(0x2222_0000_0000_0000_0000_0000_0000_0002);
+
+        let mut n1: NotifyIconData32W = unsafe { zeroed() };
+        n1.hWnd = 0x1001;
+        n1.uID = 0;
+        n1.uFlags = NIF_GUID | NIF_MESSAGE | NIF_TIP;
+        n1.uCallbackMessage = 0x8001;
+        n1.guidItem = g1;
+        set_tip(&mut n1, "Shared");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&n1, size_of::<NotifyIconData32W>()), 42, |_| None));
+
+        let mut n2 = n1;
+        n2.guidItem = g2;
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&n2, size_of::<NotifyIconData32W>()), 42, |_| None));
+
+        let rect1 = (10, 100, 38, 128);
+        let rect2 = (10, 140, 38, 168);
+        let anchor = (10, 180, 38, 208);
+        let mut store = TrayRectStore::default();
+        let resolved = resolve_host_tray_rects(
+            &g,
+            &[
+                (0x1001, 0, Some(g1.to_u128()), rect1),
+                (0x1001, 0, Some(g2.to_u128()), rect2),
+            ],
+        );
+        store.set_host_layout(0, resolved, Some(anchor));
+        let t0 = Instant::now();
+
+        assert_eq!(query_rect_at(&g, &store, 0, 0, g1, t0), Some(rect1));
+        assert_eq!(query_rect_at(&g, &store, 0, 0, g2, t0), Some(rect2));
+
+        // Recording a click for g2 targets only g2, leaving g1's bar rect intact.
+        let click2 = (500, 300, 540, 340);
+        let k2 = find_existing_key(&g, 0x1001, 0, Some(g2.to_u128())).unwrap();
+        store.record_click(0, k2, click2, t0);
+        assert_eq!(query_rect_at(&g, &store, 0, 0, g2, t0), Some(click2));
+        assert_eq!(query_rect_at(&g, &store, 0, 0, g1, t0), Some(rect1));
+
+        // Sorting tie-breaks deterministically by GUID when tooltip, uid, and hwnd match.
+        let mut list: Vec<TrayIconInfo> = g.values().map(|e| e.info.clone()).collect();
+        sort_tray_icons(&mut list);
+        assert_eq!(list[0].guid, Some(g1.to_u128()));
+        assert_eq!(list[1].guid, Some(g2.to_u128()));
+    }
+
+    #[test]
+    fn clicked_rect_survives_other_host_redraws_and_repeated_queries_then_expires() {
+        let mut g = HashMap::new();
+        let mut nid: NotifyIconData32W = unsafe { zeroed() };
+        nid.hWnd = 0x5001;
+        nid.uID = 7;
+        nid.uFlags = NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = 0x8001;
+        set_tip(&mut nid, "MultiMon");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&nid, size_of::<NotifyIconData32W>()), 50, |_| None));
+
+        let rect_mon0 = (10, 500, 38, 528);
+        let rect_mon1 = (1930, 500, 1958, 528);
+        let mut store = TrayRectStore::default();
+        store.set_host_layout(0, resolve_host_tray_rects(&g, &[(0x5001, 7, None, rect_mon0)]), Some(rect_mon0));
+        store.set_host_layout(1, resolve_host_tray_rects(&g, &[(0x5001, 7, None, rect_mon1)]), Some(rect_mon1));
+
+        let t0 = Instant::now();
+        let key = find_existing_key(&g, 0x5001, 7, None).unwrap();
+        store.record_click(1, key, rect_mon1, t0);
+
+        // Monitor 0 redraws before the app processes the async click callback.
+        store.set_host_layout(0, resolve_host_tray_rects(&g, &[(0x5001, 7, None, rect_mon0)]), Some(rect_mon0));
+
+        // Multiple separate pos+size queries (e.g. WM_RBUTTONUP then WM_CONTEXTMENU) keep monitor 1's rect.
+        assert_eq!(query_rect_at(&g, &store, 0x5001, 7, GUID::zeroed(), t0 + Duration::from_millis(10)), Some(rect_mon1));
+        assert_eq!(query_rect_at(&g, &store, 0x5001, 7, GUID::zeroed(), t0 + Duration::from_millis(50)), Some(rect_mon1));
+
+        // Once CLICKED_RECT_TTL elapses, resolution returns to the active bar layout (host 0).
+        assert_eq!(query_rect_at(&g, &store, 0x5001, 7, GUID::zeroed(), t0 + CLICKED_RECT_TTL), Some(rect_mon0));
+    }
+
+    #[test]
+    fn overflow_panel_click_expires_and_never_pollutes_anchor_or_survives_host_removal() {
+        let mut g = HashMap::new();
+        for (uid, tip) in [(1, "Inline"), (2, "OverflowA"), (3, "OverflowB")] {
+            let mut nid: NotifyIconData32W = unsafe { zeroed() };
+            nid.hWnd = 0x6001;
+            nid.uID = uid;
+            nid.uFlags = NIF_TIP;
+            set_tip(&mut nid, tip);
+            assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&nid, size_of::<NotifyIconData32W>()), 60, |_| None));
+        }
+
+        let inline_0 = (10, 400, 38, 428);
+        let anchor_0 = (10, 440, 38, 468);
+        let anchor_1 = (1930, 440, 1958, 468);
+        let panel_tile_1 = (2020, 360, 2060, 400);
+
+        let mut store = TrayRectStore::default();
+        store.set_host_layout(0, resolve_host_tray_rects(&g, &[(0x6001, 1, None, inline_0)]), Some(anchor_0));
+        store.set_host_layout(1, HashMap::new(), Some(anchor_1));
+
+        let t0 = Instant::now();
+        let key_overflow_a = find_existing_key(&g, 0x6001, 2, None).unwrap();
+        store.record_click(1, key_overflow_a, panel_tile_1, t0);
+
+        // Clicked overflow icon gets its panel tile during callback window; sibling overflow icon still gets bar anchor.
+        assert_eq!(query_rect_at(&g, &store, 0x6001, 2, GUID::zeroed(), t0 + Duration::from_millis(100)), Some(panel_tile_1));
+        assert_eq!(query_rect_at(&g, &store, 0x6001, 3, GUID::zeroed(), t0 + Duration::from_millis(100)), Some(anchor_0));
+
+        // After TTL expires (closed/moved panel), overflow icon reverts to the bar anchor.
+        assert_eq!(query_rect_at(&g, &store, 0x6001, 2, GUID::zeroed(), t0 + CLICKED_RECT_TTL), Some(anchor_0));
+
+        // Removing the host that owned the click immediately invalidates it even before TTL.
+        store.record_click(1, key_overflow_a, panel_tile_1, t0);
+        store.remove_host(1);
+        assert_eq!(query_rect_at(&g, &store, 0x6001, 2, GUID::zeroed(), t0 + Duration::from_millis(10)), Some(anchor_0));
+
+        // Clearing all hosts (e.g. bar hidden / display rebuild) leaves no stale rects or anchors.
+        store.clear();
+        assert!(query_rect_at(&g, &store, 0x6001, 1, GUID::zeroed(), t0 + Duration::from_millis(10)).is_none());
+    }
+
+    #[test]
+    fn per_host_layout_invalidates_omitted_icons_while_preserving_other_hosts() {
+        let mut g = HashMap::new();
+        for (uid, tip) in [(1, "A"), (2, "B"), (3, "C")] {
+            let mut nid: NotifyIconData32W = unsafe { zeroed() };
+            nid.hWnd = 0x7001;
+            nid.uID = uid;
+            nid.uFlags = NIF_TIP;
+            set_tip(&mut nid, tip);
+            assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&nid, size_of::<NotifyIconData32W>()), 70, |_| None));
+        }
+
+        let r_a0 = (10, 100, 38, 128);
+        let r_b0 = (10, 136, 38, 164);
+        let anchor_0 = (10, 172, 38, 200);
+        let r_a1 = (1930, 100, 1958, 128);
+        let r_b1 = (1930, 136, 1958, 164);
+        let r_c1 = (1930, 172, 1958, 200);
+        let anchor_1 = (1930, 208, 1958, 236);
+
+        let mut store = TrayRectStore::default();
+        store.set_host_layout(
+            0,
+            resolve_host_tray_rects(&g, &[(0x7001, 1, None, r_a0), (0x7001, 2, None, r_b0)]),
+            Some(anchor_0),
+        );
+        store.set_host_layout(
+            1,
+            resolve_host_tray_rects(&g, &[(0x7001, 1, None, r_a1), (0x7001, 2, None, r_b1), (0x7001, 3, None, r_c1)]),
+            Some(anchor_1),
+        );
+        let now = Instant::now();
+
+        // Host 0 redraws omitting B (pushed into overflow on host 0), while host 1 still renders B inline.
+        store.set_host_layout(0, resolve_host_tray_rects(&g, &[(0x7001, 1, None, r_a0)]), Some(anchor_0));
+        assert_eq!(query_rect_at(&g, &store, 0x7001, 1, GUID::zeroed(), now), Some(r_a0));
+        assert_eq!(query_rect_at(&g, &store, 0x7001, 2, GUID::zeroed(), now), Some(r_b1));
+        assert_eq!(query_rect_at(&g, &store, 0x7001, 3, GUID::zeroed(), now), Some(r_c1));
+
+        // Host 1 redraws omitting B and C -> both now fall back to the overflow anchor rather than stale slots.
+        store.set_host_layout(1, resolve_host_tray_rects(&g, &[(0x7001, 1, None, r_a1)]), Some(anchor_1));
+        assert_eq!(query_rect_at(&g, &store, 0x7001, 2, GUID::zeroed(), now), Some(anchor_0));
+        assert_eq!(query_rect_at(&g, &store, 0x7001, 3, GUID::zeroed(), now), Some(anchor_0));
+
+        // Disabling tray on host 0 removes its rects and anchor while preserving host 1.
+        store.set_host_layout(0, HashMap::new(), None);
+        assert_eq!(query_rect_at(&g, &store, 0x7001, 1, GUID::zeroed(), now), Some(r_a1));
+        assert_eq!(query_rect_at(&g, &store, 0x7001, 2, GUID::zeroed(), now), Some(anchor_1));
+
+        // Deleting an icon clears its cached click and bar rects so a fresh re-add does not inherit them.
+        let key_a = find_existing_key(&g, 0x7001, 1, None).unwrap();
+        store.record_click(1, key_a, (999, 999, 1020, 1020), now);
+        let mut del: NotifyIconData32W = unsafe { zeroed() };
+        del.hWnd = 0x7001;
+        del.uID = 1;
+        let (changed, removed) = apply_tray_packet_with_removed(&mut g, NIM_DELETE, &nid_bytes(&del, size_of::<NotifyIconData32W>()), 70, |_| None);
+        assert!(changed);
+        store.clear_key(removed.unwrap());
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&del, size_of::<NotifyIconData32W>()), 70, |_| None));
+        assert_eq!(query_rect_at(&g, &store, 0x7001, 1, GUID::zeroed(), now), Some(anchor_1));
     }
 }

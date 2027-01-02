@@ -905,7 +905,7 @@ pub fn tray_bar_changed(old: &[TrayIconInfo], new: &[TrayIconInfo], horizontal: 
     // Only the first `limit` tiles and overflow indicator are visible on the bar.
     old.len().min(limit + 1) != new.len().min(limit + 1)
         || old.iter().zip(new).take(limit).any(|(a, b)| {
-            (a.hwnd, a.uid) != (b.hwnd, b.uid)
+            (a.hwnd, a.uid, a.guid) != (b.hwnd, b.uid, b.guid)
                 || match (&a.icon_bgra, &b.icon_bgra) {
                     (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
                     (None, None) => false,
