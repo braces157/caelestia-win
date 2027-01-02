@@ -227,7 +227,7 @@ popup_position = "button"      # same choices; top and bottom on vertical bars
 clock_action = "dashboard"     # dashboard | calendar (a popup of its own)
 ```
 
-- Joined popups that reach the end of the bar grow out of the screen edge as well.
+- Joined popups that reach the end of the bar grow out of the screen edge as well. The session menu, notifications and volume display grow out of the side edge.
 - **Badges** count waiting Windows notifications per app, or the number an app puts in its title, such as `(3) Discord`. Apps that flash their taskbar button hop and bring back a hidden bar.
 - **Icon position** puts app icons on the left (or top) or in the center by moving `"tasks"` between the gaps in `modules`.
 - **Import Windows taskbar pins** copies desktop apps. Pin Store apps from their button instead. A shortcut that passes arguments, such as a browser profile or a web app, is kept as its own pin. Its windows get a button beside it, because they belong to the program behind it.

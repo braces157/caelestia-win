@@ -568,6 +568,15 @@ pub struct AttachedPanel {
     pub gaps: (f32, f32),
 }
 
+/// Grows the surface when needed, and fits it to the panel when that takes under half the area.
+/// Resizing drops what was painted, so asking again for the same panel must not resize again.
+fn panel_surface_size((cw, ch): (i32, i32), (tw, th): (f32, f32)) -> (i32, i32) {
+    let aligned = |s: f32| ((s.ceil() as i32 + 63) / 64 * 64).max(1);
+    let (nw, nh) = (aligned(tw), aligned(th));
+    let (gw, gh) = (nw.max(cw), nh.max(ch));
+    if (nw as i64) * (nh as i64) * 2 < (gw as i64) * (gh as i64) { (nw, nh) } else { (gw, gh) }
+}
+
 pub struct MonitorVisualTree {
     _target: DesktopWindowTarget,
     pub root: ContainerVisual,
@@ -1139,18 +1148,8 @@ impl MonitorVisualTree {
         Ok(false)
     }
 
-    /// Grow when needed, and shrink back down when the new panel is under half the current area.
-    fn reserve_panel(&mut self, (tw, th): (f32, f32)) -> Result<()> {
-        let aligned = |s: f32| ((s.ceil() as i32 + 63) / 64 * 64).max(1);
-        let (nw, nh) = (aligned(tw), aligned(th));
-        let (cw, ch) = self.panel_size;
-        let target = if nw > cw || nh > ch {
-            (nw.max(cw), nh.max(ch))
-        } else if (nw as i64) * (nh as i64) * 2 < (cw as i64) * (ch as i64) {
-            (nw, nh)
-        } else {
-            return Ok(());
-        };
+    fn reserve_panel(&mut self, size: (f32, f32)) -> Result<()> {
+        let target = panel_surface_size(self.panel_size, size);
         if target != self.panel_size {
             self.panel_surface.Resize(SizeInt32 { Width: target.0, Height: target.1 })?;
             self.panel_size = target;
@@ -1235,11 +1234,12 @@ impl MonitorVisualTree {
     ) -> Result<()> {
         let (r, c, side) = (panel.region, panel.content, panel.side);
         let (span, depth) = if side.is_horizontal() { (r.w, r.h) } else { (r.h, r.w) };
+        // Before anything returns: the caller paints this frame, also while nothing shows yet.
+        self.reserve_panel((c.w, c.h))?;
         if span < 8.0 || depth < 1.0 || c.w < 1.0 || c.h < 1.0 {
             self.end_slide()?;
             return self.hide_panel_visuals();
         }
-        self.reserve_panel((c.w, c.h))?;
         let one = Vector3::new(1.0, 1.0, 1.0);
         if !self.panel_attached {
             self.panel_attached = true;
@@ -1376,5 +1376,26 @@ impl MonitorVisualTree {
         unsafe { interop.EndDraw()? };
         self.panel_initialized = res.is_ok();
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::panel_surface_size;
+
+    #[test]
+    fn panel_surface_settles_in_one_resize() {
+        // Session, toast, volume, Caps Lock, notifications and dashboard.
+        let panels = [(216.0, 444.0), (360.0, 116.0), (68.0, 210.0), (212.0, 74.0), (380.0, 480.0), (930.0, 510.0)];
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let px = |(w, h): (f32, f32)| (w * scale, h * scale);
+            for from in panels {
+                for to in panels {
+                    let first = panel_surface_size(panel_surface_size((1, 1), px(from)), px(to));
+                    assert!(first.0 as f32 >= px(to).0 && first.1 as f32 >= px(to).1, "{from:?} to {to:?} at {scale}");
+                    assert_eq!(panel_surface_size(first, px(to)), first, "{from:?} to {to:?} at {scale}");
+                }
+            }
+        }
     }
 }
