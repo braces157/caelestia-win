@@ -1126,6 +1126,22 @@ modules = [
     }
 
     #[test]
+    fn the_frame_keeps_its_border_on_every_edge() {
+        let base = ShellConfig::default();
+        let (_, border, _, _) = base.resolved_monitor("DISPLAY1", false);
+        assert!(border > 0.0);
+        for position in ["right", "top", "bottom"] {
+            let mut next = base.clone();
+            Setting::BarPosition(position).apply(&mut next);
+            (next.bar.auto_hide, next.bar.connected_popups) = (true, true);
+            assert!(next.bar.is_classic_frame(), "{position}");
+            assert!(base.needs_rebuild(&next), "{position}");
+            assert_eq!(next.resolved_monitor("DISPLAY1", false).1, border, "{position}");
+            assert!(!next.bar.auto_hides() && !next.bar.popups_connect(), "{position}");
+        }
+    }
+
+    #[test]
     fn geometry_changes_need_a_rebuild() {
         let base = ShellConfig::default();
         let mut next = base.clone();

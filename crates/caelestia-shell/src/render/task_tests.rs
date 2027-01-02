@@ -278,8 +278,8 @@ fn hidden_compositor_dock_popup_and_auto_hide() -> Result<()> {
             };
             let none = PanelProtrusion::default();
             let spec = FrameGeometrySpec {
-                width: 1280., height: 900., bar_w: 48., border_t: 0., inner_r: 20., fillet_r: 20., panel_r: 28.,
-                top_dashboard: none, left_popout: none, right_panel: none, bottom_launcher: none,
+                width: 1280., height: 900., bar_side: side, bar_w: 48., border_t: 0., inner_r: 20., fillet_r: 20., panel_r: 28.,
+                top_panel: none, left_panel: none, right_panel: none, bottom_panel: none,
             };
             let mut tree = MonitorVisualTree::new(
                 &gfx, hwnd, 1280, 900, 48, 22., palette.surface, &spec, Some(RectF::new(0., 0., bw as f32, bh as f32)),

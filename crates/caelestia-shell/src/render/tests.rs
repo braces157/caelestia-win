@@ -546,34 +546,36 @@ fn render_shell() -> Result<()> {
                             );
                         }
                     }
-                    // Also verify short-screen (768p @ 200% scale => 284 dp) layout keeps all 9 hits in bounds.
+                    // Also verify short screens: 768p @ 200% scale => 284 dp, less in a frame with a thick bar.
                     if view == 48 {
-                        let mut tight_hits = Vec::new();
-                        draw_session_panel(
-                            &dc,
-                            off,
-                            &fonts,
-                            &snap,
-                            204.,
-                            284.,
-                            1.,
-                            f32::from(u8::from(snap.keep_awake)),
-                            Hover::default(),
-                            &mut tight_hits,
-                        )?;
-                        assert_eq!(tight_hits.len(), 9);
-                        for (i, a) in tight_hits.iter().enumerate() {
-                            assert!(
-                                a.rect.x >= 0.0 && a.rect.y >= 0.0 && a.rect.right() <= 204.5 && a.rect.bottom() <= 284.5,
-                                "tight session hit out of bounds: {:?}",
-                                a.rect
-                            );
-                            for b in &tight_hits[i + 1..] {
-                                let overlap = a.rect.x < b.rect.right()
-                                    && b.rect.x < a.rect.right()
-                                    && a.rect.y < b.rect.bottom()
-                                    && b.rect.y < a.rect.bottom();
-                                assert!(!overlap, "tight session overlapping hits: {:?} vs {:?}", a, b);
+                        for short in [284., 194., 120.] {
+                            let mut tight_hits = Vec::new();
+                            draw_session_panel(
+                                &dc,
+                                off,
+                                &fonts,
+                                &snap,
+                                204.,
+                                short,
+                                1.,
+                                f32::from(u8::from(snap.keep_awake)),
+                                Hover::default(),
+                                &mut tight_hits,
+                            )?;
+                            assert_eq!(tight_hits.len(), 9);
+                            for (i, a) in tight_hits.iter().enumerate() {
+                                assert!(
+                                    a.rect.x >= 0.0 && a.rect.y >= 0.0 && a.rect.right() <= 204.5 && a.rect.bottom() <= short + 0.5,
+                                    "tight session hit out of bounds at {short}: {:?}",
+                                    a.rect
+                                );
+                                for b in &tight_hits[i + 1..] {
+                                    let overlap = a.rect.x < b.rect.right()
+                                        && b.rect.x < a.rect.right()
+                                        && a.rect.y < b.rect.bottom()
+                                        && b.rect.y < a.rect.bottom();
+                                    assert!(!overlap, "tight session overlapping hits at {short}: {:?} vs {:?}", a, b);
+                                }
                             }
                         }
                     }
@@ -1036,6 +1038,7 @@ fn workspaces_pill_hides_when_empty_and_snaps_on_reopen() -> Result<()> {
 #[ignore = "requires Windows desktop composition and a D3D11 adapter"]
 fn hidden_compositor_reveal() -> Result<()> {
     use super::compositor::{GraphicsEngine, MonitorVisualTree};
+    use caelestia_core::config::BarPosition;
     use caelestia_core::geometry::{FrameGeometrySpec, PanelProtrusion, RectF};
     use windows::Win32::{System::WinRT::*, UI::WindowsAndMessaging::*};
     use windows::core::w;
@@ -1064,15 +1067,16 @@ fn hidden_compositor_reveal() -> Result<()> {
         let mut spec = FrameGeometrySpec {
             width: 1280.,
             height: 900.,
+            bar_side: BarPosition::Left,
             bar_w: 60.,
             border_t: 10.,
             inner_r: 20.,
             fillet_r: 20.,
             panel_r: 28.,
-            top_dashboard: PanelProtrusion::default(),
-            left_popout: PanelProtrusion::default(),
+            top_panel: PanelProtrusion::default(),
+            left_panel: PanelProtrusion::default(),
             right_panel: PanelProtrusion::default(),
-            bottom_launcher: PanelProtrusion::default(),
+            bottom_panel: PanelProtrusion::default(),
         };
         let mut tree =
             MonitorVisualTree::new(&gfx, hwnd, 1280, 900, 60, 22., M3DarkPalette::caelestia_default().surface, &spec, None)?;
@@ -1112,9 +1116,9 @@ fn hidden_compositor_reveal() -> Result<()> {
         for step in (1..=60).chain((1..60).rev()) {
             let p = step as f32 / 60.;
             let rect = RectF::new((1330. - dash_w) * 0.5, 10., dash_w, dash_h * p);
-            spec.top_dashboard = PanelProtrusion { span_start: rect.x, span_end: rect.right(), depth: rect.h };
+            spec.top_panel = PanelProtrusion { span_start: rect.x, span_end: rect.right(), depth: rect.h };
             tree.update_clip(&gfx, &spec, Some(rect))?;
-            tree.set_panel_bounds(Some(rect), Some((dash_w, dash_h)), p, p, false, true)?;
+            tree.set_panel_bounds(Some(rect), Some((dash_w, dash_h)), p, p, BarPosition::Top)?;
             if backing.is_none() {
                 assert!(tree.panel_update_rect(dashboard.size(), 100).is_none());
                 tree.draw_panel_from(dashboard.size(), 100, |dc, _, left| {
@@ -1128,7 +1132,7 @@ fn hidden_compositor_reveal() -> Result<()> {
             assert!((tree.panel_visual.Size()?.Y - rect.h).abs() < 0.01);
         }
         let open = RectF::new((1330. - dash_w) * 0.5, 10., dash_w, dash_h);
-        tree.set_panel_bounds(Some(open), Some(dashboard.size()), 1., 1., false, true)?;
+        tree.set_panel_bounds(Some(open), Some(dashboard.size()), 1., 1., BarPosition::Top)?;
         let origin = tree.panel_visual.Offset()?;
         for gauges in [true, false] {
             let left = dashboard.overview_update_left(gauges);
@@ -1195,7 +1199,7 @@ fn hidden_compositor_reveal() -> Result<()> {
         })?;
         assert!(tree.panel_visual.Brush().is_ok());
         assert_eq!(tree.panel_visual.Children()?.Count()?, 0);
-        tree.set_panel_bounds(None, None, 0., 0., false, false)?;
+        tree.set_panel_bounds(None, None, 0., 0., BarPosition::Left)?;
         assert!(!tree.panel_visual.IsVisible()?);
         // Draw a partially revealed popout after the large dashboard. Switching to
         // a much smaller panel shrinks the retained backing and requires a full
@@ -1204,13 +1208,13 @@ fn hidden_compositor_reveal() -> Result<()> {
         let reveal = RectF::new(60., 100., 40., small.1);
         // The first paint comes right after this, also while under a pixel shows.
         let sliver = RectF { w: 0.5, ..reveal };
-        tree.set_panel_bounds(Some(sliver), Some(small), 0.3, 0.01, false, false)?;
+        tree.set_panel_bounds(Some(sliver), Some(small), 0.3, 0.01, BarPosition::Left)?;
         assert_eq!(tree.panel_size, (256, 128));
         assert!(!tree.panel_visual.IsVisible()?);
         // A panel without a size leaves the surface alone.
-        tree.set_panel_bounds(Some(sliver), Some((0., 0.)), 0.3, 0.01, false, false)?;
+        tree.set_panel_bounds(Some(sliver), Some((0., 0.)), 0.3, 0.01, BarPosition::Left)?;
         assert_eq!(tree.panel_size, (256, 128));
-        tree.set_panel_bounds(Some(reveal), Some(small), 0.3, 0.2, false, false)?;
+        tree.set_panel_bounds(Some(reveal), Some(small), 0.3, 0.2, BarPosition::Left)?;
         assert_eq!(tree.panel_size, (256, 128));
         assert_ne!(Some(tree.panel_size), backing);
         assert!(tree.panel_update_rect(small, 0).is_none());
@@ -1221,7 +1225,7 @@ fn hidden_compositor_reveal() -> Result<()> {
         let update = tree.panel_update_rect(small, 0).unwrap();
         assert_eq!((update.left, update.top, update.right, update.bottom), (0, 0, 215, 76));
         let large = (dash_w + 128., dash_h);
-        tree.set_panel_bounds(Some(open), Some(large), 1., 1., false, true)?;
+        tree.set_panel_bounds(Some(open), Some(large), 1., 1., BarPosition::Top)?;
         assert!(tree.panel_update_rect(large, 100).is_none());
         tree.draw_panel_from(large, 100, |dc, _, left| {
             assert_eq!(left, 0);
@@ -1229,6 +1233,25 @@ fn hidden_compositor_reveal() -> Result<()> {
             Ok(())
         })?;
         drop(tree);
+        // The frame and a popout build on every edge the bar can take.
+        for side in [BarPosition::Left, BarPosition::Right, BarPosition::Top, BarPosition::Bottom] {
+            let none = PanelProtrusion::default();
+            let mut spec = FrameGeometrySpec { bar_side: side, top_panel: none, left_panel: none, right_panel: none, bottom_panel: none, ..spec };
+            let mut tree =
+                MonitorVisualTree::new(&gfx, hwnd, 1280, 900, 60, 22., M3DarkPalette::caelestia_default().surface, &spec, None)?;
+            *spec.panel_mut(side) = PanelProtrusion { span_start: 300., span_end: 500., depth: 120. };
+            let rect = match side {
+                BarPosition::Left => RectF::new(60., 300., 120., 200.),
+                BarPosition::Right => RectF::new(1100., 300., 120., 200.),
+                BarPosition::Top => RectF::new(300., 60., 200., 120.),
+                BarPosition::Bottom => RectF::new(300., 720., 200., 120.),
+            };
+            tree.update_clip(&gfx, &spec, Some(rect))?;
+            tree.set_panel_bounds(Some(rect), Some((rect.w, rect.h)), 1., 1., side)?;
+            let (at, size) = (tree.panel_visual.Offset()?, tree.panel_visual.Size()?);
+            assert_eq!((at.X, at.Y, size.X, size.Y), (rect.x, rect.y, rect.w, rect.h), "{side:?}");
+            gfx.commit()?;
+        }
         DestroyWindow(hwnd)?;
     }
     Ok(())

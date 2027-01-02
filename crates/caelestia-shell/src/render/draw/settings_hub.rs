@@ -1032,9 +1032,8 @@ fn draw_page_style(
         let preview = r(card.x + 9.0, card.y + 9.0, card.w - 18.0, 78.0);
         draw_mini_desktop_preview(ctx, preview, meta.val, cur_pos)?;
         if selected { ctx.check_badge(preview.right() - 12.0, preview.y + 12.0, 8.5)?; }
-        let desc = if meta.val == BarStyle::Frame && cur_pos != BarPosition::Left { "Flush edge bar (Left for frame)" } else { meta.desc };
         ctx.text(r(card.x + 12.0, card.y + 94.0, card.w - 24.0, 18.0), meta.label, 12.8, if selected { p.primary } else { p.on_surface }, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_semibold())?;
-        ctx.text(r(card.x + 12.0, card.y + 111.0, card.w - 24.0, 14.0), desc, 10.5, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_normal())?;
+        ctx.text(r(card.x + 12.0, card.y + 111.0, card.w - 24.0, 14.0), meta.desc, 10.5, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_normal())?;
         ctx.push_hit(hits, card, PanelClickAction::Setting(Setting::BarStyle(meta.val.as_str())));
     }
 
@@ -1185,16 +1184,30 @@ fn draw_mini_desktop_preview(ctx: &HubCtx<'_>, area: RectF, style: BarStyle, pos
         }
     };
     match style {
-        BarStyle::Frame if pos == BarPosition::Left => {
-            let inset_strip = r(area.x + 1.5, area.y + 1.5, bar_t - 0.5, area.h - 3.0);
+        BarStyle::Frame => {
+            let (strip_t, cut) = (bar_t - 0.5, bar_t + 0.5);
+            let (inset_strip, inner) = match pos {
+                BarPosition::Left => (
+                    r(area.x + 1.5, area.y + 1.5, strip_t, area.h - 3.0),
+                    r(area.x + cut, area.y + 2.2, area.w - cut - 2.2, area.h - 4.4),
+                ),
+                BarPosition::Right => (
+                    r(area.right() - 1.5 - strip_t, area.y + 1.5, strip_t, area.h - 3.0),
+                    r(area.x + 2.2, area.y + 2.2, area.w - cut - 2.2, area.h - 4.4),
+                ),
+                BarPosition::Top => (
+                    r(area.x + 1.5, area.y + 1.5, area.w - 3.0, strip_t),
+                    r(area.x + 2.2, area.y + cut, area.w - 4.4, area.h - cut - 2.2),
+                ),
+                BarPosition::Bottom => (
+                    r(area.x + 1.5, area.bottom() - 1.5 - strip_t, area.w - 3.0, strip_t),
+                    r(area.x + 2.2, area.y + 2.2, area.w - 4.4, area.h - cut - 2.2),
+                ),
+            };
             ctx.fill(inset_strip, 7.0, p.surface.with_alpha(0.95))?;
             ctx.stroke(area, 10.0, 3.8, p.surface.with_alpha(0.95))?;
-            ctx.stroke(r(area.x + bar_t + 0.5, area.y + 2.2, area.w - bar_t - 2.7, area.h - 4.4), 5.5, 0.75, p.on_surface.with_alpha(0.12))?;
-            draw_mini_bar_dots(ctx, inset_strip, false, p.primary, dot_col)?;
-        }
-        BarStyle::Frame => {
-            ctx.fill(bar_strip, 0.0, p.surface.with_alpha(0.95))?;
-            draw_mini_bar_dots(ctx, bar_strip, horiz, p.primary, dot_col)?;
+            ctx.stroke(inner, 5.5, 0.75, p.on_surface.with_alpha(0.12))?;
+            draw_mini_bar_dots(ctx, inset_strip, horiz, p.primary, dot_col)?;
         }
         BarStyle::Island | BarStyle::Floating => {
             let pill = edge_pill(0.56, style == BarStyle::Floating);
@@ -1936,9 +1949,9 @@ fn draw_page_taskbar(
     // The bar itself.
     let card = r(x, y, w, TASK_BAR_H);
     ctx.card(card, 18.0)?;
-    let cy = ctx.card_header(ix, y + 16.0, iw, "dock_to_left", "Bar & Popups", Some("Not for the classic frame on the left, which has its own motion"))?;
+    let cy = ctx.card_header(ix, y + 16.0, iw, "dock_to_left", "Bar & Popups", Some("Not for the Frame style, which has its own motion"))?;
     let rows: [(&str, &str, bool, PanelClickAction); 2] = [
-        ("Popups grow out of the bar", "One piece with Edge and Frame bars, instead of floating", cfg.bar.connected_popups, set(Setting::ConnectedPopups(!cfg.bar.connected_popups))),
+        ("Popups grow out of the bar", "One piece with Edge bars, instead of floating", cfg.bar.connected_popups, set(Setting::ConnectedPopups(!cfg.bar.connected_popups))),
         ("Hide the bar automatically", "Touch the screen edge to bring it back", cfg.bar.auto_hide, set(Setting::AutoHide(!cfg.bar.auto_hide))),
     ];
     let end = ctx.toggle_list(ix, cy, iw, 43.0, &rows, hits)?;
