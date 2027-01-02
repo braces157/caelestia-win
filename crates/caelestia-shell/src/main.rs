@@ -1968,7 +1968,9 @@ impl ShellApp {
         if entered_media {
             self.retry_failed_lyrics();
         }
-        let _ = tab;
+        if tab == SETTINGS_TAB {
+            self.refresh_startup_state();
+        }
         self.sync_lyrics();
     }
 
@@ -2032,6 +2034,9 @@ impl ShellApp {
         }
         if self.hosts.get(mon_idx).is_some_and(|h| h.dashboard.tab() == 1) {
             self.retry_failed_lyrics();
+        }
+        if self.hosts.get(mon_idx).is_some_and(|h| h.dashboard.tab() == SETTINGS_TAB) {
+            self.refresh_startup_state();
         }
         self.sync_lyrics();
     }
@@ -2370,8 +2375,30 @@ impl ShellApp {
         }
     }
 
+    fn startup_method(&self) -> services::startup::StartupMethod {
+        if self.settings_hub.fast_startup {
+            services::startup::StartupMethod::TaskScheduler
+        } else {
+            services::startup::StartupMethod::RunKey
+        }
+    }
+
+    fn refresh_startup_state(&mut self) {
+        match services::startup::status() {
+            Ok(st) => {
+                self.startup_enabled = st.is_enabled();
+                if st.method().is_some() {
+                    self.settings_hub.fast_startup = st.is_fast();
+                }
+            }
+            Err(err) => {
+                eprintln!("Warning: could not query Windows startup status: {err}");
+            }
+        }
+    }
+
     fn open_settings_window(&mut self, mon_idx: usize) {
-        self.startup_enabled = services::startup::is_enabled();
+        self.refresh_startup_state();
         let _ = self.gauge_request.try_send((false, false));
         if let Some(win) = &mut self.settings_window {
             win.focus();
@@ -2463,11 +2490,52 @@ impl ShellApp {
                     }
                     PanelClickAction::ToggleStartup => {
                         let target = !self.startup_enabled;
-                        if let Ok(enabled) = services::startup::set_enabled(target) {
-                            self.startup_enabled = enabled;
-                            if self.unsaved.is_empty() && !self.reset_pending {
-                                self.flash_settings_saved();
-                            } else if let Some(win) = &mut self.settings_window {
+                        match services::startup::set_enabled(target, self.startup_method()) {
+                            Ok(enabled) => {
+                                self.startup_enabled = enabled;
+                                if self.unsaved.is_empty() && !self.reset_pending {
+                                    self.flash_settings_saved();
+                                } else if let Some(win) = &mut self.settings_window {
+                                    win.mark_dirty();
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Could not update Windows startup: {err}");
+                                self.refresh_startup_state();
+                                if let Some(win) = &mut self.settings_window {
+                                    win.mark_dirty();
+                                }
+                            }
+                        }
+                    }
+                    PanelClickAction::ToggleFastStartup => {
+                        let target_fast = !self.settings_hub.fast_startup;
+                        let target_method = if target_fast {
+                            services::startup::StartupMethod::TaskScheduler
+                        } else {
+                            services::startup::StartupMethod::RunKey
+                        };
+                        if self.startup_enabled {
+                            match services::startup::enable_current_exe(target_method) {
+                                Ok(_) => {
+                                    self.settings_hub.fast_startup = target_fast;
+                                    if self.unsaved.is_empty() && !self.reset_pending {
+                                        self.flash_settings_saved();
+                                    } else if let Some(win) = &mut self.settings_window {
+                                        win.mark_dirty();
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!("Could not switch Windows startup mode: {err}");
+                                    self.refresh_startup_state();
+                                    if let Some(win) = &mut self.settings_window {
+                                        win.mark_dirty();
+                                    }
+                                }
+                            }
+                        } else {
+                            self.settings_hub.fast_startup = target_fast;
+                            if let Some(win) = &mut self.settings_window {
                                 win.mark_dirty();
                             }
                         }
@@ -3364,15 +3432,24 @@ impl ShellApp {
                 self.change_setting(setting, false);
             }
             PanelClickAction::SettingSlider(slider) => self.change_setting(slider.at(slider_frac(hr.rect)), false),
-            PanelClickAction::ToggleStartup => if let Ok(enabled) = services::startup::set_enabled(!self.startup_enabled) {
-                self.startup_enabled = enabled;
-                if let Some(h) = self.hosts.get_mut(mon_idx) {
-                    h.switch_anim.snap(0.);
-                    h.switch_anim.set_target(1., 0.18, AnimCurve::Standard);
-                    h.dashboard.switch_flip = Some((hit_index, 0.));
+            PanelClickAction::ToggleStartup => {
+                match services::startup::set_enabled(!self.startup_enabled, self.startup_method()) {
+                    Ok(enabled) => {
+                        self.startup_enabled = enabled;
+                        if let Some(h) = self.hosts.get_mut(mon_idx) {
+                            h.switch_anim.snap(0.);
+                            h.switch_anim.set_target(1., 0.18, AnimCurve::Standard);
+                            h.dashboard.switch_flip = Some((hit_index, 0.));
+                        }
+                        for h in &mut self.hosts { h.panel_dirty = true; }
+                    }
+                    Err(err) => {
+                        eprintln!("Could not update Windows startup: {err}");
+                        self.refresh_startup_state();
+                        for h in &mut self.hosts { h.panel_dirty = true; }
+                    }
                 }
-                for h in &mut self.hosts { h.panel_dirty = true; }
-            },
+            }
             PanelClickAction::EditConfig => {
                 self.close_all_panels(mon_idx);
                 self.save_settings();
@@ -3421,7 +3498,8 @@ impl ShellApp {
             PanelClickAction::ExitShell => self.request_exit(),
             PanelClickAction::SelectKeyboardLayout(hkl) => self.keyboard_ctl.select_layout(hkl),
             PanelClickAction::SettingsNav(_) | PanelClickAction::CloseSettings
-            | PanelClickAction::ResetDefaults | PanelClickAction::OpenExternalUrl(_) => {}
+            | PanelClickAction::ResetDefaults | PanelClickAction::OpenExternalUrl(_)
+            | PanelClickAction::ToggleFastStartup => {}
         }
     }
 
