@@ -618,13 +618,37 @@ struct FrameLayout {
     nudge_dir: (f32, f32),
 }
 
+/// A panel `t` of the way out of the bar or screen edge on `side`, `base` pixels
+/// into the screen and centered on `along`. `lo..hi` is the room along that edge.
+/// It starts a little narrow and widens as it comes out.
+#[allow(clippy::too_many_arguments)]
+fn attach_panel(
+    (w, h): (f32, f32), side: BarPosition, base: f32, (lo, hi): (f32, f32),
+    (cw, ch): (f32, f32), along: f32, span: f32, depth: f32, t: f32,
+) -> AttachedPanel {
+    // An end at the end of the room stays there, also while a spring overshoots.
+    let (docked_start, docked_end) = (along - span * 0.5 < lo + 0.5, along + span * 0.5 > hi - 0.5);
+    let tuck = span * 0.08 * (1.0 - t.clamp(0.0, 1.0));
+    let from = if docked_start { lo } else { along - span * 0.5 + tuck };
+    let to = if docked_end { hi } else { along + span * 0.5 - tuck };
+    let (span, depth) = ((to - from).max(1.0), depth * t);
+    // The content hangs on the outer edge of the region and moves with it.
+    let (region, content) = match side {
+        BarPosition::Top => (RectF::new(from, base, span, depth), RectF::new(along - cw * 0.5, base + depth - ch, cw, ch)),
+        BarPosition::Bottom => (RectF::new(from, h - base - depth, span, depth), RectF::new(along - cw * 0.5, h - base - depth, cw, ch)),
+        BarPosition::Left => (RectF::new(base, from, depth, span), RectF::new(base + depth - cw, along - ch * 0.5, cw, ch)),
+        BarPosition::Right => (RectF::new(w - base - depth, from, depth, span), RectF::new(w - base - depth, along - ch * 0.5, cw, ch)),
+    };
+    AttachedPanel { side, region, content, gaps: (from - lo, hi - to) }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PanelContentXform {
     /// Borderless floating panel: directional 8px nudge + center-anchored scale around `reveal`.
     Floating { reveal: RectF, xform: Option<(f32, (f32, f32))> },
     /// Framed panel attached to the bar border: clipped to `reveal` with brush offset `(dx, dy)`.
     Framed { reveal: RectF, brush_offset: (f32, f32) },
-    /// Panel that grows out of the bar: content stays in place and `region` uncovers it.
+    /// Panel that grows out of the bar or a screen edge: content stays in place and `region` uncovers it.
     Attached { region: RectF, content: RectF },
 }
 
@@ -1424,7 +1448,7 @@ impl MonitorHost {
             let op = (dash_t * 1.4).clamp(0.0, 1.0);
             (glass_opacity, content_opacity, slide_progress, slot, from_top, nudge_dir) = (op, op, dash_t.clamp(0.0, 1.0), ActivePanelSlot::Dashboard, true, nd);
             if connects && self.bar_pos.is_horizontal() {
-                let panel = self.attach((dash_w, target_h), dash_x + dash_w * 0.5, dash_w, target_h, dash_t);
+                let panel = self.attach_to_bar((dash_w, target_h), dash_x + dash_w * 0.5, dash_w, target_h, dash_t);
                 panel_rect = Some(panel.region);
                 content_opacity = emerge(dash_t);
                 attached = Some(panel);
@@ -1459,7 +1483,7 @@ impl MonitorHost {
                 } else {
                     (cur_y + morph_h * 0.5, morph_h, morph_w)
                 };
-                let panel = self.attach((target_w, target_h), along, span, depth, pop_t);
+                let panel = self.attach_to_bar((target_w, target_h), along, span, depth, pop_t);
                 panel_rect = Some(panel.region);
                 content_opacity = emerge(pop_t) * self.popout_content.value;
                 attached = Some(panel);
@@ -1476,7 +1500,15 @@ impl MonitorHost {
             let target_w = rw_dp * s;
             let rw = target_w * right_t;
             let rh = (rh_dp * s).min(self.right_panel_max_height_px(cfg, top_anchor));
-            let ry = if top_anchor {
+            // Room along the side edges that the bar leaves free.
+            let (lo, hi) = match self.bar_pos {
+                BarPosition::Top => (self.bar_w_px, h),
+                BarPosition::Bottom => (0.0, h - self.bar_w_px),
+                _ => (0.0, h),
+            };
+            let ry = if top_anchor && connects {
+                lo
+            } else if top_anchor {
                 match self.bar_pos {
                     BarPosition::Top => self.bar_w_px + bar_gap + 4.0 * s,
                     BarPosition::Bottom => (edge_inset + 6.0 * s).min((h - self.bar_w_px - bar_gap - rh - 6.0 * s).max(edge_inset)),
@@ -1492,6 +1524,7 @@ impl MonitorHost {
                 min_y + ((max_bot - min_y).max(rh) - rh) * 0.5
             };
             let flip_left = self.bar_pos == BarPosition::Right;
+            let edge_inset = if connects { 0.0 } else { edge_inset };
             let final_x = if flip_left { edge_inset } else { w - edge_inset - target_w };
             let full = RectF::new(final_x, ry, target_w, rh);
             if !borderless { right_pan = PanelProtrusion { span_start: ry, span_end: ry + rh, depth: rw }; }
@@ -1503,6 +1536,13 @@ impl MonitorHost {
                 op, op, right_t.clamp(0.0, 1.0), ActivePanelSlot::Right, !flip_left,
                 if flip_left { (-1.0, 0.0) } else { (1.0, 0.0) },
             );
+            if connects {
+                let side = if flip_left { BarPosition::Left } else { BarPosition::Right };
+                let panel = attach_panel((w, h), side, 0.0, (lo, hi), (target_w, rh), ry + rh * 0.5, rh, target_w, right_t);
+                panel_rect = Some(panel.region);
+                content_opacity = emerge(right_t);
+                attached = Some(panel);
+            }
         }
 
         let spec = FrameGeometrySpec {
@@ -1512,25 +1552,10 @@ impl MonitorHost {
         FrameLayout { attached, spec, panel_rect, final_target_rect, target_size, glass_opacity, content_opacity, slide_progress, slot, from_right, from_top, nudge_dir }
     }
 
-    /// A panel `t` of the way out of the bar, centered on `along`. It starts a
-    /// little narrow and widens as it comes out.
-    fn attach(&self, (cw, ch): (f32, f32), along: f32, span: f32, depth: f32, t: f32) -> AttachedPanel {
-        let (w, h, bar) = (self.desc.width() as f32, self.desc.height() as f32, self.bar_w_px);
-        let screen = if self.bar_pos.is_horizontal() { w } else { h };
-        // An end at the screen edge stays there, also while a spring overshoots.
-        let (docked_start, docked_end) = (along - span * 0.5 < 0.5, along + span * 0.5 > screen - 0.5);
-        let tuck = span * 0.08 * (1.0 - t.clamp(0.0, 1.0));
-        let from = if docked_start { 0.0 } else { along - span * 0.5 + tuck };
-        let to = if docked_end { screen } else { along + span * 0.5 - tuck };
-        let (span, depth) = ((to - from).max(1.0), depth * t);
-        // The content hangs on the outer edge of the region and moves with it.
-        let (region, content) = match self.bar_pos {
-            BarPosition::Top => (RectF::new(from, bar, span, depth), RectF::new(along - cw * 0.5, bar + depth - ch, cw, ch)),
-            BarPosition::Bottom => (RectF::new(from, h - bar - depth, span, depth), RectF::new(along - cw * 0.5, h - bar - depth, cw, ch)),
-            BarPosition::Left => (RectF::new(bar, from, depth, span), RectF::new(bar + depth - cw, along - ch * 0.5, cw, ch)),
-            BarPosition::Right => (RectF::new(w - bar - depth, from, depth, span), RectF::new(w - bar - depth, along - ch * 0.5, cw, ch)),
-        };
-        AttachedPanel { side: self.bar_pos, region, content, gaps: (from, screen - to) }
+    fn attach_to_bar(&self, content: (f32, f32), along: f32, span: f32, depth: f32, t: f32) -> AttachedPanel {
+        let screen = (self.desc.width() as f32, self.desc.height() as f32);
+        let length = if self.bar_pos.is_horizontal() { screen.0 } else { screen.1 };
+        attach_panel(screen, self.bar_pos, self.bar_w_px, (0.0, length), content, along, span, depth, t)
     }
 
     fn panel_content_xform(&self) -> Option<(RectF, PanelContentXform)> {
@@ -6190,6 +6215,29 @@ mod fullscreen_tests {
         assert_eq!(got_first.unwrap().device_name, "secondary");
 
         assert!(pick_settings_monitor(None, Vec::new).is_none());
+    }
+
+    #[test]
+    fn side_panels_stay_on_the_screen_edge_while_they_move() {
+        let (w, h) = (1920.0, 1080.0);
+        for side in [BarPosition::Left, BarPosition::Right] {
+            // Below a top bar, above a bottom bar, and beside a vertical one.
+            for (lo, hi) in [(48.0, h), (0.0, h - 48.0), (0.0, h)] {
+                for t in [0.1, 0.5, 1.0, 1.06] {
+                    let at = |along| attach_panel((w, h), side, 0.0, (lo, hi), (216.0, 444.0), along, 444.0, 216.0, t);
+                    let middle = at((lo + hi) * 0.5);
+                    let r = middle.region;
+                    let edge = if side == BarPosition::Left { r.x } else { w - r.right() };
+                    assert!(edge.abs() < 1e-3, "{side:?} {t}: {r:?}");
+                    assert!((middle.gaps.0 - middle.gaps.1).abs() < 1e-2 && middle.gaps.0 > 20.0);
+                    let corner = at(lo + 222.0);
+                    assert_eq!((corner.region.y, corner.gaps.0), (lo, 0.0), "{side:?} {t}: joins the bar or corner");
+                    if t == 1.0 {
+                        assert_eq!(middle.region, middle.content);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
