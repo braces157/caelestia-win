@@ -118,6 +118,8 @@ pub enum PanelClickAction {
     SettingSlider(Slider),
     /// Toggles automatic launch at Windows sign-in.
     ToggleStartup,
+    /// Toggles fast sign-in startup via per-user Task Scheduler LogonTrigger.
+    ToggleFastStartup,
     /// Opens the config file in a text editor.
     EditConfig,
     /// The overview's avatar, or the settings tile in the notification center.

@@ -1,17 +1,27 @@
-//! Per-user Windows sign-in startup registration via HKCU\...\Run.
+//! Per-user Windows sign-in startup registration.
 //!
-//! Uses the standard per-user Run key rather than a bundled PowerShell script so
-//! startup works at normal priority (including on battery), appears natively in
-//! Task Manager -> Startup apps, and avoids unsigned persistence scripts in the
-//! release ZIP.
+//! Supports two built-in mechanisms with no external scripts or admin elevation:
+//! - [`StartupMethod::RunKey`]: standard `HKCU\...\Run` entry (default; appears in
+//!   Task Manager -> Startup apps, though Windows may delay `Run` entries behind Explorer).
+//! - [`StartupMethod::TaskScheduler`]: per-user Task Scheduler `LogonTrigger` task via
+//!   `ITaskService` COM (launches immediately at sign-in at normal priority and on battery,
+//!   but does not appear in Task Manager -> Startup apps).
 
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, INVALID_HANDLE_VALUE, WIN32_ERROR};
+use windows::core::{w, Interface, BSTR, HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+    HLOCAL, INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE, VARIANT_FALSE, VARIANT_TRUE, WIN32_ERROR,
+};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
@@ -20,72 +30,148 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY,
     RRF_RT_REG_SZ,
 };
+use windows::Win32::System::TaskScheduler::{
+    IExecAction, ILogonTrigger, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
+    TASK_CREATE_OR_UPDATE, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_RUNLEVEL_LUA, TASK_TRIGGER_LOGON,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Variant::VARIANT;
 
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const APPROVED_SUBKEY: PCWSTR =
     w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
 const VALUE_NAME: PCWSTR = w!("CaelestiaWin");
 const LEGACY_SHORTCUT_NAME: &str = "CaelestiaWinShell.lnk";
+const TASK_NAME_PREFIX: &str = "Caelestia Win - ";
+const TASK_FOLDER_ROOT: &str = r"\";
+const TASK_DESCRIPTION: &str = "Launch Caelestia Win desktop shell at sign-in.";
+const TASK_AUTHOR: &str = "Caelestia Win";
+/// Normal process priority in Task Scheduler (default is 7 = below normal).
+const TASK_NORMAL_PRIORITY: i32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupMethod {
+    /// Per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` registry value.
+    RunKey,
+    /// Per-user Task Scheduler `LogonTrigger` task via Win32 `ITaskService` COM.
+    TaskScheduler,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartupStatus {
-    /// Registered in HKCU Run and not disabled in Task Manager.
-    Enabled(String),
-    /// Registered in HKCU Run, but turned off in Windows Startup apps / Task Manager.
-    DisabledByWindows(String),
-    /// Not registered in HKCU Run.
+    /// Registered and enabled to launch at sign-in.
+    Enabled { target: String, method: StartupMethod },
+    /// Registered, but turned off externally in Windows Startup apps or Task Scheduler.
+    DisabledByWindows { target: String, method: StartupMethod },
+    /// Not registered in Task Scheduler or HKCU Run.
     Disabled,
 }
 
 impl StartupStatus {
     pub fn is_enabled(&self) -> bool {
-        matches!(self, Self::Enabled(_))
+        matches!(self, Self::Enabled { .. })
     }
-}
 
-pub fn is_enabled() -> bool {
-    status().is_enabled()
+    pub fn method(&self) -> Option<StartupMethod> {
+        match self {
+            Self::Enabled { method, .. } | Self::DisabledByWindows { method, .. } => Some(*method),
+            Self::Disabled => None,
+        }
+    }
+
+    pub fn is_fast(&self) -> bool {
+        self.method() == Some(StartupMethod::TaskScheduler)
+    }
 }
 
 pub fn status() -> StartupStatus {
-    let Some(raw) = read_run_value() else {
-        return StartupStatus::Disabled;
-    };
-    let target = unquote_command(&raw);
-    if read_startup_approved().is_some_and(|bytes| is_startup_disabled_by_windows(&bytes)) {
-        StartupStatus::DisabledByWindows(target)
-    } else {
-        StartupStatus::Enabled(target)
+    let (st, task_err) = query_status();
+    if let Some(err) = task_err {
+        eprintln!("Warning: could not query Task Scheduler startup status: {err}");
     }
+    st
 }
 
-pub fn enable_current_exe() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("could not locate current executable: {e}"))?;
-    enable(&exe)
+fn query_status() -> (StartupStatus, Option<String>) {
+    let (task, task_err) = match read_scheduled_task() {
+        Ok(task) => (task, None),
+        Err(err) => (None, Some(err)),
+    };
+    let run = read_run_value().map(|raw| {
+        let target = unquote_command(&raw);
+        let enabled = !read_startup_approved()
+            .is_some_and(|bytes| is_startup_disabled_by_windows(&bytes));
+        (target, enabled)
+    });
+    (resolve_status(task, run), task_err)
 }
 
-pub fn enable(exe: &Path) -> Result<String, String> {
+pub fn enable_current_exe(method: StartupMethod) -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("could not locate current executable: {e}"))?;
+    enable(&exe, method)
+}
+
+pub fn enable(exe: &Path, method: StartupMethod) -> Result<String, String> {
     let resolved = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
     let clean = strip_verbatim_prefix(&resolved);
-    let command = quote_command(&clean);
 
-    write_run_value(&command)?;
-    // Clear any prior Task Manager override so re-enabling in Caelestia takes effect.
-    let _ = delete_registry_value(APPROVED_SUBKEY, VALUE_NAME);
-    remove_legacy_shortcut();
+    match method {
+        StartupMethod::RunKey => {
+            let prev_run = read_run_value();
+            let command = quote_command(&clean);
+            write_run_value(&command)?;
+            // Clear any prior Task Manager override so re-enabling in Caelestia takes effect.
+            let _ = delete_registry_value(APPROVED_SUBKEY, VALUE_NAME);
+            // Remove any Task Scheduler task after Run write succeeds so Caelestia never launches twice.
+            if let Err(err) = delete_scheduled_task() {
+                match prev_run {
+                    Some(prev) => {
+                        let _ = write_run_value(&prev);
+                    }
+                    None => {
+                        let _ = delete_registry_value(RUN_SUBKEY, VALUE_NAME);
+                    }
+                }
+                return Err(err);
+            }
+            remove_legacy_shortcut();
+        }
+        StartupMethod::TaskScheduler => {
+            let had_task = matches!(read_scheduled_task(), Ok(Some(_)));
+            register_scheduled_task(&clean)?;
+            // Remove any HKCU Run entry after Task Scheduler registration succeeds so Caelestia never launches twice.
+            if let Err(err) = delete_registry_value(RUN_SUBKEY, VALUE_NAME) {
+                if !had_task {
+                    let _ = delete_scheduled_task();
+                }
+                return Err(err);
+            }
+            let _ = delete_registry_value(APPROVED_SUBKEY, VALUE_NAME);
+            remove_legacy_shortcut();
+        }
+    }
     Ok(clean)
 }
 
 pub fn disable() -> Result<(), String> {
-    delete_registry_value(RUN_SUBKEY, VALUE_NAME)?;
+    let task_res = delete_scheduled_task();
+    let run_res = delete_registry_value(RUN_SUBKEY, VALUE_NAME);
     let _ = delete_registry_value(APPROVED_SUBKEY, VALUE_NAME);
     remove_legacy_shortcut();
-    Ok(())
+
+    match (task_res, run_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(t), Ok(())) => Err(t),
+        (Ok(()), Err(r)) => Err(r),
+        (Err(t), Err(r)) => Err(format!("{t}; {r}")),
+    }
 }
 
-pub fn set_enabled(on: bool) -> Result<bool, String> {
+pub fn set_enabled(on: bool, method: StartupMethod) -> Result<bool, String> {
     if on {
-        enable_current_exe()?;
+        enable_current_exe(method)?;
         Ok(true)
     } else {
         disable()?;
@@ -93,15 +179,52 @@ pub fn set_enabled(on: bool) -> Result<bool, String> {
     }
 }
 
-/// Handles `--install-startup`, `--uninstall-startup`, and `--startup-status` CLI flags.
-/// Returns `None` if no startup flag was passed.
-pub fn handle_cli(args: &[String]) -> Option<Result<(), String>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliAction {
+    Install(StartupMethod),
+    Uninstall,
+    Status,
+}
+
+fn parse_cli_action(args: &[String]) -> Option<Result<CliAction, String>> {
     let install = args.iter().any(|a| a == "--install-startup");
     let uninstall = args.iter().any(|a| a == "--uninstall-startup");
     let check = args.iter().any(|a| a == "--startup-status");
     if !install && !uninstall && !check {
         return None;
     }
+
+    if (install as u8) + (uninstall as u8) + (check as u8) > 1 {
+        return Some(Err(
+            "Pass only one of --install-startup, --uninstall-startup, or --startup-status.".into(),
+        ));
+    }
+
+    let fast = args.iter().any(|a| a == "--fast" || a == "--task-scheduler");
+    if fast && !install {
+        return Some(Err(
+            "--fast / --task-scheduler can only be passed together with --install-startup.".into(),
+        ));
+    }
+
+    if install {
+        let method = if fast {
+            StartupMethod::TaskScheduler
+        } else {
+            StartupMethod::RunKey
+        };
+        Some(Ok(CliAction::Install(method)))
+    } else if uninstall {
+        Some(Ok(CliAction::Uninstall))
+    } else {
+        Some(Ok(CliAction::Status))
+    }
+}
+
+/// Handles `--install-startup [--fast|--task-scheduler]`, `--uninstall-startup`,
+/// and `--startup-status` CLI flags. Returns `None` if no startup flag was passed.
+pub fn handle_cli(args: &[String]) -> Option<Result<(), String>> {
+    let action = parse_cli_action(args)?;
 
     // Release builds use the Windows GUI subsystem; attach to the parent console
     // only when stdout isn't already redirected to a pipe or file.
@@ -114,41 +237,414 @@ pub fn handle_cli(args: &[String]) -> Option<Result<(), String>> {
         }
     }
 
-    if (install as u8) + (uninstall as u8) + (check as u8) > 1 {
-        return Some(Err(
-            "Pass only one of --install-startup, --uninstall-startup, or --startup-status.".into(),
-        ));
-    }
+    let action = match action {
+        Ok(a) => a,
+        Err(err) => return Some(Err(err)),
+    };
 
-    if install {
-        return Some(enable_current_exe().map(|path| {
-            write_stdout(&format!("Enabled automatic startup at sign-in for {path}"));
-        }));
-    }
-
-    if uninstall {
-        return Some(disable().map(|()| {
+    match action {
+        CliAction::Install(method) => Some(enable_current_exe(method).map(|path| match method {
+            StartupMethod::RunKey => {
+                write_stdout(&format!("Enabled automatic startup at sign-in for {path}"));
+            }
+            StartupMethod::TaskScheduler => {
+                write_stdout(&format!(
+                    "Enabled fast Task Scheduler startup at sign-in for {path}"
+                ));
+            }
+        })),
+        CliAction::Uninstall => Some(disable().map(|()| {
             write_stdout("Caelestia startup is disabled for this account.");
-        }));
+        })),
+        CliAction::Status => {
+            let (st, task_err) = query_status();
+            if let Some(err) = task_err {
+                return Some(Err(format!(
+                    "could not verify Task Scheduler startup status: {err}"
+                )));
+            }
+            match st {
+                StartupStatus::Enabled {
+                    target,
+                    method: StartupMethod::TaskScheduler,
+                } => {
+                    write_stdout(&format!(
+                        "Caelestia startup is enabled (Task Scheduler): {target}"
+                    ));
+                }
+                StartupStatus::Enabled {
+                    target,
+                    method: StartupMethod::RunKey,
+                } => {
+                    write_stdout(&format!(
+                        "Caelestia startup is enabled (HKCU Run): {target}"
+                    ));
+                }
+                StartupStatus::DisabledByWindows {
+                    target,
+                    method: StartupMethod::TaskScheduler,
+                } => {
+                    write_stdout(&format!(
+                        "Caelestia startup is registered in Task Scheduler ({target}), but disabled."
+                    ));
+                    write_stdout(
+                        "Run --install-startup --fast or re-enable the task in Task Scheduler.",
+                    );
+                }
+                StartupStatus::DisabledByWindows {
+                    target,
+                    method: StartupMethod::RunKey,
+                } => {
+                    write_stdout(&format!(
+                        "Caelestia startup is registered ({target}), but disabled in Windows Startup apps."
+                    ));
+                    write_stdout(
+                        "Run --install-startup or re-enable Caelestia Win in Task Manager -> Startup apps.",
+                    );
+                }
+                StartupStatus::Disabled => {
+                    write_stdout("Caelestia startup is not installed.");
+                }
+            }
+            Some(Ok(()))
+        }
+    }
+}
+
+fn resolve_status(
+    task: Option<(String, bool)>,
+    run: Option<(String, bool)>,
+) -> StartupStatus {
+    if let Some((target, true)) = task {
+        return StartupStatus::Enabled {
+            target,
+            method: StartupMethod::TaskScheduler,
+        };
+    }
+    if let Some((target, true)) = run {
+        return StartupStatus::Enabled {
+            target,
+            method: StartupMethod::RunKey,
+        };
+    }
+    if let Some((target, false)) = task {
+        return StartupStatus::DisabledByWindows {
+            target,
+            method: StartupMethod::TaskScheduler,
+        };
+    }
+    if let Some((target, false)) = run {
+        return StartupStatus::DisabledByWindows {
+            target,
+            method: StartupMethod::RunKey,
+        };
+    }
+    StartupStatus::Disabled
+}
+
+fn task_name_for_sid(sid: &str) -> String {
+    format!("{TASK_NAME_PREFIX}{sid}")
+}
+
+fn working_dir_for_exe(exe_path: &str) -> Option<String> {
+    Path::new(exe_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn is_task_not_found_hr(code: HRESULT) -> bool {
+    code == ERROR_FILE_NOT_FOUND.to_hresult() || code == ERROR_PATH_NOT_FOUND.to_hresult()
+}
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Thread already initialized COM in another apartment (e.g. UI STA); reuse it.
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(format!("could not initialize COM for Task Scheduler ({hr})"))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn with_task_service<T>(f: impl FnOnce(&ITaskService) -> Result<T, String>) -> Result<T, String> {
+    let _com = ComGuard::init()?;
+    let service: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|e| format!("could not create Task Scheduler COM service ({e})"))?;
+    let empty = VARIANT::default();
+    unsafe { service.Connect(&empty, &empty, &empty, &empty) }
+        .map_err(|e| format!("could not connect to Windows Task Scheduler ({e})"))?;
+    f(&service)
+}
+
+fn current_user_sid() -> Result<String, String> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .map_err(|e| format!("could not open current process token ({e})"))?;
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        return Err("could not query current user token length".into());
     }
 
-    match status() {
-        StartupStatus::Enabled(target) => {
-            write_stdout(&format!("Caelestia startup is enabled: {target}"));
-        }
-        StartupStatus::DisabledByWindows(target) => {
-            write_stdout(&format!(
-                "Caelestia startup is registered ({target}), but disabled in Windows Startup apps."
-            ));
-            write_stdout(
-                "Run --install-startup or re-enable Caelestia Win in Task Manager -> Startup apps.",
-            );
-        }
-        StartupStatus::Disabled => {
-            write_stdout("Caelestia startup is not installed.");
+    let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+    let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            buf_bytes,
+            &mut needed,
+        )
+    }
+    .map_err(|e| format!("could not read current user SID from token ({e})"))?;
+
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let mut sid_ptr = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) }
+        .map_err(|e| format!("could not format current user SID ({e})"))?;
+
+    struct LocalMemGuard(PWSTR);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0.cast())));
+                }
+            }
         }
     }
-    Some(Ok(()))
+    let _sid_guard = LocalMemGuard(sid_ptr);
+
+    let sid = unsafe { sid_ptr.to_string() }
+        .map_err(|e| format!("could not decode current user SID ({e})"))?;
+    if sid.is_empty() {
+        return Err("current user SID was empty".into());
+    }
+    Ok(sid)
+}
+
+fn register_scheduled_task(exe_path: &str) -> Result<(), String> {
+    let sid = current_user_sid()?;
+    let task_name = task_name_for_sid(&sid);
+    register_scheduled_task_named(&task_name, &sid, exe_path)
+}
+
+fn register_scheduled_task_named(
+    task_name: &str,
+    user_sid: &str,
+    exe_path: &str,
+) -> Result<(), String> {
+    with_task_service(|service| unsafe {
+        let folder = service
+            .GetFolder(&BSTR::from(TASK_FOLDER_ROOT))
+            .map_err(|e| format!("could not open Task Scheduler root folder ({e})"))?;
+        let def = service
+            .NewTask(0)
+            .map_err(|e| format!("could not create Task Scheduler task definition ({e})"))?;
+
+        let reg_info = def
+            .RegistrationInfo()
+            .map_err(|e| format!("could not access task registration info ({e})"))?;
+        reg_info
+            .SetAuthor(&BSTR::from(TASK_AUTHOR))
+            .map_err(|e| format!("could not set task author ({e})"))?;
+        reg_info
+            .SetDescription(&BSTR::from(TASK_DESCRIPTION))
+            .map_err(|e| format!("could not set task description ({e})"))?;
+
+        let user_bstr = BSTR::from(user_sid);
+        let principal = def
+            .Principal()
+            .map_err(|e| format!("could not access task principal ({e})"))?;
+        principal
+            .SetUserId(&user_bstr)
+            .map_err(|e| format!("could not set task principal user ({e})"))?;
+        principal
+            .SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)
+            .map_err(|e| format!("could not set task logon type ({e})"))?;
+        principal
+            .SetRunLevel(TASK_RUNLEVEL_LUA)
+            .map_err(|e| format!("could not set task run level ({e})"))?;
+
+        let triggers = def
+            .Triggers()
+            .map_err(|e| format!("could not access task triggers ({e})"))?;
+        let trigger = triggers
+            .Create(TASK_TRIGGER_LOGON)
+            .map_err(|e| format!("could not create logon trigger ({e})"))?;
+        let logon_trigger: ILogonTrigger = trigger
+            .cast()
+            .map_err(|e| format!("could not cast logon trigger ({e})"))?;
+        logon_trigger
+            .SetId(&BSTR::from("LogonTrigger"))
+            .map_err(|e| format!("could not set logon trigger id ({e})"))?;
+        logon_trigger
+            .SetUserId(&user_bstr)
+            .map_err(|e| format!("could not set logon trigger user ({e})"))?;
+        logon_trigger
+            .SetEnabled(VARIANT_TRUE)
+            .map_err(|e| format!("could not enable logon trigger ({e})"))?;
+
+        let settings = def
+            .Settings()
+            .map_err(|e| format!("could not access task settings ({e})"))?;
+        settings
+            .SetEnabled(VARIANT_TRUE)
+            .map_err(|e| format!("could not enable task settings ({e})"))?;
+        settings
+            .SetDisallowStartIfOnBatteries(VARIANT_FALSE)
+            .map_err(|e| format!("could not allow task on battery ({e})"))?;
+        settings
+            .SetStopIfGoingOnBatteries(VARIANT_FALSE)
+            .map_err(|e| format!("could not disable battery stop ({e})"))?;
+        settings
+            .SetStartWhenAvailable(VARIANT_TRUE)
+            .map_err(|e| format!("could not set start-when-available ({e})"))?;
+        settings
+            .SetExecutionTimeLimit(&BSTR::from("PT0S"))
+            .map_err(|e| format!("could not clear task execution time limit ({e})"))?;
+        settings
+            .SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)
+            .map_err(|e| format!("could not set multiple-instances policy ({e})"))?;
+        settings
+            .SetPriority(TASK_NORMAL_PRIORITY)
+            .map_err(|e| format!("could not set task priority ({e})"))?;
+
+        let actions = def
+            .Actions()
+            .map_err(|e| format!("could not access task actions ({e})"))?;
+        let action = actions
+            .Create(TASK_ACTION_EXEC)
+            .map_err(|e| format!("could not create exec action ({e})"))?;
+        let exec_action: IExecAction = action
+            .cast()
+            .map_err(|e| format!("could not cast exec action ({e})"))?;
+        exec_action
+            .SetPath(&BSTR::from(exe_path))
+            .map_err(|e| format!("could not set exec action path ({e})"))?;
+        if let Some(work_dir) = working_dir_for_exe(exe_path) {
+            exec_action
+                .SetWorkingDirectory(&BSTR::from(work_dir))
+                .map_err(|e| format!("could not set exec action working directory ({e})"))?;
+        }
+
+        let empty = VARIANT::default();
+        folder
+            .RegisterTaskDefinition(
+                &BSTR::from(task_name),
+                &def,
+                TASK_CREATE_OR_UPDATE.0,
+                &empty,
+                &empty,
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &empty,
+            )
+            .map_err(|e| format!("could not register Task Scheduler startup task ({e})"))?;
+        Ok(())
+    })
+}
+
+fn read_scheduled_task() -> Result<Option<(String, bool)>, String> {
+    let sid = current_user_sid()?;
+    let task_name = task_name_for_sid(&sid);
+    read_scheduled_task_named(&task_name)
+}
+
+fn read_scheduled_task_named(task_name: &str) -> Result<Option<(String, bool)>, String> {
+    with_task_service(|service| unsafe {
+        let folder = service
+            .GetFolder(&BSTR::from(TASK_FOLDER_ROOT))
+            .map_err(|e| format!("could not open Task Scheduler root folder ({e})"))?;
+        let task = match folder.GetTask(&BSTR::from(task_name)) {
+            Ok(task) => task,
+            Err(e) if is_task_not_found_hr(e.code()) => return Ok(None),
+            Err(e) => return Err(format!("could not read Task Scheduler startup task ({e})")),
+        };
+
+        let enabled = task
+            .Enabled()
+            .map_err(|e| format!("could not read Task Scheduler task enabled state ({e})"))?
+            != VARIANT_FALSE;
+
+        let mut target = String::new();
+        if let Ok(def) = task.Definition() {
+            if let Ok(actions) = def.Actions() {
+                let mut count: i32 = 0;
+                if actions.Count(&mut count).is_ok() {
+                    for idx in 1..=count {
+                        let Ok(action) = actions.get_Item(idx) else {
+                            continue;
+                        };
+                        let mut kind = TASK_ACTION_EXEC;
+                        if action.Type(&mut kind).is_ok() && kind == TASK_ACTION_EXEC {
+                            if let Ok(exec) = action.cast::<IExecAction>() {
+                                let mut path = BSTR::new();
+                                if exec.Path(&mut path).is_ok() {
+                                    target = unquote_command(&path.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some((target, enabled)))
+    })
+}
+
+fn delete_scheduled_task() -> Result<(), String> {
+    let sid = current_user_sid()?;
+    let task_name = task_name_for_sid(&sid);
+    delete_scheduled_task_named(&task_name)
+}
+
+fn delete_scheduled_task_named(task_name: &str) -> Result<(), String> {
+    with_task_service(|service| unsafe {
+        let folder = service
+            .GetFolder(&BSTR::from(TASK_FOLDER_ROOT))
+            .map_err(|e| format!("could not open Task Scheduler root folder ({e})"))?;
+        match folder.DeleteTask(&BSTR::from(task_name), 0) {
+            Ok(()) => Ok(()),
+            Err(e) if is_task_not_found_hr(e.code()) => Ok(()),
+            Err(e) => Err(format!("could not delete Task Scheduler startup task ({e})")),
+        }
+    })
 }
 
 fn write_stdout(line: &str) {
@@ -348,6 +844,7 @@ mod tests {
     fn quotes_and_unquotes_run_commands() {
         let quoted = quote_command(r"C:\Program Files\Caelestia Win\caelestia-shell.exe");
         assert_eq!(quoted, "\"C:\\Program Files\\Caelestia Win\\caelestia-shell.exe\"");
+        assert_eq!(quote_command(&quoted), quoted);
         assert_eq!(
             unquote_command(&quoted),
             r"C:\Program Files\Caelestia Win\caelestia-shell.exe"
@@ -365,5 +862,257 @@ mod tests {
         assert!(!is_startup_disabled_by_windows(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(is_startup_disabled_by_windows(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(is_startup_disabled_by_windows(&[0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_cli_startup_actions() {
+        assert_eq!(parse_cli_action(&args(&[])), None);
+        assert_eq!(parse_cli_action(&args(&["--no-appbar", "--toggle"])), None);
+        assert_eq!(parse_cli_action(&args(&["--fast"])), None);
+        assert_eq!(parse_cli_action(&args(&["--task-scheduler"])), None);
+
+        assert_eq!(
+            parse_cli_action(&args(&["--install-startup"])),
+            Some(Ok(CliAction::Install(StartupMethod::RunKey)))
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["--install-startup", "--fast"])),
+            Some(Ok(CliAction::Install(StartupMethod::TaskScheduler)))
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["--install-startup", "--task-scheduler"])),
+            Some(Ok(CliAction::Install(StartupMethod::TaskScheduler)))
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["--fast", "--install-startup"])),
+            Some(Ok(CliAction::Install(StartupMethod::TaskScheduler)))
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["--uninstall-startup"])),
+            Some(Ok(CliAction::Uninstall))
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["--startup-status"])),
+            Some(Ok(CliAction::Status))
+        );
+
+        assert!(matches!(
+            parse_cli_action(&args(&["--install-startup", "--uninstall-startup"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--install-startup", "--startup-status"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--uninstall-startup", "--startup-status"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--uninstall-startup", "--fast"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--uninstall-startup", "--task-scheduler"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--startup-status", "--fast"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--startup-status", "--task-scheduler"])),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn resolves_status_precedence_and_helpers() {
+        let task_exe = r"C:\Apps\Task\caelestia-shell.exe".to_string();
+        let run_exe = r"C:\Apps\Run\caelestia-shell.exe".to_string();
+
+        let status = resolve_status(Some((task_exe.clone(), true)), None);
+        assert_eq!(
+            status,
+            StartupStatus::Enabled {
+                target: task_exe.clone(),
+                method: StartupMethod::TaskScheduler,
+            }
+        );
+        assert!(status.is_enabled() && status.is_fast());
+
+        let status = resolve_status(None, Some((run_exe.clone(), true)));
+        assert_eq!(
+            status,
+            StartupStatus::Enabled {
+                target: run_exe.clone(),
+                method: StartupMethod::RunKey,
+            }
+        );
+        assert!(status.is_enabled() && !status.is_fast());
+
+        let status = resolve_status(Some((task_exe.clone(), false)), Some((run_exe.clone(), false)));
+        assert_eq!(
+            status,
+            StartupStatus::DisabledByWindows {
+                target: task_exe.clone(),
+                method: StartupMethod::TaskScheduler,
+            }
+        );
+        assert!(!status.is_enabled() && status.is_fast());
+
+        let status = resolve_status(Some((task_exe.clone(), true)), Some((run_exe.clone(), true)));
+        assert_eq!(
+            status,
+            StartupStatus::Enabled {
+                target: task_exe.clone(),
+                method: StartupMethod::TaskScheduler,
+            }
+        );
+        assert!(status.is_enabled());
+        assert_eq!(status.method(), Some(StartupMethod::TaskScheduler));
+        assert!(status.is_fast());
+
+        let status = resolve_status(Some((task_exe.clone(), true)), Some((run_exe.clone(), false)));
+        assert_eq!(
+            status,
+            StartupStatus::Enabled {
+                target: task_exe.clone(),
+                method: StartupMethod::TaskScheduler,
+            }
+        );
+        assert!(status.is_enabled());
+        assert!(status.is_fast());
+
+        let status = resolve_status(Some((task_exe.clone(), false)), Some((run_exe.clone(), true)));
+        assert_eq!(
+            status,
+            StartupStatus::Enabled {
+                target: run_exe.clone(),
+                method: StartupMethod::RunKey,
+            }
+        );
+        assert!(status.is_enabled());
+        assert_eq!(status.method(), Some(StartupMethod::RunKey));
+        assert!(!status.is_fast());
+
+        let status = resolve_status(Some((task_exe.clone(), false)), None);
+        assert_eq!(
+            status,
+            StartupStatus::DisabledByWindows {
+                target: task_exe,
+                method: StartupMethod::TaskScheduler,
+            }
+        );
+        assert!(!status.is_enabled());
+        assert_eq!(status.method(), Some(StartupMethod::TaskScheduler));
+        assert!(status.is_fast());
+
+        let status = resolve_status(None, Some((run_exe.clone(), false)));
+        assert_eq!(
+            status,
+            StartupStatus::DisabledByWindows {
+                target: run_exe,
+                method: StartupMethod::RunKey,
+            }
+        );
+        assert!(!status.is_enabled());
+        assert_eq!(status.method(), Some(StartupMethod::RunKey));
+        assert!(!status.is_fast());
+
+        let status = resolve_status(None, None);
+        assert_eq!(status, StartupStatus::Disabled);
+        assert!(!status.is_enabled());
+        assert_eq!(status.method(), None);
+        assert!(!status.is_fast());
+    }
+
+    #[test]
+    fn builds_task_helpers_and_matches_not_found_hresults() {
+        use windows::Win32::Foundation::{E_ACCESSDENIED, S_OK};
+
+        assert_eq!(
+            task_name_for_sid("S-1-5-21-123-456-789-1001"),
+            "Caelestia Win - S-1-5-21-123-456-789-1001"
+        );
+        assert_eq!(
+            working_dir_for_exe(r"C:\Program Files\Caelestia Win\caelestia-shell.exe"),
+            Some(r"C:\Program Files\Caelestia Win".to_string())
+        );
+        assert_eq!(
+            working_dir_for_exe(r"C:\Tools\caelestia-shell.exe"),
+            Some(r"C:\Tools".to_string())
+        );
+        assert_eq!(
+            working_dir_for_exe(r"C:\caelestia-shell.exe"),
+            Some(r"C:\".to_string())
+        );
+        assert_eq!(
+            working_dir_for_exe(r"\\server\share\caelestia-shell.exe"),
+            Some(r"\\server\share\".to_string())
+        );
+        assert_eq!(
+            working_dir_for_exe(r"\\server\share\Apps\caelestia-shell.exe"),
+            Some(r"\\server\share\Apps".to_string())
+        );
+        assert_eq!(working_dir_for_exe("caelestia-shell.exe"), None);
+        assert_eq!(working_dir_for_exe(""), None);
+
+        assert!(is_task_not_found_hr(ERROR_FILE_NOT_FOUND.to_hresult()));
+        assert!(is_task_not_found_hr(ERROR_PATH_NOT_FOUND.to_hresult()));
+        assert!(!is_task_not_found_hr(E_ACCESSDENIED));
+        assert!(!is_task_not_found_hr(S_OK));
+    }
+
+    #[test]
+    #[ignore = "registers and deletes a temporary Windows Task Scheduler task"]
+    fn task_scheduler_round_trip_with_spaces() {
+        struct TaskCleanup(String);
+        impl Drop for TaskCleanup {
+            fn drop(&mut self) {
+                let _ = delete_scheduled_task_named(&self.0);
+            }
+        }
+
+        let sid = current_user_sid().expect("current user SID");
+        let task_name = format!("Caelestia Win Test - {sid} - {}", std::process::id());
+        let _cleanup = TaskCleanup(task_name.clone());
+        let exe_path = r"C:\Program Files\Caelestia Win Test\caelestia-shell.exe";
+
+        register_scheduled_task_named(&task_name, &sid, exe_path)
+            .expect("register temporary Task Scheduler task");
+        assert_eq!(
+            read_scheduled_task_named(&task_name).expect("read registered task"),
+            Some((exe_path.to_string(), true))
+        );
+
+        // Verify disabling the task in Task Scheduler surfaces as enabled=false.
+        with_task_service(|service| unsafe {
+            let folder = service
+                .GetFolder(&BSTR::from(TASK_FOLDER_ROOT))
+                .map_err(|e| e.to_string())?;
+            let task = folder
+                .GetTask(&BSTR::from(&task_name))
+                .map_err(|e| e.to_string())?;
+            task.SetEnabled(VARIANT_FALSE).map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .expect("disable temporary task");
+        assert_eq!(
+            read_scheduled_task_named(&task_name).expect("read disabled task"),
+            Some((exe_path.to_string(), false))
+        );
+
+        delete_scheduled_task_named(&task_name).expect("delete temporary Task Scheduler task");
+        assert_eq!(
+            read_scheduled_task_named(&task_name).expect("read deleted task"),
+            None
+        );
+        delete_scheduled_task_named(&task_name)
+            .expect("deleting missing task should be idempotent");
     }
 }

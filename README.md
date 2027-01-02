@@ -80,9 +80,17 @@ Turn on **Start with Windows** in Settings (**Behavior → Interaction & Startup
 .\caelestia-shell.exe --startup-status
 ```
 
-Caelestia registers a per-user Windows Startup entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) so it launches at sign-in at normal priority, including on battery, and appears in Task Manager's Startup apps. It leaves other bars and their startup settings alone. Enable it again if you move the folder.
+By default, Caelestia registers a per-user Windows Startup entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) so it launches at sign-in at normal priority, including on battery, and appears in Task Manager's Startup apps. Windows may delay `Run` entries behind Explorer.
 
-To disable automatic startup, turn off the switch in Settings or run `.\caelestia-shell.exe --uninstall-startup`. This leaves the current session running. (If you upgraded from v0.2.0 or earlier and previously ran `install-startup.ps1`, you can also delete the old `Caelestia Win - ...` task in Task Scheduler.)
+For immediate sign-in launch, enable **Fast sign-in startup** in Settings (**Behavior → Interaction & Startup**) or pass `--fast` (alias `--task-scheduler`):
+
+```powershell
+.\caelestia-shell.exe --install-startup --fast
+```
+
+This registers a per-user Task Scheduler logon task directly via COM (no script, no admin) that launches alongside Explorer at normal priority and on battery, and does not appear in Task Manager's Startup apps. Both modes leave other bars and their startup settings alone. Enable startup again if you move the folder.
+
+To disable automatic startup, turn off the switch in Settings or run `.\caelestia-shell.exe --uninstall-startup`. This leaves the current session running and removes both the Task Scheduler task (including any older `Caelestia Win - ...` task) and the `HKCU\...\Run` entry.
 
 ## Controls
 
