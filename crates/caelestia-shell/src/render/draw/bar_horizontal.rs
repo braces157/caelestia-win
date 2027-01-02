@@ -1528,6 +1528,7 @@ mod tests {
 
         let audio = AudioState {
             apps: None,
+            apps_first: 0,
             volume: 0.65,
             muted: false,
             mic_volume: 0.8,

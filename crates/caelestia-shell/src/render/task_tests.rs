@@ -416,6 +416,32 @@ fn the_sound_popup_gives_every_app_its_own_controls() -> Result<()> {
 }
 
 #[test]
+fn scrolling_the_sound_popup_reaches_every_app() -> Result<()> {
+    let palette = M3DarkPalette::caelestia_default();
+    let (config, mut base, tasks) = (ShellConfig::default(), Base::default(), TaskbarState::default());
+    let apps = |n: usize| Some((0..n).map(|i| AudioApp { key: format!("app{i}"), name: format!("App {i}"), playing: true, ..Default::default() }).collect());
+    base.1 = AudioState { apps: apps(12), ..Default::default() };
+    let (w, h) = popout_size(PopoutKind::Audio, PopoutContent { audio_apps: audio_app_rows(&base.1), ..Default::default() });
+    let mut seen = std::collections::BTreeSet::new();
+    assert!(!scroll_audio_apps(&mut base.1, -1));
+    loop {
+        let mut hits = Vec::new();
+        with_target(w, h, &format!("sound_scrolled_{}.png", base.1.apps_first), |dc, fonts| draw_popout_panel(
+            dc, POINT::default(), fonts, &RenderCache::default(), &snapshot(&config, &palette, &tasks, &base), PopoutKind::Audio, w, h, 1., None, 1.,
+            Hover::default(), &mut hits,
+        ))?;
+        let keys: Vec<_> = hits.iter().filter_map(|hit| match &hit.action { PanelClickAction::AppSetVolume(key) => Some(key.clone()), _ => None }).collect();
+        assert_eq!(keys.len(), 8);
+        seen.extend(keys);
+        if !scroll_audio_apps(&mut base.1, 1) { break; }
+    }
+    assert_eq!((seen.len(), base.1.apps_first), (12, 4));
+    base.1.apps = apps(3);
+    assert!(scroll_audio_apps(&mut base.1, 0) && base.1.apps_first == 0, "fewer apps pull the list back");
+    Ok(())
+}
+
+#[test]
 fn every_linux_logo_has_ink_in_the_middle_of_its_box() -> Result<()> {
     use caelestia_core::config::LogoStyle;
     let palette = M3DarkPalette::caelestia_default();

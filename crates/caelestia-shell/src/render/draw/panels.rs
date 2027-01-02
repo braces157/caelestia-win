@@ -88,6 +88,13 @@ pub fn audio_app_rows(audio: &AudioState) -> usize {
     audio.apps.as_ref().map_or(0, |apps| apps.len().clamp(1, APP_ROWS))
 }
 
+/// Scrolls the list of app volumes, or with 0 keeps it in range. Returns whether it moved.
+pub fn scroll_audio_apps(audio: &mut AudioState, by: isize) -> bool {
+    let last = audio.apps.as_ref().map_or(0, |apps| apps.len().saturating_sub(APP_ROWS));
+    let first = audio.apps_first.saturating_add_signed(by).min(last);
+    std::mem::replace(&mut audio.apps_first, first) != first
+}
+
 pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
     match kind {
         PopoutKind::ActiveWindow => match content.preview_aspect {
@@ -372,7 +379,7 @@ impl<'a> Panel<'a> {
         self.fill(row, 13., p.surface_container_high.with_alpha(if open { 1. } else { 0.55 }))?;
         self.fill(row, 13., p.primary.with_alpha(0.16 * hover.at(hits.len())))?;
         self.icon(r(row.x + 12., row.y, 20., row.h), "tune", 17., p.primary)?;
-        self.text(r(row.x + 42., row.y, row.w - 84., row.h), "App volumes", 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        self.text(r(row.x + 42., row.y, row.w - 170., row.h), "App volumes", 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
         self.icon(r(row.right() - 34., row.y, 24., row.h), if open { "expand_less" } else { "expand_more" }, 18., p.on_surface_variant)?;
         hits.push(PanelHitRegion { rect: self.px(row), action: PanelClickAction::AudioApps });
         let Some(apps) = &audio.apps else { return Ok(()) };
@@ -380,13 +387,14 @@ impl<'a> Panel<'a> {
         if apps.is_empty() {
             return self.text(r(20., top, w - 40., APP_ROW - 6.), "No app is using sound", 12.5, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, false);
         }
-        // With more apps than fit, those that play come first.
+        // With more apps than fit, those that play come first and the wheel reaches the rest.
         let mut shown: Vec<&AudioApp> = apps.iter().collect();
         if shown.len() > APP_ROWS {
             shown.sort_by_key(|app| !app.playing);
-            shown.truncate(APP_ROWS);
+            let range = stack_fmt!(24, "{}-{} of {}", audio.apps_first + 1, (audio.apps_first + APP_ROWS).min(apps.len()), apps.len());
+            self.text(r(row.right() - 124., row.y, 84., row.h), range.as_str(), 11.5, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
         }
-        for (i, app) in shown.into_iter().enumerate() {
+        for (i, app) in shown.into_iter().skip(audio.apps_first).take(APP_ROWS).enumerate() {
             let y = top + i as f32 * APP_ROW;
             let tint = if app.muted { p.error } else if app.playing { p.primary } else { p.on_surface_variant };
             let button = r(18., y + 4., 36., 36.);

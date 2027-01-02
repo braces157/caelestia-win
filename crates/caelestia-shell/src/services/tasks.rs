@@ -434,9 +434,13 @@ fn resolve_path(target: &str) -> String {
     newest().map_or_else(|| target.to_string(), |p| p.to_string_lossy().into_owned())
 }
 
+fn is_shortcut(target: &str) -> bool {
+    target.to_lowercase().ends_with(".lnk")
+}
+
 pub(crate) fn target_icon(target: &str) -> Option<(u32, u32, Vec<u8>)> {
     let path = resolve_path(target);
-    if !path.starts_with(APPS_FOLDER) {
+    if !path.starts_with(APPS_FOLDER) && !is_shortcut(&path) {
         let mut wide = [0u16; 260];
         let text: Vec<u16> = path.encode_utf16().collect();
         if text.len() < wide.len() {
@@ -552,7 +556,8 @@ pub fn launch(target: &str) {
     let _ = std::thread::Builder::new().name("task-launch".into()).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let path = resolve_path(&target);
-        let folder = (!path.starts_with(APPS_FOLDER))
+        // A shortcut names its own folder.
+        let folder = (!path.starts_with(APPS_FOLDER) && !is_shortcut(&path))
             .then(|| std::path::Path::new(&path).parent().map(|p| HSTRING::from(p.as_os_str())))
             .flatten()
             .unwrap_or_default();
@@ -601,10 +606,14 @@ pub fn windows_taskbar_pins() -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut links: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
     links.sort();
-    links.iter().filter_map(|link| link_target(link)).collect()
+    let kept = crate::services::config_watch::config_dir().join("pins");
+    links.iter().filter_map(|link| link_target(link, &kept)).collect()
 }
 
-fn link_target(link: &std::path::Path) -> Option<String> {
+/// What to start for a pinned shortcut: its program, or a copy of the shortcut in
+/// `kept` when it passes arguments, such as a browser profile or a web app.
+/// Windows deletes the original when the app is unpinned there.
+fn link_target(link: &std::path::Path, kept: &std::path::Path) -> Option<String> {
     unsafe {
         let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         shell.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(link.as_os_str()), STGM_READ).ok()?;
@@ -616,7 +625,18 @@ fn link_target(link: &std::path::Path) -> Option<String> {
         if path.is_empty() && link.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("File Explorer")) {
             return Some(format!(r"{}\explorer.exe", std::env::var("SystemRoot").ok()?));
         }
-        (path.to_lowercase().ends_with(".exe") && std::path::Path::new(&path).is_file()).then_some(path)
+        if !path.to_lowercase().ends_with(".exe") || !std::path::Path::new(&path).is_file() {
+            return None;
+        }
+        // Long enough for any command line, as a cut one would start something else.
+        let mut arguments = vec![0u16; 32768];
+        shell.GetArguments(&mut arguments).ok()?;
+        if arguments[0] == 0 {
+            return Some(path);
+        }
+        let copy = kept.join(link.file_name()?);
+        std::fs::create_dir_all(kept).and_then(|()| std::fs::copy(link, &copy)).ok()?;
+        Some(copy.to_string_lossy().into_owned())
     }
 }
 
@@ -659,6 +679,34 @@ mod tests {
         assert_eq!(split(r#""C:\My App\x.exe" -v"#), r"C:\My App\x.exe|-v");
         assert_eq!(split("cmd"), "cmd|");
         assert_eq!(split(r"C:\Program Files"), r"C:\Program Files|");
+    }
+
+    #[test]
+    fn a_shortcut_with_arguments_is_kept_whole() {
+        let base = std::env::temp_dir().join(format!("caelestia-links-{}", std::process::id()));
+        let kept = base.join("pins");
+        std::fs::create_dir_all(&base).unwrap();
+        let program = std::env::current_exe().unwrap();
+        let make = |name: &str, arguments: &str| unsafe {
+            let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            shell.SetPath(&HSTRING::from(program.as_os_str())).unwrap();
+            shell.SetArguments(&HSTRING::from(arguments)).unwrap();
+            let link = base.join(name);
+            shell.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(link.as_os_str()), true).unwrap();
+            link
+        };
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let plain = link_target(&make("Plain.lnk", ""), &kept).unwrap();
+        assert_eq!(std::fs::canonicalize(plain).unwrap(), std::fs::canonicalize(&program).unwrap());
+        assert!(!kept.exists());
+        let (work, home) = (make("Work.lnk", "--profile=work"), make("Home.lnk", "--profile=home"));
+        let pins = [link_target(&work, &kept).unwrap(), link_target(&home, &kept).unwrap()];
+        assert!(!caelestia_core::tasks::same_app(&pins[0], &pins[1]), "two profiles are two pins");
+        // Unpinned in Windows, which takes the original away.
+        std::fs::remove_file(work).unwrap();
+        assert!(std::path::Path::new(&pins[0]).is_file());
+        assert!(target_icon(&pins[0]).is_some());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

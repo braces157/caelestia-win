@@ -1808,7 +1808,7 @@ mod media_scene;
 mod playback;
 pub use playback::PlaybackMotion;
 pub use panels::{
-    audio_app_rows,
+    audio_app_rows, scroll_audio_apps,
     bluetooth_rows, notification_max_scroll, notification_panel_height, popout_size, wifi_rows, Hover, PopoutContent,
 };
 

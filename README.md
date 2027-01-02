@@ -115,7 +115,7 @@ To disable automatic startup, turn off the switch in Settings or run `.\caelesti
 | Change volume | Scroll on the upper half (vertical bar) or left half (horizontal bar), outside workspaces |
 | Mute or unmute | Right-click the speaker icon |
 | Change display brightness | Scroll on the lower half (vertical bar) or right half (horizontal bar), on supported displays |
-| Set the volume of one app | Hover or click the speaker icon and open **App volumes**. Click an app's icon to mute it |
+| Set the volume of one app | Hover or click the speaker icon and open **App volumes**. Click an app's icon to mute it. Scroll when there are more than eight |
 | Choose speakers or headphones | Hover or click the speaker icon and pick a device |
 | Jump within a song | Click the arc around the cover, or the progress bar on the Media page |
 | Read the whole song | Click the lyrics on the Media page; click a line to jump to it |
@@ -230,7 +230,7 @@ clock_action = "dashboard"     # dashboard | calendar (a popup of its own)
 - Joined popups that reach the end of the bar grow out of the screen edge as well.
 - **Badges** count waiting Windows notifications per app, or the number an app puts in its title, such as `(3) Discord`. Apps that flash their taskbar button hop and bring back a hidden bar.
 - **Icon position** puts app icons on the left (or top) or in the center by moving `"tasks"` between the gaps in `modules`.
-- **Import Windows taskbar pins** copies desktop apps. Pin Store apps from their button instead.
+- **Import Windows taskbar pins** copies desktop apps. Pin Store apps from their button instead. A shortcut that passes arguments, such as a browser profile or a web app, is kept as its own pin. Its windows get a button beside it, because they belong to the program behind it.
 - Compact bars (`DISPLAY2` by default) use `compact_modules`. Turn on **Also on compact bars**, or add `"tasks"` there, for app buttons on that screen.
 - **Hide the Windows taskbar** hides it on every screen without closing Explorer. It returns with its old auto-hide setting when the bar is turned off or exits. A small guard process also restores it after a crash. If it ever stays hidden, start Caelestia and turn the option off, or restart `explorer.exe`.
 

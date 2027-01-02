@@ -780,6 +780,16 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                 } else {
                     // Counts as a look, or a player that stopped answering would be asked nonstop.
                     cover_changed |= cover.offer(None, std::time::Instant::now(), |_| None);
+                    if st.refresh {
+                        // This blanks the track, so the next look that works has to send it again.
+                        cover_changed = true;
+                    } else {
+                        // Only the cover was wanted: the shell keeps the track it shows.
+                        news = false;
+                        if st.timeline {
+                            worker::publish(Update::Timeline(read_timeline(s, rate)), &mut sent_art, &mut write_buf);
+                        }
+                    }
                     MediaState {
                         sessions: st.current_sessions.clone(),
                         ..Default::default()

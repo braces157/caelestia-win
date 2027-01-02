@@ -71,11 +71,11 @@ fn rows(streams: impl Iterator<Item = (String, String, f32, bool, bool)>) -> Vec
 }
 
 impl AppVolumes {
-    /// Lists the apps that have a stream on any active playback device.
-    pub fn list(&mut self, enumerator: &IMMDeviceEnumerator) -> Vec<AudioApp> {
+    /// Finds the streams there are right now on any active playback device.
+    pub fn refresh(&mut self, enumerator: &IMMDeviceEnumerator) {
         self.sessions.clear();
         unsafe {
-            let Ok(devices) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return Vec::new() };
+            let Ok(devices) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return };
             for i in 0..devices.GetCount().unwrap_or(0) {
                 let sessions = devices.Item(i)
                     .and_then(|device| device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None))
@@ -88,6 +88,11 @@ impl AppVolumes {
                 }
             }
         }
+    }
+
+    /// Lists the apps that have a stream.
+    pub fn list(&mut self, enumerator: &IMMDeviceEnumerator) -> Vec<AudioApp> {
+        self.refresh(enumerator);
         let mut apps = rows(self.sessions.iter().map(|s| (s.key.clone(), s.path.clone(), s.level, s.muted, s.playing)));
         for app in apps.iter_mut().filter(|app| !app.path.is_empty()) {
             app.icon = self.icons.entry(app.key.clone())

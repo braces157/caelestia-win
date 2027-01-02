@@ -123,8 +123,20 @@ impl TaskbarState {
     pub fn item_on(&self, id: &str, device: Option<&str>) -> Option<Cow<'_, TaskItem>> {
         let item = self.item(id)?;
         let Some(device) = device else { return Some(Cow::Borrowed(item)) };
-        let item = item.on(device);
-        (item.pinned || !item.windows.is_empty()).then_some(Cow::Owned(item))
+        self.shown_on(item, device).map(Cow::Owned)
+    }
+
+    /// The button with its windows on `device`, if the bar there has it. A pinned app
+    /// without windows there keeps one button to start it, even when every window has its own.
+    fn shown_on(&self, item: &TaskItem, device: &str) -> Option<TaskItem> {
+        let local = item.on(device);
+        if !local.windows.is_empty() {
+            return Some(local);
+        }
+        let mut same = self.items.iter().filter(|other| other.id == item.id || same_app(&other.target, &item.target));
+        let first = same.clone().next().is_some_and(|other| other.id == item.id);
+        let runs_here = same.any(|other| other.windows.iter().any(|w| w.monitor == device));
+        (item.pinned && first && !runs_here).then_some(local)
     }
 
     pub fn popout_item(&self) -> Option<Cow<'_, TaskItem>> {
@@ -167,8 +179,7 @@ impl TaskbarState {
         let all = !cfg.this_monitor_only;
         self.items
             .iter()
-            .map(move |item| if all { Cow::Borrowed(item) } else { Cow::Owned(item.on(device)) })
-            .filter(move |item| all || item.pinned || !item.windows.is_empty())
+            .filter_map(move |item| if all { Some(Cow::Borrowed(item)) } else { self.shown_on(item, device).map(Cow::Owned) })
     }
 }
 
@@ -209,7 +220,7 @@ pub fn target_name(target: &str) -> String {
         package.rsplit('.').next().unwrap_or(package)
     } else {
         let file = target.rsplit('\\').next().unwrap_or(target);
-        file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file)
+        [".exe", ".EXE", ".lnk"].iter().find_map(|end| file.strip_suffix(end)).unwrap_or(file)
     };
     let leaf = leaf.strip_prefix("Windows").filter(|rest| !rest.is_empty()).unwrap_or(leaf);
     let mut chars = leaf.chars();
@@ -365,6 +376,8 @@ pub fn bar_changed(old: &[TaskItem], new: &[TaskItem], titles: bool) -> bool {
     old.len() != new.len()
         || old.iter().zip(new).any(|(a, b)| {
             a.id != b.id
+                // A bar for one monitor may only have the button because of its pin.
+                || a.pinned != b.pinned
                 || a.windows.len() != b.windows.len()
                 || a.focused() != b.focused()
                 || icon(a) != icon(b)
@@ -492,6 +505,34 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_app_keeps_one_empty_button_on_a_monitor_without_its_windows() {
+        let on = |hwnd, monitor: &str| TaskWindow { monitor: monitor.into(), ..win(hwnd, CODE) };
+        let mut c = cfg(&[CODE], false);
+        c.this_monitor_only = true;
+        let shown = |windows: &[TaskWindow], device: &str| {
+            let state = TaskbarState { items: build_items(windows, &c, &HashMap::new()), ..Default::default() };
+            let bar: Vec<_> = state.on_monitor(device, &c).map(|i| (i.id.clone(), i.windows.len())).collect();
+            let popups = state.items.iter().filter(|i| state.item_on(&i.id, Some(device)).is_some()).count();
+            assert_eq!(popups, bar.len(), "popups and clicks know the same buttons");
+            bar.into_iter().map(|(_, windows)| windows).collect::<Vec<_>>()
+        };
+        let away = [on(1, "D2"), on(2, "D2"), on(3, "D2")];
+        assert_eq!(shown(&away, "D1"), [0]);
+        assert_eq!(shown(&away, "D2"), [1, 1, 1]);
+        // The pin's own window is away, but another one is here.
+        assert_eq!(shown(&[on(1, "D2"), on(2, "D1")], "D1"), [1]);
+    }
+
+    #[test]
+    fn unpinning_redraws_bars_that_only_had_the_pin() {
+        let windows = [win(1, CODE)];
+        let build = |pins: &[&str]| build_items(&windows, &cfg(pins, true), &HashMap::new());
+        let (pinned, unpinned) = (build(&[&CODE.to_lowercase()]), build(&[]));
+        assert_eq!(pinned[0].id, unpinned[0].id);
+        assert!(bar_changed(&pinned, &unpinned, false));
+    }
+
+    #[test]
     fn more_apps_than_can_be_remembered_stay_in_place() {
         let paths: Vec<String> = (0..MAX_ORDER + 1).map(|i| format!(r"C:\p\app{i}.exe")).collect();
         let mut c = cfg(&paths.iter().map(String::as_str).collect::<Vec<_>>(), true);
@@ -614,5 +655,6 @@ mod tests {
     fn names_are_readable() {
         assert_eq!(target_name(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), "Calculator");
         assert_eq!(target_name(r"C:\Windows\explorer.exe"), "Explorer");
+        assert_eq!(target_name(r"C:\pins\Work mail.lnk"), "Work mail");
     }
 }

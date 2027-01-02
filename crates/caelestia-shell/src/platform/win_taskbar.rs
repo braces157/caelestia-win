@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, IsWindowVisible, ShowWindowAsync, SW_HIDE, SW_SHOWNA,
 };
 
+use crate::platform::appbar::explorer_shell_responsive;
 use crate::services::config_watch::config_dir;
 use crate::services::tray::find_explorer_tray;
 
@@ -111,25 +112,27 @@ fn appbar_state(set: Option<u32>) -> u32 {
 }
 
 /// Hides every Explorer taskbar. Call it while our tray proxy is stopped, so
-/// the shell message reaches Explorer.
-pub fn hide() {
-    if taskbars().is_empty() {
-        return; // Explorer is still starting; registering the AppBars tries again.
+/// the shell message reaches Explorer. Returns false when Explorer is not ready
+/// and it is worth trying again later.
+pub fn hide() -> bool {
+    // A hung Explorer would block the shell messages, and could not tell the original state.
+    if taskbars().is_empty() || !explorer_shell_responsive() {
+        return false;
     }
-    let Some(_lock) = RecordLock::take() else { return };
+    let Some(_lock) = RecordLock::take() else { return false };
     // A marker left by a crash holds the real original state; keep it.
     let marker = read_marker();
     let original = marker.map_or_else(|| appbar_state(None), |(_, state)| state);
     let record = (std::process::id(), original);
     if marker != Some(record) && write_marker(&marker_path(), record).is_err() {
-        return; // Without a record there would be no safe way back.
+        return true; // Without a record there would be no safe way back.
     }
     if !GUARDED.load(Ordering::Acquire) {
         let guard = std::env::current_exe()
             .and_then(|exe| std::process::Command::new(exe).args([GUARD_FLAG, &std::process::id().to_string()]).spawn());
         if guard.is_err() {
             let _ = std::fs::remove_file(marker_path());
-            return;
+            return true;
         }
         GUARDED.store(true, Ordering::Release);
     }
@@ -137,6 +140,7 @@ pub fn hide() {
     // Auto-hide gives its strip of the work area back.
     appbar_state(Some(original | ABS_AUTOHIDE));
     reassert();
+    true
 }
 
 /// Explorer shows its taskbar again for some events; hide it once more.
@@ -157,19 +161,20 @@ pub fn is_hidden() -> bool {
     HIDDEN.load(Ordering::Acquire)
 }
 
-/// Puts the taskbar back as it was, if this or an earlier run hid it.
-pub fn restore() {
+/// Puts the taskbar back as it was, if this or an earlier run hid it. Returns
+/// false when that has to be tried again.
+pub fn restore() -> bool {
     HIDDEN.store(false, Ordering::Release);
-    restore_for(None);
+    restore_for(None)
 }
 
 /// Restores what `owner` hid, or whoever did for `None`. Returns false when that
-/// has to wait for Explorer to have a taskbar.
+/// has to wait for Explorer to have a taskbar and to answer.
 fn restore_for(owner: Option<u32>) -> bool {
     let Some(_lock) = RecordLock::take() else { return false };
     let Some((_, original)) = read_marker().filter(|(by, _)| owner.is_none_or(|owner| owner == *by)) else { return true };
     let bars = taskbars();
-    if bars.is_empty() {
+    if bars.is_empty() || !explorer_shell_responsive() {
         return false; // Keep the marker until there is a taskbar to restore.
     }
     for hwnd in bars {

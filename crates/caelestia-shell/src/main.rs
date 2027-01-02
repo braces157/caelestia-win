@@ -76,7 +76,7 @@ use caelestia_core::tasks::{
 use crate::event_bus::{EventBus, EventSender};
 use crate::platform::win_key::{self, WinKey};
 use crate::platform::{file_drop, win_taskbar};
-use crate::platform::appbar::{init_appbar_class, FrameAppBars};
+use crate::platform::appbar::{explorer_shell_responsive, init_appbar_class, FrameAppBars};
 use crate::platform::control::{
     handle_cli_control, notify_running_instance_wake, ControlHost,
 };
@@ -91,7 +91,7 @@ use crate::render::compositor::{is_device_lost_err, AttachedPanel, DockMotion, G
 use crate::render::dashboard::{Dashboard, SETTINGS_TAB};
 use crate::render::draw::{
     bar_visualizer::{self, VizAnimState},
-    bluetooth_rows, notification_max_scroll, notification_panel_height, audio_app_rows, paint_dock_icon, DockLook, wifi_rows, SPECTRUM_BANDS,
+    bluetooth_rows, notification_max_scroll, notification_panel_height, audio_app_rows, scroll_audio_apps, paint_dock_icon, DockLook, wifi_rows, SPECTRUM_BANDS,
     RenderCache, PlaybackMotion, audio_bar_key, draw_bar_for_position, draw_dashboard_panel,
     draw_calendar_panel, draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel,
     settings_hub::{draw_settings_hub, SettingsHubState},
@@ -1703,6 +1703,8 @@ impl MonitorHost {
 // ============================================================================
 
 const APPBAR_SETTLE: Duration = Duration::from_secs(1);
+/// Pause before hiding or restoring the Windows taskbar again while Explorer does not answer.
+const TASKBAR_RETRY: Duration = Duration::from_secs(5);
 const FULLSCREEN_SETTLE: Duration = Duration::from_millis(200);
 const FULLSCREEN_EXIT_DEBOUNCE: Duration = Duration::from_millis(200);
 const FULLSCREEN_FALLBACK_RECHECK: Duration = Duration::from_secs(2);
@@ -1877,6 +1879,8 @@ struct ShellApp {
     last_bar_media_frame: Instant,
     last_settings_viz_frame: Instant,
     gpu_trim_at: Option<Instant>,
+    /// Explorer was not ready to hide or restore its taskbar.
+    taskbar_retry_at: Option<Instant>,
     any_mod_flags: ModuleFlags,
     viz_animating: bool,
     preview_pending_hwnd: Arc<AtomicU64>,
@@ -2031,6 +2035,7 @@ impl ShellApp {
             last_bar_media_frame: Instant::now(),
             last_settings_viz_frame: Instant::now(),
             gpu_trim_at: Some(Instant::now() + GPU_TRIM_DELAY),
+            taskbar_retry_at: None,
             any_mod_flags: ModuleFlags::default(),
             viz_animating: false,
             preview_pending_hwnd: Arc::new(AtomicU64::new(0)),
@@ -2162,12 +2167,7 @@ impl ShellApp {
         self.pending_monitor_rebuild = false;
         self.pending_appbar_check = false;
         self.appbar_check = None;
-        // Our tray proxy is stopped here, so shell messages reach Explorer.
-        if self.hides_windows_taskbar() {
-            win_taskbar::hide();
-        } else {
-            win_taskbar::restore();
-        }
+        self.sync_windows_taskbar();
         if !self.bar_enabled {
             return Ok(());
         }
@@ -2216,6 +2216,28 @@ impl ShellApp {
         self.bar_enabled && self.register_appbars && self.config.taskbar.hide_windows_taskbar
     }
 
+    /// Hides or restores the Windows taskbar as set, now or once Explorer is ready.
+    /// Our tray proxy must be stopped, so shell messages reach Explorer.
+    fn sync_windows_taskbar(&mut self) {
+        let done = if self.hides_windows_taskbar() { win_taskbar::hide() } else { win_taskbar::restore() };
+        self.taskbar_retry_at = (!done).then(|| Instant::now() + TASKBAR_RETRY);
+    }
+
+    fn retry_windows_taskbar(&mut self) {
+        self.taskbar_retry_at = Some(Instant::now() + TASKBAR_RETRY);
+        // Asked first, so the tray icons are left alone while Explorer is away.
+        if !explorer_shell_responsive() {
+            return;
+        }
+        let tray = is_tray_service_active();
+        if stop_tray_service() {
+            self.sync_windows_taskbar();
+            if tray {
+                spawn_tray_service(self.bus.sender());
+            }
+        }
+    }
+
     fn schedule_appbar_check(&mut self) {
         if self.bar_enabled && self.register_appbars && !self.pending_appbar_check {
             self.appbar_check.get_or_insert_with(|| Instant::now() + APPBAR_SETTLE);
@@ -2256,7 +2278,7 @@ impl ShellApp {
         if explorer_tray_ready() && stop_tray_service() {
             // At sign-in Explorer had no taskbar yet when the bar was created.
             if hide_taskbar {
-                win_taskbar::hide();
+                self.taskbar_retry_at = (!win_taskbar::hide()).then(|| Instant::now() + TASKBAR_RETRY);
             }
             let bar_pos = self.config.bar.bar_position();
             for h in missing {
@@ -2310,7 +2332,7 @@ impl ShellApp {
             self.input_reveal_failures = 0;
             self.device_recovery_retry_at = None;
             self.destroy_hosts();
-            win_taskbar::restore();
+            self.sync_windows_taskbar();
             cancel_pending_tray_start();
             mark_cached_icons_stale();
             self.sync_spectrum();
@@ -2672,6 +2694,10 @@ impl ShellApp {
         let old = std::mem::replace(&mut self.config, next);
         if old.taskbar != self.config.taskbar {
             self.rebuild_tasks();
+        }
+        if old.taskbar.this_monitor_only != self.config.taskbar.this_monitor_only {
+            // An open popup, and its "Close all", would keep to the windows it was opened for.
+            self.close_task_popups();
         }
         if old.media.preferred_players != self.config.media.preferred_players {
             self.media_ctl.set_preferred_players(self.config.media.preferred_players.clone());
@@ -3520,7 +3546,9 @@ impl ShellApp {
                 set_fullscreen_active(self.any_fullscreen());
                 if was_fullscreen { self.flush_after_fullscreen(); }
             }
-            ShellEvent::AudioUpdated { state, show_osd } => {
+            ShellEvent::AudioUpdated { mut state, show_osd } => {
+                state.apps_first = self.audio.apps_first;
+                scroll_audio_apps(&mut state, 0);
                 let bar_changed = audio_bar_key(&self.audio) != audio_bar_key(&state);
                 let changed = self.audio != state;
                 let resized = self.audio.outputs.len() != state.outputs.len() || audio_app_rows(&self.audio) != audio_app_rows(&state);
@@ -4232,9 +4260,7 @@ impl ShellApp {
             None => false,
         };
         if empty {
-            for i in 0..self.hosts.len() {
-                if self.hosts[i].popout_kind == PopoutKind::Tasks { self.close_all_panels(i); }
-            }
+            self.close_task_popups();
         } else {
             self.mark_popout_dirty(PopoutKind::Tasks);
             let now = (self.taskbar.popout_rows(), self.taskbar.popout_preview());
@@ -4242,6 +4268,12 @@ impl ShellApp {
                 self.refit_popout(PopoutKind::Tasks);
                 if let Some(hwnd) = now.1 { self.request_window_preview(hwnd); }
             }
+        }
+    }
+
+    fn close_task_popups(&mut self) {
+        for i in 0..self.hosts.len() {
+            if self.hosts[i].popout_kind == PopoutKind::Tasks { self.close_all_panels(i); }
         }
     }
 
@@ -4391,6 +4423,11 @@ impl ShellApp {
             h.panel_dirty = true;
         } else if h.popout_kind == PopoutKind::Tasks {
             if self.taskbar.scroll_popout(step) {
+                h.hovered_panel_idx = None;
+                h.panel_dirty = true;
+            }
+        } else if h.popout_kind == PopoutKind::Audio {
+            if scroll_audio_apps(&mut self.audio, step) {
                 h.hovered_panel_idx = None;
                 h.panel_dirty = true;
             }
@@ -4640,6 +4677,9 @@ impl ShellApp {
             } else {
                 self.appbar_check = None;
             }
+        }
+        if self.taskbar_retry_at.is_some_and(|deadline| now >= deadline) {
+            self.retry_windows_taskbar();
         }
         // Give the driver and compositor their temporary buffers back once every panel is closed.
         if self.gpu_trim_at.is_some_and(|deadline| now >= deadline) {
@@ -5348,7 +5388,7 @@ impl ShellApp {
             60_000
         };
         let deadlines = [
-            self.appbar_check, self.fullscreen_recheck_at, self.device_recovery_retry_at,
+            self.appbar_check, self.taskbar_retry_at, self.fullscreen_recheck_at, self.device_recovery_retry_at,
             self.input_reveal_retry_at, self.gpu_trim_at, self.pending_rebuild_at, self.save_at,
             self.screenshot_at, self.settings_saved_flash_at, self.launcher_leaving.as_ref().map(|(_, until)| *until),
         ];

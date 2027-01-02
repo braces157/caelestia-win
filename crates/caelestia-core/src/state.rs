@@ -22,6 +22,8 @@ pub struct AudioState {
     pub outputs: Vec<AudioOutput>,
     /// Apps with sound, while the list of app volumes is open.
     pub apps: Option<Vec<AudioApp>>,
+    /// First app the popup shows when there are more than fit.
+    pub apps_first: usize,
 }
 
 /// The volume of one app, relative to the main volume.

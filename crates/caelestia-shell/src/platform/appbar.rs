@@ -32,7 +32,7 @@ static ACTIVE_APPBARS: Mutex<Vec<(isize, bool)>> = Mutex::new(Vec::new());
 
 /// Explorer owns the AppBar service. A hung tray window would otherwise block
 /// `SHAppBarMessage` on the UI thread for several seconds.
-fn explorer_shell_responsive() -> bool {
+pub fn explorer_shell_responsive() -> bool {
     let Some(tray_hwnd) = crate::services::tray::find_explorer_tray(HWND::default()) else {
         return false;
     };

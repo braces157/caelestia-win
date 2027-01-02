@@ -405,6 +405,8 @@ fn audio_thread(sender: EventSender, cmd_tx: Sender<AudioCommand>, rx: Receiver<
     read_initial(&render_ep, &mic_ep);
 
     let mut app_volumes = AppVolumes::default();
+    // The app whose volume was set last, and when its streams were looked up for that.
+    let mut adjusted: Option<(String, std::time::Instant)> = None;
     let mut watching = false;
     // Changes the open app list and reports it when that made a difference.
     let update_apps = |change: &mut dyn FnMut(&mut Option<Vec<AudioApp>>)| {
@@ -454,14 +456,23 @@ fn audio_thread(sender: EventSender, cmd_tx: Sender<AudioCommand>, rx: Receiver<
                 }
             }
             AudioCommand::SetAppVolume(key, level) => {
+                // Reach streams that began since, without searching at every step of a drag.
+                if adjusted.as_ref().is_none_or(|(last, at)| *last != key || at.elapsed() >= APP_LIST_INTERVAL) {
+                    app_volumes.refresh(&enumerator);
+                    adjusted = Some((key.clone(), std::time::Instant::now()));
+                }
                 app_volumes.set_volume(&key, level);
                 update_apps(&mut |list| if let Some(app) = list.iter_mut().flatten().find(|a| a.key == key) { app.volume = level; });
             }
             AudioCommand::ToggleAppMute(key) => {
-                update_apps(&mut |list| if let Some(app) = list.iter_mut().flatten().find(|a| a.key == key) {
-                    app.muted = !app.muted;
-                    app_volumes.set_muted(&key, app.muted);
-                });
+                // The opposite of what the list shows, also for streams that began since.
+                let muted = shared.lock().unwrap_or_else(|e| e.into_inner())
+                    .apps.iter().flatten().find(|a| a.key == key).map(|a| !a.muted);
+                if let Some(muted) = muted {
+                    app_volumes.refresh(&enumerator);
+                    app_volumes.set_muted(&key, muted);
+                    update_apps(&mut |list| if let Some(app) = list.iter_mut().flatten().find(|a| a.key == key) { app.muted = muted; });
+                }
             }
             AudioCommand::SetVolume(v) => {
                 if let Some(ref ep) = render_ep {
