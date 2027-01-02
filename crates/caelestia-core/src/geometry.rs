@@ -207,6 +207,10 @@ pub fn build_attached_path(side: BarPosition, span: f32, depth: f32, gaps: (f32,
 /// (uses `D2D1_FILL_MODE_ALTERNATE`: outer rect figure minus inner cutout figure).
 pub fn build_frame_path(s: &FrameGeometrySpec) -> Vec<PathCmd> {
     let mut cmds = Vec::with_capacity(48);
+    // Without smoothing a panel meets the border in a square corner.
+    let fillet = |end: Point2, radius: f32| {
+        if radius > 0.5 { PathCmd::ArcTo { end, radius, clockwise: true } } else { PathCmd::LineTo(end) }
+    };
 
     // Figure 1: Full-monitor outer rectangle
     cmds.push(PathCmd::BeginOuter(Point2::new(0.0, 0.0)));
@@ -232,15 +236,15 @@ pub fn build_frame_path(s: &FrameGeometrySpec) -> Vec<PathCmd> {
         if dr > dl + 8.0 {
             let f = s.fillet_r.min(td.depth * 0.5).min(dl - x0 - ir).min(x1 - ir - dr).max(0.0);
             let pr = s.panel_r.min(td.depth - f).min((dr - dl) * 0.45).max(0.0);
-            if f > 0.5 && pr > 0.5 {
+            if pr > 0.5 {
                 cmds.push(PathCmd::LineTo(Point2::new(dl - f, y0)));
-                cmds.push(PathCmd::ArcTo { end: Point2::new(dl, y0 + f), radius: f, clockwise: true });
+                cmds.push(fillet(Point2::new(dl, y0 + f), f));
                 cmds.push(PathCmd::LineTo(Point2::new(dl, y0 + td.depth - pr)));
                 cmds.push(PathCmd::ArcTo { end: Point2::new(dl + pr, y0 + td.depth), radius: pr, clockwise: false });
                 cmds.push(PathCmd::LineTo(Point2::new(dr - pr, y0 + td.depth)));
                 cmds.push(PathCmd::ArcTo { end: Point2::new(dr, y0 + td.depth - pr), radius: pr, clockwise: false });
                 cmds.push(PathCmd::LineTo(Point2::new(dr, y0 + f)));
-                cmds.push(PathCmd::ArcTo { end: Point2::new(dr + f, y0), radius: f, clockwise: true });
+                cmds.push(fillet(Point2::new(dr + f, y0), f));
             }
         }
     }
@@ -259,15 +263,15 @@ pub fn build_frame_path(s: &FrameGeometrySpec) -> Vec<PathCmd> {
         if rb > rt + 8.0 {
             let f = s.fillet_r.min(rp.depth * 0.5).min(rt - y0 - ir).min(y1 - ir - rb).max(0.0);
             let pr = s.panel_r.min(rp.depth - f).min((rb - rt) * 0.45).max(0.0);
-            if f > 0.5 && pr > 0.5 {
+            if pr > 0.5 {
                 cmds.push(PathCmd::LineTo(Point2::new(x1, rt - f)));
-                cmds.push(PathCmd::ArcTo { end: Point2::new(x1 - f, rt), radius: f, clockwise: true });
+                cmds.push(fillet(Point2::new(x1 - f, rt), f));
                 cmds.push(PathCmd::LineTo(Point2::new(x1 - rp.depth + pr, rt)));
                 cmds.push(PathCmd::ArcTo { end: Point2::new(x1 - rp.depth, rt + pr), radius: pr, clockwise: false });
                 cmds.push(PathCmd::LineTo(Point2::new(x1 - rp.depth, rb - pr)));
                 cmds.push(PathCmd::ArcTo { end: Point2::new(x1 - rp.depth + pr, rb), radius: pr, clockwise: false });
                 cmds.push(PathCmd::LineTo(Point2::new(x1 - f, rb)));
-                cmds.push(PathCmd::ArcTo { end: Point2::new(x1, rb + f), radius: f, clockwise: true });
+                cmds.push(fillet(Point2::new(x1, rb + f), f));
             }
         }
     }
@@ -286,15 +290,15 @@ pub fn build_frame_path(s: &FrameGeometrySpec) -> Vec<PathCmd> {
         if lr > ll + 8.0 {
             let f = s.fillet_r.min(bl.depth * 0.5).min(ll - x0 - ir).min(x1 - ir - lr).max(0.0);
             let pr = s.panel_r.min(bl.depth - f).min((lr - ll) * 0.45).max(0.0);
-            if f > 0.5 && pr > 0.5 {
+            if pr > 0.5 {
                 cmds.push(PathCmd::LineTo(Point2::new(lr + f, y1)));
-                cmds.push(PathCmd::ArcTo { end: Point2::new(lr, y1 - f), radius: f, clockwise: true });
+                cmds.push(fillet(Point2::new(lr, y1 - f), f));
                 cmds.push(PathCmd::LineTo(Point2::new(lr, y1 - bl.depth + pr)));
                 cmds.push(PathCmd::ArcTo { end: Point2::new(lr - pr, y1 - bl.depth), radius: pr, clockwise: false });
                 cmds.push(PathCmd::LineTo(Point2::new(ll + pr, y1 - bl.depth)));
                 cmds.push(PathCmd::ArcTo { end: Point2::new(ll, y1 - bl.depth + pr), radius: pr, clockwise: false });
                 cmds.push(PathCmd::LineTo(Point2::new(ll, y1 - f)));
-                cmds.push(PathCmd::ArcTo { end: Point2::new(ll - f, y1), radius: f, clockwise: true });
+                cmds.push(fillet(Point2::new(ll - f, y1), f));
             }
         }
     }
@@ -313,15 +317,15 @@ pub fn build_frame_path(s: &FrameGeometrySpec) -> Vec<PathCmd> {
         if pt_bot > pt_top + 8.0 {
             let f = s.fillet_r.min(lp.depth * 0.5).min(pt_top - y0 - ir).min(y1 - ir - pt_bot).max(0.0);
             let pr = s.panel_r.min(lp.depth - f).min((pt_bot - pt_top) * 0.45).max(0.0);
-            if f > 0.5 && pr > 0.5 {
+            if pr > 0.5 {
                 cmds.push(PathCmd::LineTo(Point2::new(x0, pt_bot + f)));
-                cmds.push(PathCmd::ArcTo { end: Point2::new(x0 + f, pt_bot), radius: f, clockwise: true });
+                cmds.push(fillet(Point2::new(x0 + f, pt_bot), f));
                 cmds.push(PathCmd::LineTo(Point2::new(x0 + lp.depth - pr, pt_bot)));
                 cmds.push(PathCmd::ArcTo { end: Point2::new(x0 + lp.depth, pt_bot - pr), radius: pr, clockwise: false });
                 cmds.push(PathCmd::LineTo(Point2::new(x0 + lp.depth, pt_top + pr)));
                 cmds.push(PathCmd::ArcTo { end: Point2::new(x0 + lp.depth - pr, pt_top), radius: pr, clockwise: false });
                 cmds.push(PathCmd::LineTo(Point2::new(x0 + f, pt_top)));
-                cmds.push(PathCmd::ArcTo { end: Point2::new(x0, pt_top - f), radius: f, clockwise: true });
+                cmds.push(fillet(Point2::new(x0, pt_top - f), f));
             }
         }
     }
@@ -499,6 +503,33 @@ mod tests {
             // Four inner corners and four around the panel.
             assert_eq!(arcs, 8, "{side:?}");
             assert!((deepest - 200.0).abs() < 1e-3, "{side:?}: {deepest}");
+        }
+    }
+
+    #[test]
+    fn panels_keep_their_shape_without_smoothing() {
+        for side in [BarPosition::Left, BarPosition::Right, BarPosition::Top, BarPosition::Bottom] {
+            let none = PanelProtrusion::default();
+            let mut spec = FrameGeometrySpec {
+                width: 1920.0, height: 1080.0, bar_side: side, bar_w: 60.0, border_t: 10.0, inner_r: 25.0, fillet_r: 0.0, panel_r: 28.0,
+                top_panel: none, left_panel: none, right_panel: none, bottom_panel: none,
+            };
+            *spec.panel_mut(side) = PanelProtrusion { span_start: 400.0, span_end: 700.0, depth: 200.0 };
+            let (path, inner) = (build_frame_path(&spec), spec.inner_rect());
+            let at = |along: f32, out: f32| match side {
+                BarPosition::Left => Point2::new(inner.x + out, along),
+                BarPosition::Right => Point2::new(inner.right() - out, along),
+                BarPosition::Top => Point2::new(along, inner.y + out),
+                BarPosition::Bottom => Point2::new(along, inner.bottom() - out),
+            };
+            // Square where it meets the bar, still round on the far side.
+            for corner in [at(400.0, 0.0), at(700.0, 0.0)] {
+                assert!(path.contains(&PathCmd::LineTo(corner)), "{side:?}: no corner at {corner:?}");
+            }
+            let round = |p: Point2| path.iter().any(|cmd| matches!(cmd, PathCmd::ArcTo { end, radius, .. } if *end == p && *radius == 28.0));
+            assert!(round(at(428.0, 200.0)) || round(at(400.0, 172.0)), "{side:?}");
+            // Four inner corners and two on the panel.
+            assert_eq!(path.iter().filter(|cmd| matches!(cmd, PathCmd::ArcTo { .. })).count(), 6, "{side:?}");
         }
     }
 }
