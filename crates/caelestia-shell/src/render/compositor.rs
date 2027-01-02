@@ -1149,6 +1149,9 @@ impl MonitorVisualTree {
     }
 
     fn reserve_panel(&mut self, size: (f32, f32)) -> Result<()> {
+        if size.0 < 1.0 || size.1 < 1.0 {
+            return Ok(());
+        }
         let target = panel_surface_size(self.panel_size, size);
         if target != self.panel_size {
             self.panel_surface.Resize(SizeInt32 { Width: target.0, Height: target.1 })?;
@@ -1162,9 +1165,12 @@ impl MonitorVisualTree {
         &mut self, reveal_rect: Option<RectF>, target_size: Option<(f32, f32)>,
         opacity: f32, slide_progress: f32, slide_from_right: bool, slide_from_top: bool,
     ) -> Result<()> {
+        // The caller paints this frame, also while nothing shows yet.
+        if let (Some(_), Some(size)) = (reveal_rect, target_size) {
+            self.reserve_panel(size)?;
+        }
         match (reveal_rect, target_size) {
             (Some(r), Some((tw, th))) if r.w >= 1.0 && r.h >= 1.0 => {
-                self.reserve_panel((tw, th))?;
                 let sp = slide_progress.clamp(0.0, 1.0);
                 self.panel_visual.SetSize(Vector2::new(r.w.min(tw).max(1.0), r.h.min(th).max(1.0)))?;
                 self.panel_visual.SetOffset(Vector3::new(r.x, r.y, 0.0))?;

@@ -1202,6 +1202,14 @@ fn hidden_compositor_reveal() -> Result<()> {
         // initialization paint first; subsequent paints use the bounded update rect.
         let small = (212.5, 74.);
         let reveal = RectF::new(60., 100., 40., small.1);
+        // The first paint comes right after this, also while under a pixel shows.
+        let sliver = RectF { w: 0.5, ..reveal };
+        tree.set_panel_bounds(Some(sliver), Some(small), 0.3, 0.01, false, false)?;
+        assert_eq!(tree.panel_size, (256, 128));
+        assert!(!tree.panel_visual.IsVisible()?);
+        // A panel without a size leaves the surface alone.
+        tree.set_panel_bounds(Some(sliver), Some((0., 0.)), 0.3, 0.01, false, false)?;
+        assert_eq!(tree.panel_size, (256, 128));
         tree.set_panel_bounds(Some(reveal), Some(small), 0.3, 0.2, false, false)?;
         assert_eq!(tree.panel_size, (256, 128));
         assert_ne!(Some(tree.panel_size), backing);
